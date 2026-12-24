@@ -686,3 +686,33 @@ export async function updateBotEntry(
     return { bot: resolved, snapshot };
   });
 }
+
+/**
+ * 读取 bots-teams.json 中对外部聚合 Bot 的本地 provider/model 覆盖（零副作用：不读 bots.json、不建目录）。
+ * 与 loadBotsAndTeamsSnapshot 查表键完全一致：优先使用 entryId（bot.id），缺省回退 botId（paseoBotsId）。
+ */
+export async function readBotModelOverride(
+  botId: string,
+  entryId?: string,
+  options?: BotsTeamsStoreOptions,
+): Promise<{ provider?: string; model?: string } | undefined> {
+  const paseoHome = resolvePaseoHome(options);
+  const { file } = await readLocalStore(paseoHome);
+  const lookupKey = entryId?.trim() || botId;
+  if (!Object.hasOwn(file.botOverrides, lookupKey)) return undefined;
+  const override = file.botOverrides[lookupKey];
+  if (!override) return undefined;
+  const provider =
+    typeof override.provider === "string" && override.provider.trim().length > 0
+      ? override.provider.trim()
+      : undefined;
+  const model =
+    typeof override.model === "string" && override.model.trim().length > 0
+      ? override.model.trim()
+      : undefined;
+  if (!provider && !model) return undefined;
+  return {
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+  };
+}

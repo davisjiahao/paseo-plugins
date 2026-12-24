@@ -99,3 +99,55 @@ export const updateBotRpc = defineRpc({
     snapshot: BotsTeamsSnapshotSchema,
   }),
 });
+
+/** 仅限 Paseo 宿主级不可用/未注册 RPC 错误时触发的安全降级原因。 */
+export const BotSessionFallbackReasonSchema = z.enum([
+  "plugin_unavailable",
+  "rpc_unsupported",
+  "plugin_service_unavailable",
+]);
+export type BotSessionFallbackReason = z.infer<typeof BotSessionFallbackReasonSchema>;
+
+/** 经 paseo-bots 统一闭环创建 Bot 会话的服务端 RPC（Relay Bearer Token 不出 paseo-bots）。 */
+export const createBotSessionRpc = defineRpc({
+  name: "multi_repo.bots_create_session",
+  input: z.object({
+    botId: z.string().regex(/^[a-z0-9-]+$/),
+    /** bots-teams.json 中 botOverrides 的实际键名（与 loadBotsAndTeamsSnapshot 一致；缺省回退 botId）。 */
+    entryId: z.string().min(1).max(160).optional(),
+    workspaceId: z.string().min(1).max(200).optional(),
+    /** 双轨元数据，仅写入 Agent metadata，绝不写共享工作区 */
+    dailyCategory: z.enum(["weekly_report", "quick_ask", "writing", "bot", "general"]).default("bot"),
+    taskTrack: z.enum(["daily", "rd"]).default("daily"),
+    /** 可选显式覆盖（若未传，服务端仍会读取 bots-teams.json 的 botOverrides[entryId ?? botId]） */
+    override: z
+      .object({
+        provider: z.string().trim().min(1).max(200).optional(),
+        model: z.string().trim().min(1).max(200).nullable().optional(),
+      })
+      .optional(),
+  }),
+  output: z.discriminatedUnion("status", [
+    z.object({
+      status: z.literal("created"),
+      agentId: z.string().min(1),
+      workspaceId: z.string().min(1),
+      botId: z.string().min(1),
+      provider: z.string().min(1),
+      model: z.string().min(1),
+      setupFingerprint: z.string().min(1),
+    }),
+    z.object({
+      status: z.literal("fallback"),
+      reason: BotSessionFallbackReasonSchema,
+      detail: z.string().max(400),
+    }),
+    z.object({
+      status: z.literal("error"),
+      errorCode: z.string().min(1),
+      error: z.string().min(1),
+    }),
+  ]),
+});
+export type CreateBotSessionInput = z.output<typeof createBotSessionRpc.input>;
+export type CreateBotSessionOutput = z.output<typeof createBotSessionRpc.output>;

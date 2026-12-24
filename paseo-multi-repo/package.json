@@ -19,6 +19,9 @@
     "check": "tsc --noEmit && for file in tests/e2e/*.mjs; do node --check \"$file\" || exit $?; done && npm test",
     "test": "node --import tsx --import ./tests/isolate-bridges.ts --test --test-concurrency=2 tests/*.test.ts"
   },
+  "dependencies": {
+    "paseo-rpc-client": "npm:@getpaseo/client@0.22.4"
+  },
   "devDependencies": {
     "@getpaseo/client": "0.18.1",
     "@getpaseo/plugin": "0.18.1",

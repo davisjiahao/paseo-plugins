@@ -1563,3 +1563,249 @@ test("Bot 新建会话性能与反馈：跳过冗余元数据写入、同步防�
   const botAChild = botABtn?.props?.children as { props?: { name?: string } } | undefined;
   assert.equal(botAChild?.props?.name, "Plus");
 });
+
+test("tryUnifiedBotSession P1-3 首击本机身份确认回归：延迟解析、失败阻断与远端跳过", async (t) => {
+  const stubDir = await mkdtemp(join(tmpdir(), "paseo-p13-sidebar-stubs-"));
+  const writeStub = (name: string, code: string) => {
+    const file = join(stubDir, name);
+    return writeFile(file, code, "utf8").then(() => pathToFileURL(file).href);
+  };
+  const baseRnStubUrl = new URL("./helpers/react-native-stub.ts", import.meta.url).href;
+  const [reactStub, jsxStub, rnStub, rqStub, clientStub, uiStub] = await Promise.all([
+    writeStub(
+      "react.ts",
+      [
+        "export const Fragment = Symbol.for('react.fragment');",
+        "export const useCallback = <T,>(fn: T): T => fn;",
+        "export const useEffect = () => {};",
+        "export const useLayoutEffect = () => {};",
+        "export const useMemo = <T,>(fn: () => T): T => fn();",
+        "export const useRef = <T,>(v: T) => ({ current: v });",
+        "export const useState = <T,>(v: T | (() => T)): [T, () => void] => [typeof v === 'function' ? (v as () => T)() : v, () => {}];",
+        "export const useSyncExternalStore = <T,>(_sub: unknown, get: () => T): T => get();",
+        "export default { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore };",
+      ].join("\n"),
+    ),
+    writeStub(
+      "jsx.ts",
+      [
+        "export const Fragment = Symbol.for('react.fragment');",
+        "export function jsx(type: unknown, props: Record<string, unknown> | null, key?: string) { return { type, key: key ?? null, props: props ?? {} }; }",
+        "export const jsxs = jsx;",
+        "export const jsxDEV = jsx;",
+      ].join("\n"),
+    ),
+    writeStub(
+      "rn.ts",
+      [
+        `export * from ${JSON.stringify(baseRnStubUrl)};`,
+        "export const Pressable = function Pressable(props: Record<string, unknown>) { return { type: 'Pressable', props }; };",
+        "export const Text = function Text(props: Record<string, unknown>) { return { type: 'Text', props }; };",
+        "export const View = function View(props: Record<string, unknown>) { return { type: 'View', props }; };",
+        "export const ScrollView = function ScrollView(props: Record<string, unknown>) { return { type: 'ScrollView', props }; };",
+        "export const TextInput = function TextInput(props: Record<string, unknown>) { return { type: 'TextInput', props }; };",
+        "export const StyleSheet = { create: <T,>(s: T): T => s };",
+        "export const Animated = { Value: class { constructor(public v: number) {} interpolate() { return 0; } }, View: 'AnimatedView', loop: () => ({ start() {}, stop() {} }), timing: () => ({}) };",
+        "export const Easing = { linear: () => 0 };",
+      ].join("\n"),
+    ),
+    writeStub(
+      "rq.ts",
+      "export const useQuery = () => ({ data: undefined }); export const useQueryClient = () => ({ invalidateQueries: async () => {}, fetchQuery: async () => null });",
+    ),
+    writeStub(
+      "client.ts",
+      [
+        "export const getPaseoClient = () => ({});",
+        "export const useAgents = () => [];",
+        "export const useHosts = () => [];",
+        "export const usePaseo = () => ({});",
+        "export const useProjects = () => [];",
+        "export const useRpc = () => async () => ({});",
+        "export const useSubscription = () => {};",
+        "export const useWorkspaces = () => [];",
+      ].join("\n"),
+    ),
+    writeStub(
+      "ui.ts",
+      [
+        "export const Icon = function Icon(props: Record<string, unknown>) { return { type: 'Icon', props }; };",
+        "export const Modal = Object.assign(function Modal(props: Record<string, unknown>) { return { type: 'Modal', props }; }, { Content: function ModalContent(props: Record<string, unknown>) { return { type: 'ModalContent', props }; } });",
+        "export const ScrollView = function ScrollView(props: Record<string, unknown>) { return { type: 'ScrollView', props }; };",
+        "export const TextInput = function TextInput(props: Record<string, unknown>) { return { type: 'TextInput', props }; };",
+        "export const useToast = () => ({ show: () => {} });",
+      ].join("\n"),
+    ),
+  ]);
+  const localHooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react") return { url: reactStub, shortCircuit: true };
+      if (specifier === "react/jsx-runtime" || specifier === "react/jsx-dev-runtime") {
+        return { url: jsxStub, shortCircuit: true };
+      }
+      if (specifier === "react-native") return { url: rnStub, shortCircuit: true };
+      if (specifier === "@tanstack/react-query") return { url: rqStub, shortCircuit: true };
+      if (specifier === "@getpaseo/plugin/client") return { url: clientStub, shortCircuit: true };
+      if (specifier === "@getpaseo/plugin/client/ui") return { url: uiStub, shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(async () => {
+    localHooks.deregister();
+    await rm(stubDir, { recursive: true, force: true });
+  });
+
+  const { tryUnifiedBotSession } = await import("../client/sidebar/MultiRepoSidebar");
+  const bot: BotEntry = {
+    id: "bot-alpha",
+    name: "Alpha Bot",
+    subtitle: "测试",
+    instructions: "",
+    accentColor: "#4F8EF7",
+    badgeText: "AL",
+    pinned: false,
+    isSystem: false,
+    archived: false,
+    source: "paseo-bots",
+    paseoBotsId: "bot-alpha",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    workspaceDir: "/tmp/bots/bot-alpha",
+    createdAt: "",
+    updatedAt: "",
+  };
+
+  // 1. 首击 selfServerId 为空，异步确认本机为 srv-local-1 -> 成功走统一 RPC 并按确认 ID 导航
+  let createCalls = 0;
+  const createdTargets: Array<{ agentId: string; hostId: string }> = [];
+  const resolvedOutcome = await tryUnifiedBotSession({
+    bot,
+    currentHostId: "srv-local-1",
+    selfServerId: null,
+    resolveSelfServerId: async () => "srv-local-1",
+    dailyCategory: "bot",
+    taskTrack: "daily",
+    createBotSession: async () => {
+      createCalls += 1;
+      return {
+        status: "created",
+        agentId: "ag-local-1",
+        workspaceId: "ws-local-1",
+        botId: "bot-alpha",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        setupFingerprint: "fp-local-1",
+      };
+    },
+    onCreated: (agentId, hostId) => createdTargets.push({ agentId, hostId }),
+    onError: () => {
+      throw new Error("should not trigger onError");
+    },
+  });
+  assert.equal(resolvedOutcome, "handled");
+  assert.equal(createCalls, 1);
+  assert.deepEqual(createdTargets, [{ agentId: "ag-local-1", hostId: "srv-local-1" }]);
+
+  // 2. 首击 selfServerId 为空且 resolveSelfServerId 失败/返回 null -> 0 次 RPC、返回 handled 并报错（严禁 skip）
+  for (const resolver of [async () => null, async () => { throw new Error("hosts unavailable"); }]) {
+    let rpcCalls = 0;
+    const errors: string[] = [];
+    const unknownOutcome = await tryUnifiedBotSession({
+      bot,
+      currentHostId: "srv-local-1",
+      selfServerId: null,
+      resolveSelfServerId: resolver,
+      dailyCategory: "bot",
+      taskTrack: "daily",
+      createBotSession: async () => {
+        rpcCalls += 1;
+        return { status: "error", errorCode: "UNEXPECTED", error: "unexpected" };
+      },
+      onCreated: () => {
+        throw new Error("should not navigate");
+      },
+      onError: (msg) => errors.push(msg),
+    });
+    assert.equal(unknownOutcome, "handled");
+    assert.equal(rpcCalls, 0);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /Host 身份/);
+  }
+
+  // 2b. 多主机场景下 currentHostId 与 matchedWs 均为空且 requireSelfServerId=true / resolver 失败 -> 必须报错阻断，禁止以字面量 "local" 创建或导航
+  for (const scenario of [
+    { label: "requireSelfServerId=true", requireSelfServerId: true, resolveSelfServerId: undefined },
+    { label: "resolver returns null", requireSelfServerId: false, resolveSelfServerId: async () => null },
+    { label: "resolver throws", requireSelfServerId: false, resolveSelfServerId: async () => { throw new Error("hosts unavailable"); } },
+  ]) {
+    let rpcCalls = 0;
+    const errors: string[] = [];
+    const multiHostUnknownOutcome = await tryUnifiedBotSession({
+      bot,
+      matchedWs: undefined,
+      currentHostId: null,
+      selfServerId: null,
+      requireSelfServerId: scenario.requireSelfServerId,
+      resolveSelfServerId: scenario.resolveSelfServerId,
+      dailyCategory: "bot",
+      taskTrack: "daily",
+      createBotSession: async () => {
+        rpcCalls += 1;
+        return { status: "error", errorCode: "UNEXPECTED", error: "unexpected" };
+      },
+      onCreated: () => {
+        throw new Error(`${scenario.label}: should not navigate`);
+      },
+      onError: (msg) => errors.push(msg),
+    });
+    assert.equal(multiHostUnknownOutcome, "handled", scenario.label);
+    assert.equal(rpcCalls, 0, scenario.label);
+    assert.equal(errors.length, 1, scenario.label);
+    assert.match(errors[0]!, /Host 身份/, scenario.label);
+  }
+
+  // 2c. 旧环境缺少 hosts.list（requireSelfServerId=false 且无 resolver、currentHostId 为空）-> 保留 "local" 兼容
+  const legacyTargets: Array<{ agentId: string; hostId: string }> = [];
+  const legacyOutcome = await tryUnifiedBotSession({
+    bot,
+    matchedWs: undefined,
+    currentHostId: null,
+    selfServerId: null,
+    requireSelfServerId: false,
+    dailyCategory: "bot",
+    taskTrack: "daily",
+    createBotSession: async () => ({
+      status: "created",
+      agentId: "ag-legacy-1",
+      workspaceId: "ws-legacy-1",
+      botId: "bot-alpha",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      setupFingerprint: "fp-legacy",
+    }),
+    onCreated: (agentId, hostId) => legacyTargets.push({ agentId, hostId }),
+    onError: () => {
+      throw new Error("legacy mode should not error");
+    },
+  });
+  assert.equal(legacyOutcome, "handled");
+  assert.deepEqual(legacyTargets, [{ agentId: "ag-legacy-1", hostId: "local" }]);
+
+  // 3. 已确认本机为 srv-local-1 且当前 Host 为远端 srv-remote-2 -> 返回 skip
+  let remoteRpcCalls = 0;
+  const remoteOutcome = await tryUnifiedBotSession({
+    bot,
+    currentHostId: "srv-remote-2",
+    selfServerId: "srv-local-1",
+    dailyCategory: "bot",
+    taskTrack: "daily",
+    createBotSession: async () => {
+      remoteRpcCalls += 1;
+      return { status: "error", errorCode: "UNEXPECTED", error: "unexpected" };
+    },
+    onCreated: () => {},
+    onError: () => {},
+  });
+  assert.equal(remoteOutcome, "skip");
+  assert.equal(remoteRpcCalls, 0);
+});

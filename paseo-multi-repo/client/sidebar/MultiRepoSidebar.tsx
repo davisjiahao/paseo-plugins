@@ -131,10 +131,13 @@ import { BotDetailDrawer } from "../bots/BotDetailDrawer"; // 需求 5：Bot 详
 import { CreateBotModal } from "../bots/CreateBotModal"; // 需求 4：Bots 标题 + 新建 Bot 弹窗
 import {
   createBotRpc,
+  createBotSessionRpc,
   listBotsAndTeamsRpc,
   updateBotRpc,
   type BotDefaultTrack,
   type BotEntry,
+  type CreateBotSessionInput,
+  type CreateBotSessionOutput,
 } from "../../shared/bots-teams";
 import {
   ProviderMark,
@@ -3338,6 +3341,112 @@ export function MultiRepoWorkspaceSection({
 }
 
 /**
+ * 尝试经 paseo-bots 统一闭环 RPC 创建本地 Bot 会话：
+ * - 返回 "handled"：`status === "created"` 已导航至真实 agentId，或 `status === "error"`/失契约已弹错并禁止降级；
+ * - 返回 "fallback"：仅 `status === "fallback"`（宿主 4 类不可用/未注册原文），记录脱敏告警后落入本地直建分支；
+ * - 返回 "skip"：本地 Bot、远端 Host 或旧测试环境未注入 RPC 时直接走既有本地路径。
+ */
+export async function tryUnifiedBotSession(params: {
+  readonly bot: BotEntry;
+  readonly matchedWs?: { readonly id: string; readonly hostId?: string } | null;
+  readonly currentHostId: string | null;
+  readonly selfServerId?: string | null;
+  readonly resolveSelfServerId?: () => Promise<string | null>;
+  readonly requireSelfServerId?: boolean;
+  readonly dailyCategory: DailyCategory;
+  readonly taskTrack: TaskTrack;
+  readonly createBotSession?: (input: CreateBotSessionInput) => Promise<CreateBotSessionOutput>;
+  readonly onCreated: (agentId: string, targetHostId: string) => void;
+  readonly onError: (message: string) => void;
+  readonly warn?: (message: string) => void;
+}): Promise<"handled" | "fallback" | "skip"> {
+  const {
+    bot,
+    matchedWs,
+    currentHostId,
+    selfServerId = null,
+    resolveSelfServerId,
+    requireSelfServerId = false,
+    dailyCategory,
+    taskTrack,
+    createBotSession,
+    onCreated,
+    onError,
+    warn = (msg) => console.warn(msg),
+  } = params;
+
+  if (
+    bot.source !== "paseo-bots" ||
+    !bot.paseoBotsId ||
+    typeof createBotSession !== "function"
+  ) {
+    return "skip";
+  }
+
+  const normalizeServerId = (value: string | null | undefined): string | null =>
+    typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+
+  let confirmedSelfServerId = normalizeServerId(selfServerId);
+  if (!confirmedSelfServerId && typeof resolveSelfServerId === "function") {
+    try {
+      confirmedSelfServerId = normalizeServerId(await resolveSelfServerId());
+    } catch {
+      confirmedSelfServerId = null;
+    }
+  }
+
+  const isLocalHostId = (hostId: string | null | undefined): boolean =>
+    !hostId || hostId === "local" || (Boolean(confirmedSelfServerId) && hostId === confirmedSelfServerId);
+
+  let targetHostId: string;
+  if (confirmedSelfServerId) {
+    if (
+      (currentHostId && !isLocalHostId(currentHostId)) ||
+      (matchedWs && !isLocalHostId(matchedWs.hostId))
+    ) {
+      return "skip";
+    }
+    targetHostId =
+      (matchedWs && isLocalHostId(matchedWs.hostId) ? matchedWs.hostId : null) ??
+      confirmedSelfServerId;
+  } else {
+    const mustConfirmSelf = requireSelfServerId || typeof resolveSelfServerId === "function";
+    const isCurrentLocalOrNull = !currentHostId || currentHostId === "local";
+    const isMatchedLocalOrNull = !matchedWs || !matchedWs.hostId || matchedWs.hostId === "local";
+    if (mustConfirmSelf || !isCurrentLocalOrNull || !isMatchedLocalOrNull) {
+      // 宿主支持 hosts.list 或存在非 "local" Host ID 但本机身份未明时，严禁静默降级或以字面量 "local" 建会话导航。
+      onError("无法确认当前本机 Host 身份，请稍后重试");
+      return "handled";
+    }
+    targetHostId = matchedWs?.hostId ?? currentHostId ?? "local";
+  }
+
+  const res = await createBotSession({
+    botId: bot.paseoBotsId,
+    entryId: bot.id,
+    ...(matchedWs ? { workspaceId: matchedWs.id } : {}),
+    dailyCategory,
+    taskTrack,
+  });
+  if (res?.status === "created" && typeof res.agentId === "string" && res.agentId.length > 0) {
+    onCreated(res.agentId, targetHostId);
+    return "handled";
+  }
+  if (res?.status === "error") {
+    onError(res.error || "未知错误");
+    return "handled";
+  }
+  if (res?.status === "fallback") {
+    warn(
+      `[paseo-multi-repo] paseo-bots 统一建会话不可用，已降级为本地直建 (${res.reason}): ${res.detail}`,
+    );
+    return "fallback";
+  }
+  onError("paseo-bots 返回结构异常");
+  return "handled";
+}
+
+/**
  * 构造新建 Bot / 日常会话的 `agents.create` 参数：
  * 刻意省略 `title` 字段，由 Paseo 在用户发送首条消息后自动重命名会话，
  * 并显式写入双轨元数据（`paseo.taskTrack: "daily"` 与 `paseo.dailyCategory`）。
@@ -4878,6 +4987,7 @@ export function MultiRepoSidebar({
   const listBotsAndTeams = useRpc(listBotsAndTeamsRpc);
   const getDchatTwinSidebarSummary = useRpc(getDchatTwinSidebarSummaryRpc);
   const createBot = useRpc(createBotRpc);
+  const createBotSession = useRpc(createBotSessionRpc);
   const updateBot = useRpc(updateBotRpc);
   const getMelosWatchBindings = useRpc(getMelosWatchBindingsRpc);
   const getExternalTaskFeed = useRpc(getExternalTaskFeedRpc);
@@ -6336,17 +6446,94 @@ export function MultiRepoSidebar({
       setOpeningChat(true);
       setCreatingBotId(bot.id);
       try {
+        // 新会话轨道仅写入 agent metadata，绝不改写共享 Bot 工作区 metadata 污染历史会话
+        const targetTrack: TaskTrack = options?.dailyCategory
+          ? "daily"
+          : (bot.defaultTrack ?? "daily");
+        const supportsHostDirectory = typeof paseo.hosts?.list === "function";
+        const normalizeHostId = (value: string | null | undefined): string | null =>
+          typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+        let resolvedSelfServerId = normalizeHostId(hostDirectoryQuery.data?.self?.serverId);
+        let resolvedHosts = hostDirectoryQuery.data?.hosts ?? null;
+        if (
+          !resolvedSelfServerId &&
+          bot.source === "paseo-bots" &&
+          bot.paseoBotsId &&
+          typeof createBotSession === "function" &&
+          supportsHostDirectory
+        ) {
+          try {
+            const directory = await queryClient.fetchQuery({
+              queryKey: ["multiRepo", "hostDirectory"],
+              queryFn: async () => paseo.hosts.list(),
+              staleTime: 0,
+            });
+            resolvedSelfServerId = normalizeHostId(directory?.self?.serverId);
+            resolvedHosts = directory?.hosts ?? null;
+          } catch {
+            resolvedSelfServerId = null;
+          }
+        }
+        const effectiveCurrentHostId = resolvedSelfServerId
+          ? resolveCurrentHostId({
+              selfServerId: resolvedSelfServerId,
+              hosts: resolvedHosts ?? configuredHosts,
+            })
+          : currentHostId;
+        // 拿到确认后的本机 Host ID 时重新匹配工作区，避免把远端同名目录传入本机 RPC。
+        const effectiveMatchedWs =
+          resolvedSelfServerId && normalizedBotDir
+            ? [...workspaces, ...backgroundWorkspaces].find(
+                (w) =>
+                  (!effectiveCurrentHostId || w.hostId === effectiveCurrentHostId) &&
+                  normalizeFsPath(w.directory || w.projectRootPath || "") === normalizedBotDir,
+              )
+            : matchedWs;
+        const unifiedOutcome = await tryUnifiedBotSession({
+          bot,
+          matchedWs: effectiveMatchedWs,
+          currentHostId: effectiveCurrentHostId,
+          selfServerId: resolvedSelfServerId,
+          requireSelfServerId: supportsHostDirectory,
+          dailyCategory: agentDailyCategory,
+          taskTrack: targetTrack,
+          createBotSession,
+          onCreated: (agentId, targetHostId) => {
+            refreshMultiRepoWorkspaces();
+            void queryClient.invalidateQueries({ queryKey: BOTS_TEAMS_QUERY_KEY });
+            setExternalPluginActive(false);
+            setClickedExternalId(null);
+            navigateAndDismiss(
+              () =>
+                navigation.openAgent({
+                  kind: "agent",
+                  key: toHostScopedKey(targetHostId, agentId),
+                  hostId: targetHostId,
+                  id: agentId,
+                }),
+              dismiss,
+              layout,
+            );
+          },
+          onError: (message) => {
+            toast.show(`为 ${bot.name} 新建会话失败: ${message}`, { variant: "error" });
+          },
+        });
+        if (unifiedOutcome === "handled") {
+          return;
+        }
+
         // 2. 确保该 Bot 拥有真实 Paseo 本地工作区（不存在则自动打开/注册 bot.workspaceDir，绝不混入 .paseo-chat）
         let targetWorkspaceId: string;
         let targetWorkspaceDir: string;
-        let targetHostId = currentHostId ?? "local";
+        let targetHostId = effectiveCurrentHostId ?? "local";
         let targetWorkspaceRef: WorkspaceRef | null = null;
 
-        if (matchedWs) {
-          targetWorkspaceId = matchedWs.id;
-          targetWorkspaceDir = matchedWs.directory;
-          targetHostId = matchedWs.hostId;
-          targetWorkspaceRef = matchedWs.ref;
+        if (effectiveMatchedWs) {
+          targetWorkspaceId = effectiveMatchedWs.id;
+          targetWorkspaceDir = effectiveMatchedWs.directory;
+          targetHostId = effectiveMatchedWs.hostId;
+          targetWorkspaceRef = effectiveMatchedWs.ref;
         } else if (bot.workspaceDir) {
           const openedWs = await paseo.workspaces.open(bot.workspaceDir);
           targetWorkspaceId = openedWs.id;
@@ -6399,10 +6586,6 @@ export function MultiRepoSidebar({
         const wsHandle = targetWorkspaceRef
           ? paseo.workspaces.ref(targetWorkspaceRef)
           : paseo.workspaces.ref(targetWorkspaceId);
-        // 新会话轨道仅写入 agent metadata（via buildBotSessionCreateOptions），绝不改写共享 Bot 工作区 metadata 污染历史会话
-        const targetTrack: TaskTrack = options?.dailyCategory
-          ? "daily"
-          : (bot.defaultTrack ?? "daily");
         // 省略 title，交由 Paseo 在发送首条消息后自动命名会话
         const created = await wsHandle.agents.create(
           buildBotSessionCreateOptions(providerModel, agentDailyCategory, targetTrack),
@@ -6437,9 +6620,13 @@ export function MultiRepoSidebar({
     [
       agents,
       backgroundWorkspaces,
+      configuredHosts,
       createBot,
+      createBotSession,
       currentHostId,
       dismiss,
+      hostDirectoryQuery.data?.hosts,
+      hostDirectoryQuery.data?.self?.serverId,
       layout,
       navigation,
       openingChat,

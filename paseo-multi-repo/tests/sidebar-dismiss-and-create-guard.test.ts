@@ -240,9 +240,11 @@ const tanstackStubUrl = writeTempStub(
     "export function useQuery(opts?: { queryKey?: unknown[] }) {",
     `  const state = (globalThis as Record<string, any>)[${JSON.stringify(DATA_KEY)}] ?? {};`,
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('hostDirectory')) {",
+    "    if (state.hostDirectory !== undefined) return state.hostDirectory;",
     "    return { data: { self: { serverId: state.selfHostId ?? 'host-1' }, hosts: [{ serverId: state.selfHostId ?? 'host-1' }] }, status: 'success' };",
     "  }",
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('bots-teams')) {",
+    "    if (state.botsTeams !== undefined) return state.botsTeams;",
     "    return { data: { bots: [], sourcesDetected: { paseoBots: false, localStore: false } }, status: 'success' };",
     "  }",
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('externalTaskFeed')) {",
@@ -328,7 +330,7 @@ const pluginClientStubUrl = writeTempStub(
     "  }, [isExternalFeed, def?.name]);",
     "  return state.externalTaskSubscription ?? { status: 'live' };",
     "}",
-    "export function useHosts() { return [{ serverId: 'host-1' }]; }",
+    `export function useHosts() { return (globalThis as Record<string, any>)[${JSON.stringify(DATA_KEY)}]?.configuredHosts ?? [{ serverId: 'host-1' }]; }`,
     `export function getPaseoClient() { return (globalThis as Record<string, any>)[${JSON.stringify(PASEO_KEY)}]; }`,
   ].join("\n"),
 );
@@ -3132,6 +3134,229 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     } finally {
       mounted.unmount();
       uiStoreMod.setSidebarViewMode("repos");
+    }
+  });
+
+  await t.test("P1-3 多主机配置且无匹配工作区时 hosts.list 失败：点击 + 报错一次、零创建、零导航、锁释放，并兼容无 hosts.list 旧环境", async () => {
+    uiStoreMod.setSidebarViewMode("repos");
+    const MultiRepoSidebar = sidebarMod.MultiRepoSidebar as (p: PluginSidebarViewProps) => unknown;
+    const paseoBot = {
+      id: "bot-p13-alpha",
+      name: "Alpha Bot",
+      subtitle: "P1-3 回归",
+      instructions: "",
+      accentColor: "#4F8EF7",
+      badgeText: "AL",
+      pinned: true,
+      isSystem: false,
+      archived: false,
+      source: "paseo-bots" as const,
+      paseoBotsId: "paseo-bot-alpha",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      workspaceDir: "/tmp/paseo-bots/first-time-alpha",
+      createdAt: "",
+      updatedAt: "",
+    };
+
+    // 场景 A：配置 2 台主机、无匹配工作区且 hosts.list 失败/空 self -> 报错 1 次、0 创建、0 导航、锁释放后恢复成功
+    let hostsMode: "throw" | "empty_self" | "ok" = "throw";
+    let hostsListCalls = 0;
+    let createSessionRpcCalls = 0;
+    let workspaceOpenCalls = 0;
+    let directAgentCreateCalls = 0;
+    const openedAgents: Array<{ hostId: string; id: string }> = [];
+    const errorToasts: string[] = [];
+
+    (globalThis as Record<string, unknown>)[DATA_KEY] = {
+      ...makeSidebarFixtureData(),
+      rawWorkspaces: [],
+      rawAgents: [],
+      configuredHosts: [{ serverId: "srv-local-1" }, { serverId: "srv-remote-2" }],
+      hostDirectory: { data: undefined, status: "error" },
+      botsTeams: {
+        data: { bots: [paseoBot], sourcesDetected: { paseoBots: true, localStore: false } },
+        status: "success",
+      },
+    };
+    (globalThis as Record<string, unknown>)[TOAST_KEY] = {
+      show: (msg: string, opts?: { variant?: string }) => {
+        if (opts?.variant === "error") errorToasts.push(msg);
+      },
+    };
+    (globalThis as Record<string, unknown>)[QUERY_CLIENT_KEY] = {
+      invalidateQueries: async () => {},
+      fetchQuery: async (opts: { queryFn: () => Promise<unknown> }) => opts.queryFn(),
+    };
+    (globalThis as Record<string, unknown>)[RPC_KEY] = {
+      "multi_repo.bots_create_session": async () => {
+        createSessionRpcCalls += 1;
+        return {
+          status: "created",
+          agentId: "ag-unified-recovered",
+          workspaceId: "ws-unified-1",
+          botId: "paseo-bot-alpha",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          setupFingerprint: "fp-recovered",
+        };
+      },
+    };
+    (globalThis as Record<string, unknown>)[PASEO_KEY] = {
+      hosts: {
+        list: async () => {
+          hostsListCalls += 1;
+          if (hostsMode === "throw") throw new Error("hosts unavailable");
+          if (hostsMode === "empty_self") {
+            return { self: null, hosts: [{ serverId: "srv-local-1" }, { serverId: "srv-remote-2" }] };
+          }
+          return {
+            self: { serverId: "srv-local-1" },
+            hosts: [{ serverId: "srv-local-1" }, { serverId: "srv-remote-2" }],
+          };
+        },
+      },
+      providers: { snapshot: async () => ({ entries: [] }) },
+      config: { get: async () => ({ config: {} }) },
+      agents: {
+        create: async () => {
+          directAgentCreateCalls += 1;
+          return { id: "ag-direct-unexpected" };
+        },
+        ref: () => ({ archive: async () => {} }),
+      },
+      workspaces: {
+        open: async () => {
+          workspaceOpenCalls += 1;
+          return { id: "ws-unexpected", directory: paseoBot.workspaceDir };
+        },
+        ref: () => ({
+          agents: {
+            create: async () => {
+              directAgentCreateCalls += 1;
+              return { id: "ag-direct-unexpected" };
+            },
+          },
+        }),
+      },
+    };
+
+    const mounted = mountWithHarness(MultiRepoSidebar, {
+      theme: TEST_THEME as PluginSidebarViewProps["theme"],
+      layout: { platform: "web", compact: false },
+      active: { workspace: null, agent: null },
+      navigation: {
+        openProject: () => {},
+        openWorkspace: () => {},
+        openAgent: (ref: { hostId: string; id: string }) => {
+          openedAgents.push({ hostId: ref.hostId, id: ref.id });
+        },
+        openTerminal: () => {},
+      },
+    } as unknown as PluginSidebarViewProps);
+
+    try {
+      // 1) hosts.list 抛错：必须报错 1 次、0 创建、0 导航（严禁字面量 "local"），且释放防重入锁
+      const btn1 = findButtonByExactLabel(mounted.getNodes(), "为 Alpha Bot 新建会话");
+      assert.ok(btn1, "必须渲染 Alpha Bot 的 + 新建会话按钮");
+      await (btn1.props.onPress as () => Promise<void> | void)();
+      await flushMicrotasks();
+      assert.equal(hostsListCalls, 1, "首击必须尝试查询 hosts.list");
+      assert.equal(errorToasts.length, 1, "hosts.list 失败必须弹出 1 次错误提示");
+      assert.match(errorToasts[0]!, /Host 身份/);
+      assert.equal(createSessionRpcCalls, 0, "身份未明不得调用统一创建 RPC");
+      assert.equal(workspaceOpenCalls, 0, "身份未明不得回退本地打开工作区");
+      assert.equal(directAgentCreateCalls, 0, "身份未明不得回退本地直建会话");
+      assert.deepEqual(openedAgents, [], "身份未明不得以 local 触发导航");
+      const btnAfterFail = findButtonByExactLabel(mounted.getNodes(), "为 Alpha Bot 新建会话");
+      assert.equal(Boolean(btnAfterFail?.props.disabled), false, "失败后必须释放按钮禁用锁");
+
+      // 2) hosts.list 返回空 self：再次点击证明锁已释放，且空 self 同样拦截
+      hostsMode = "empty_self";
+      await (btnAfterFail!.props.onPress as () => Promise<void> | void)();
+      await flushMicrotasks();
+      assert.equal(hostsListCalls, 2, "锁释放后第二次点击必须重新触发查询");
+      assert.equal(errorToasts.length, 2, "未取得有效 self 时必须再次弹错阻断");
+      assert.equal(createSessionRpcCalls, 0);
+      assert.deepEqual(openedAgents, []);
+
+      // 3) hosts.list 恢复后第三次点击：走统一 RPC 并按真实 srv-local-1 导航
+      hostsMode = "ok";
+      const btnBeforeRecover = findButtonByExactLabel(mounted.getNodes(), "为 Alpha Bot 新建会话");
+      await (btnBeforeRecover!.props.onPress as () => Promise<void> | void)();
+      await flushMicrotasks();
+      assert.equal(errorToasts.length, 2, "恢复成功后不应新增错误提示");
+      assert.equal(createSessionRpcCalls, 1, "恢复后必须调用 1 次统一创建 RPC");
+      assert.deepEqual(openedAgents, [{ hostId: "srv-local-1", id: "ag-unified-recovered" }]);
+    } finally {
+      mounted.unmount();
+    }
+
+    // 场景 B：旧环境缺少 paseo.hosts.list 接口 -> 保留 "local" 兼容，不误拦截
+    let legacyRpcCalls = 0;
+    const legacyOpened: Array<{ hostId: string; id: string }> = [];
+    const legacyErrors: string[] = [];
+    (globalThis as Record<string, unknown>)[DATA_KEY] = {
+      ...makeSidebarFixtureData(),
+      rawWorkspaces: [],
+      rawAgents: [],
+      configuredHosts: [],
+      hostDirectory: { data: undefined, status: "success" },
+      botsTeams: {
+        data: { bots: [paseoBot], sourcesDetected: { paseoBots: true, localStore: false } },
+        status: "success",
+      },
+    };
+    (globalThis as Record<string, unknown>)[TOAST_KEY] = {
+      show: (msg: string, opts?: { variant?: string }) => {
+        if (opts?.variant === "error") legacyErrors.push(msg);
+      },
+    };
+    (globalThis as Record<string, unknown>)[RPC_KEY] = {
+      "multi_repo.bots_create_session": async () => {
+        legacyRpcCalls += 1;
+        return {
+          status: "created",
+          agentId: "ag-legacy-nav",
+          workspaceId: "ws-legacy-1",
+          botId: "paseo-bot-alpha",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          setupFingerprint: "fp-legacy",
+        };
+      },
+    };
+    (globalThis as Record<string, unknown>)[PASEO_KEY] = {
+      providers: { snapshot: async () => ({ entries: [] }) },
+      config: { get: async () => ({ config: {} }) },
+      agents: { create: async () => ({ id: "ag-unused" }), ref: () => ({ archive: async () => {} }) },
+      workspaces: { open: async () => ({ id: "ws-unused" }), ref: () => ({ agents: { create: async () => ({ id: "ag-unused" }) } }) },
+    };
+
+    const legacyMounted = mountWithHarness(MultiRepoSidebar, {
+      theme: TEST_THEME as PluginSidebarViewProps["theme"],
+      layout: { platform: "web", compact: false },
+      active: { workspace: null, agent: null },
+      navigation: {
+        openProject: () => {},
+        openWorkspace: () => {},
+        openAgent: (ref: { hostId: string; id: string }) => {
+          legacyOpened.push({ hostId: ref.hostId, id: ref.id });
+        },
+        openTerminal: () => {},
+      },
+    } as unknown as PluginSidebarViewProps);
+
+    try {
+      const legacyBtn = findButtonByExactLabel(legacyMounted.getNodes(), "为 Alpha Bot 新建会话");
+      assert.ok(legacyBtn);
+      await (legacyBtn.props.onPress as () => Promise<void> | void)();
+      await flushMicrotasks();
+      assert.deepEqual(legacyErrors, [], "旧环境无 hosts.list 时不应误报 Host 身份错误");
+      assert.equal(legacyRpcCalls, 1);
+      assert.deepEqual(legacyOpened, [{ hostId: "local", id: "ag-legacy-nav" }]);
+    } finally {
+      legacyMounted.unmount();
     }
   });
 });

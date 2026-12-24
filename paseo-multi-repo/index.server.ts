@@ -50,9 +50,14 @@ import {
 } from "./shared/rpc";
 import {
   createBotRpc,
+  createBotSessionRpc,
   listBotsAndTeamsRpc,
   updateBotRpc,
 } from "./shared/bots-teams";
+import {
+  BotsRpcClient,
+  createPaseoBotSession,
+} from "./server/bots-rpc-client";
 import {
   createLocalBot,
   loadBotsAndTeamsSnapshot,
@@ -151,6 +156,8 @@ export default function contribute(server: PluginServerContext) {
   const leadResendCache = new LeadResendCache(); // 改动原因：创建 MRA-001 T3 分界点后 Lead 重发内存缓存（10 分钟 TTL，上限 50）；业务背景：支撑 ai_resend_lead 幂等重发与 dispose 统一清理；影响范围：index.server.ts
   const externalTaskFeedReader = new ExternalTaskFeedReader(); // Phase B2：定时（30s）安全只读加载外部任务源并维护内存缓存
   externalTaskFeedReader.start();
+  const botsRpcClient = new BotsRpcClient();
+  botsRpcClient.warmup(); // 启动阶段非阻塞预热本地 Daemon 长连接，避免侧栏 Bot `+` 首击冷启动
   const multiRepoIndex: MultiRepoIndex = defaultMultiRepoIndex;
   let cachedSettings: MultiRepoSettings = DEFAULT_MULTI_REPO_SETTINGS;
 
@@ -669,6 +676,20 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  // 经 paseo-bots 统一闭环创建 Bot 会话（仅 4 类精确宿主不可用原文返回 fallback，其他异常一律返回脱敏 error）
+  handleRpc(createBotSessionRpc, async (input) => {
+    try {
+      return await createPaseoBotSession(input, { client: botsRpcClient });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "新建 Bot 会话失败");
+      return {
+        status: "error" as const,
+        errorCode: "RPC_ERROR",
+        error: redactSecrets(msg).replace(/\s+/g, " ").trim() || "新建 Bot 会话失败",
+      };
+    }
+  });
+
   // 只读投影 smartspace-bridge/melos-watch-state.json（fail-open，仅返回安全单号映射）
   handleRpc(getMelosWatchBindingsRpc, async () => {
     try {
@@ -776,6 +797,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     externalTaskFeedReader.stop();
+    botsRpcClient.dispose();
     claimBridge.stop();
     removeCaptureTurnHook();
     removeCaptureOpenHook();
