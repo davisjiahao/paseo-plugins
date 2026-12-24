@@ -4,13 +4,15 @@ import type { SettingsDefinition } from "@getpaseo/plugin"; // 引入设置定�
 import * as pluginClient from "@getpaseo/plugin/client"; // 命名空间导入宿主客户端 SDK，兼容打包器注入与 Node 单测环境
 import type { SettingsState } from "@getpaseo/plugin/client"; // 引入 Paseo SDK SettingsState 精确契约类型
 import type { ZodType } from "zod"; // 引入 Zod 泛型约束用于对齐 useSettings 类型签名
-import { deviceUiSettings } from "../../shared/schema"; // 引入 scope: "device" 的 11 字段设备级 UI 设置定义
+import { deviceUiSettings, personalAssistantBindingSettings } from "../../shared/schema"; // 引入 scope: "device" 的 14 字段 UI 设置与独立个人助理绑定设置
 import { // 引入 ui-store 模块级水合与单一写盘调度器接口
   bindDeviceUiStorePersistence, // 注册/注销写盘执行端点（支持多入口去重与卸载交接）
+  bindPersonalAssistantDevicePersistence, // R4：注册/注销原生个人助理绑定独立持久化端点
   hasHydratedDeviceUiStore, // 查询是否已完成首次设备水合，防止次级入口重复水合覆盖未落盘状态
   hydrateUiStoreFromDeviceSettings, // 将设备持久化文档安全清洗并合并至内存态（受 dirtyFields 保护）
   type DeviceUiPersistenceBinding, // 端点绑定句柄类型
   type DeviceUiSettingsStateLike, // 调度器消费的最小设置状态接口
+  type PersonalAssistantBindingSettingsStateLike, // R4：独立绑定文档设置状态最小接口
 } from "./ui-store"; // 指向同目录 ui-store 模块
 
 /**
@@ -88,3 +90,48 @@ export function DeviceUiStoreSync(): ReactElement | null { // 导出供 3 个顶
   } // 结束 Web 端短路守卫
   return createElement(NativeDeviceUiStoreSync); // 非 Web 端（iOS / Android）挂载内部 Hook 同步组件
 } // 结束 DeviceUiStoreSync 组件
+
+function NativePersonalAssistantBindingSync(): null {
+  const settings = useSafeSettings(personalAssistantBindingSettings);
+  const settingsRef = useRef<PersonalAssistantBindingSettingsStateLike | null>(
+    settings as PersonalAssistantBindingSettingsStateLike | null,
+  );
+  settingsRef.current = settings as PersonalAssistantBindingSettingsStateLike | null;
+  const bindingRef = useRef<DeviceUiPersistenceBinding | null>(null);
+
+  useEffect(() => {
+    if (!settingsRef.current) return;
+    const binding = bindPersonalAssistantDevicePersistence({
+      getState: () => settingsRef.current,
+    });
+    bindingRef.current = binding;
+    return () => {
+      binding.dispose();
+      if (bindingRef.current === binding) {
+        bindingRef.current = null;
+      }
+    };
+  }, []);
+
+  const settingsStatus = settings?.status ?? "loading";
+  const settingsRevision =
+    settings && (settings.status === "ready" || settings.status === "invalid")
+      ? settings.revision
+      : undefined;
+  const settingsValues = settings && settings.status === "ready" ? settings.values : undefined;
+
+  useEffect(() => {
+    if (!settings) return;
+    bindingRef.current?.notifyUpdated();
+  }, [settings, settingsStatus, settingsRevision, settingsValues]);
+
+  return null;
+}
+
+/** R4：非 Web 端个人助理绑定独立设备设置同步桥（Web 端短路返回 null，不污染 14 字段 ui_state）。 */
+export function PersonalAssistantBindingSync(): ReactElement | null {
+  if (Platform.OS === "web") {
+    return null;
+  }
+  return createElement(NativePersonalAssistantBindingSync);
+}

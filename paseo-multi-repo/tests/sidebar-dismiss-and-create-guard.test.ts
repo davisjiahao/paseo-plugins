@@ -1099,9 +1099,19 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         assertNavOrder("openScreen:default", "#1 极小 + 手动新建多仓");
         resetCounts();
 
-        // #3: V4 统一工作台「总控调度台」新建会话按钮（原独立自由对话「新建对话」已并入总控调度台）
+        // #3: 单层「个人助理」默认收起会话管理；点击右侧独立箭头展开后可完整访问旧「总控调度台」新建会话入口
+        assert.equal(
+          mounted.getNodes().find((n) => n.props.testID === "sidebar-personal-assistant-management-panel"),
+          undefined,
+          "个人助理会话管理面板默认必须收起",
+        );
+        const expandAssistantManageBtn = mounted.getNodes().find(
+          (n) => n.type === "Pressable" && n.props.testID === "sidebar-personal-assistant-manage-toggle",
+        );
+        assert.ok(expandAssistantManageBtn, "必须渲染个人助理右侧独立展开箭头");
+        (expandAssistantManageBtn.props.onPress as (e: unknown) => void)({ stopPropagation() {} });
         const newBotSessionBtn = findButtonByExactLabel(mounted.getNodes(), "为 总控调度台 新建会话");
-        assert.ok(newBotSessionBtn, "Bots 面板必须渲染「为 总控调度台 新建会话」按钮");
+        assert.ok(newBotSessionBtn, "展开会话管理后 Bots 面板必须渲染「为 总控调度台 新建会话」按钮");
         await (newBotSessionBtn.props.onPress as () => Promise<void> | void)();
         await flushMicrotasks();
         assert.deepEqual(openedAgents, ["ag-bot-new-1"], "#3 总控调度台新建会话必须打开权威新建 agentId");
@@ -1174,11 +1184,17 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
           "V4 统一工作台已移除 sidebar-tab-bots Tab",
         );
         const botSessionBtn = findButtonByExactLabel(mounted.getNodes(), "会话 值守机器人 · 机器人会话");
-        assert.ok(botSessionBtn, "同列统一工作台必须直接渲染「会话 值守机器人 · 机器人会话」");
+        assert.ok(botSessionBtn, "展开会话管理后必须渲染「会话 值守机器人 · 机器人会话」");
         (botSessionBtn.props.onPress as () => void)();
         assert.deepEqual(openedAgents, ["ag-bots-1"], "#10 Bots 会话权威 agentId");
         assertNavOrder("openAgent:ag-bots-1", "#10 Bots会话");
         resetCounts();
+        // 复位个人助理会话管理面板为默认收起态，保证后续矩阵轮次初始一致
+        const collapseAssistantManageBtn = mounted.getNodes().find(
+          (n) => n.type === "Pressable" && n.props.testID === "sidebar-personal-assistant-manage-toggle",
+        );
+        assert.ok(collapseAssistantManageBtn, "展开态必须保留收起箭头");
+        (collapseAssistantManageBtn.props.onPress as (e: unknown) => void)({ stopPropagation() {} });
 
         // #6: 多仓顶行 `+` -> CreateSessionModal 提交创建
         if (row.layout.platform === "web" && !row.layout.compact) {
@@ -1299,8 +1315,13 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
               }
             : undefined) as unknown as PluginSidebarViewProps["dismiss"], // 模拟运行期宿主可选省略 dismiss 回调的场景
         });
+        const fallbackExpandBtn = wsFallbackMounted.getNodes().find(
+          (n) => n.type === "Pressable" && n.props.testID === "sidebar-personal-assistant-manage-toggle",
+        );
+        assert.ok(fallbackExpandBtn, "缺少 chat/bots project 时仍必须渲染个人助理展开箭头");
+        (fallbackExpandBtn.props.onPress as (e: unknown) => void)({ stopPropagation() {} });
         const fallbackNewBotBtn = findButtonByExactLabel(wsFallbackMounted.getNodes(), "为 总控调度台 新建会话");
-        assert.ok(fallbackNewBotBtn, "缺少 chat/bots project 时仍必须渲染「为 总控调度台 新建会话」");
+        assert.ok(fallbackNewBotBtn, "缺少 chat/bots project 时展开会话管理后仍必须渲染「为 总控调度台 新建会话」");
         await (fallbackNewBotBtn.props.onPress as () => Promise<void> | void)();
         await flushMicrotasks();
         assert.deepEqual(openedAgents, ["ag-bot-new-2"], "#3 缺少 chat/bots project 兜底路径必须打开权威新建 agentId");
@@ -3256,6 +3277,11 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     } as unknown as PluginSidebarViewProps);
 
     try {
+      const toggle = mounted.getNodes().find(
+        n => n.type === "Pressable" && n.props.testID === "sidebar-personal-assistant-manage-toggle",
+      );
+      assert.ok(toggle, "应能展开个人助理会话管理以访问 Alpha Bot");
+      (toggle.props.onPress as () => void)();
       // 1) hosts.list 抛错：必须报错 1 次、0 创建、0 导航（严禁字面量 "local"），且释放防重入锁
       const btn1 = findButtonByExactLabel(mounted.getNodes(), "为 Alpha Bot 新建会话");
       assert.ok(btn1, "必须渲染 Alpha Bot 的 + 新建会话按钮");
@@ -3348,6 +3374,11 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     } as unknown as PluginSidebarViewProps);
 
     try {
+      const toggle = legacyMounted.getNodes().find(
+        n => n.type === "Pressable" && n.props.testID === "sidebar-personal-assistant-manage-toggle",
+      );
+      assert.ok(toggle, "应能展开个人助理会话管理以访问 Alpha Bot");
+      (toggle.props.onPress as () => void)();
       const legacyBtn = findButtonByExactLabel(legacyMounted.getNodes(), "为 Alpha Bot 新建会话");
       assert.ok(legacyBtn);
       await (legacyBtn.props.onPress as () => Promise<void> | void)();

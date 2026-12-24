@@ -801,6 +801,50 @@ export const sidebarSortSettings = defineSettings({ // 原生设置页和侧栏�
   schema: SidebarSortSettingsSchema, // 首次读取允许空文档。
 }); // 结束客户端排序设置定义。
 
+/** R4：单台 Host 的个人助理常驻主会话绑定条目 Schema（独立于 14 字段 ui_state）。 */
+export const PersonalAssistantBindingEntrySchema = z.object({
+  hostId: z.string().trim().min(1),
+  agentId: z.string().trim().min(1),
+  workspaceId: z.string().trim().min(1).optional(),
+  boundAt: z.string().trim().min(1),
+});
+
+/** R4：原生端个人助理绑定独立设备文档 Schema（宽容清洗坏条目，避免整份文档进入 invalid 锁死）。 */
+export const PersonalAssistantBindingSettingsSchema = z.object({
+  bindingByHost: z
+    .preprocess((value) => {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+      const out: Record<string, { hostId: string; agentId: string; workspaceId?: string; boundAt: string }> = {};
+      for (const [hostKey, raw] of Object.entries(value as Record<string, unknown>)) {
+        const cleanHost = hostKey.trim();
+        if (!cleanHost || typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+        const rec = raw as Record<string, unknown>;
+        const parsedHost = typeof rec.hostId === "string" ? rec.hostId.trim() : "";
+        const parsedAgent = typeof rec.agentId === "string" ? rec.agentId.trim() : "";
+        if (!parsedAgent || parsedHost !== cleanHost) continue;
+        const parsedWs = typeof rec.workspaceId === "string" && rec.workspaceId.trim() ? rec.workspaceId.trim() : undefined;
+        const parsedBoundAt = typeof rec.boundAt === "string" && rec.boundAt.trim() ? rec.boundAt.trim() : new Date(0).toISOString();
+        out[cleanHost] = {
+          hostId: cleanHost,
+          agentId: parsedAgent,
+          ...(parsedWs ? { workspaceId: parsedWs } : {}),
+          boundAt: parsedBoundAt,
+        };
+      }
+      return out;
+    }, z.record(z.string(), PersonalAssistantBindingEntrySchema))
+    .default(() => ({})),
+});
+export type PersonalAssistantBindingSettings = z.output<typeof PersonalAssistantBindingSettingsSchema>;
+
+/** R4：原生端个人助理绑定设备级设置定义（不注册于 index.server.ts，保持 14 字段 ui_state 契约零变更）。 */
+export const personalAssistantBindingSettings = defineSettings({
+  id: "personal_assistant_binding",
+  scope: "device",
+  version: 1,
+  schema: PersonalAssistantBindingSettingsSchema,
+});
+
 /**
  * `listBranches` 返回结构：包含默认分支、本地/远端分支与已被 worktree 占用的分支映射。
  */
