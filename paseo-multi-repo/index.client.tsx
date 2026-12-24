@@ -1,4 +1,5 @@
 import type { ComponentType } from "react";
+import * as pluginClient from "@getpaseo/plugin/client";
 import type {
   PluginClientContext,
   PluginScreenProps,
@@ -28,7 +29,7 @@ import {
   type PlanningComposerPillItemProps,
 } from "./client/wizard/PlanningChatBar";
 import { hasWebDom, isMobileOrCompact } from "./shared/layout";
-import { buildDchatTwinScreenParams } from "./shared/sidebar-task-flow";
+import { buildDchatTwinExternalUrl } from "./shared/sidebar-task-flow";
 
 export const CREATE_MULTI_REPO_SCREEN_ID = "create-multi-repo";
 export const MULTI_REPO_SETTINGS_SCREEN_ID = "multi-repo-settings";
@@ -37,44 +38,68 @@ export const MULTI_REPO_CHANGES_PANEL_ID = "multi-repo-changes";
 export const BOT_CONFIG_SCREEN_ID = "bot-config";
 export const PLANNING_CHAT_FOOTER_ITEM_ID = "multi-repo-planning-bar";
 export const PLANNING_COMPOSER_PILL_ITEM_ID = "multi-repo-planning-status";
-const MELOS_HUB_PLUGIN_ID = "melos-hub";
-const MELOS_HUB_BOARD_SCREEN_ID = "melos-board";
 
-interface CrossPluginOpenScreenInput {
-  readonly pluginId: string;
-  readonly screenId: string;
-  readonly params?: Record<string, string>;
+export interface OpenDchatTwinScreenHost {
+  readonly openExternalUrl?: unknown;
+  readonly serverId?: unknown;
+  readonly hostId?: unknown;
+  /** 仅保留类型兼容：Paseo 宿主 `client.openScreen` 硬绑定本插件作用域，严禁跨插件盲调。 */
+  readonly openScreen?: unknown;
+}
+
+export interface OpenDchatTwinScreenOptions {
+  readonly hostId?: string | null;
+  readonly navSeq?: number;
 }
 
 /**
- * 安全调用宿主 `openScreen` 打开 Work Hub D-Chat 分身轨道。
- * `@getpaseo/plugin@0.18.1` 的 `PluginOpenScreenInput` 未声明 `pluginId`，
- * 故经运行时守卫优先传入 `{ pluginId, screenId, params }`，宿主抛出异常时回退 `{ screenId, params }`。
+ * 探测并调用宿主 `openExternalUrl` 打开 `paseo://h/<hostId>/plugin/melos-hub/surface/melos-board?param.*`。
+ * 宿主 `client.openScreen` 硬绑定调用方插件（`paseo-multi-repo`）且忽略 `pluginId`，
+ * 故缺 `hostId` 或缺 `openExternalUrl` 时直接抛出交由 `MultiRepoSidebar` 降级，不再盲调必错的跨插件 `openScreen`。
  */
 export function openDchatTwinScreen(
-  host: { readonly openScreen?: unknown },
+  host: OpenDchatTwinScreenHost,
   dchatItemId?: string,
-): void {
-  if (typeof host.openScreen !== "function") {
-    throw new Error("宿主未提供 openScreen 能力");
+  options?: OpenDchatTwinScreenOptions,
+): Promise<void> | void {
+  const rawHostId =
+    typeof options?.hostId === "string" && options.hostId.trim()
+      ? options.hostId.trim()
+      : typeof host.serverId === "string" && host.serverId.trim()
+        ? host.serverId.trim()
+        : typeof host.hostId === "string" && host.hostId.trim()
+          ? host.hostId.trim()
+          : null;
+  const externalUrl = buildDchatTwinExternalUrl(rawHostId, dchatItemId, options?.navSeq);
+  if (!externalUrl) {
+    throw new Error("缺少有效 hostId，无法构造跨插件 D-Chat 分身直达链接");
   }
-  const openScreen = host.openScreen as (
-    input:
-      | CrossPluginOpenScreenInput
-      | { readonly screenId: string; readonly params?: Record<string, string> },
-  ) => void;
-  const params = buildDchatTwinScreenParams(dchatItemId);
-  try {
-    openScreen({
-      pluginId: MELOS_HUB_PLUGIN_ID,
-      screenId: MELOS_HUB_BOARD_SCREEN_ID,
-      params,
-    });
-  } catch {
-    openScreen({
-      screenId: MELOS_HUB_BOARD_SCREEN_ID,
-      params,
-    });
+  const hostOpenExternalUrl = host.openExternalUrl;
+  const moduleOpenExternalUrl = (pluginClient as { readonly openExternalUrl?: unknown })
+    .openExternalUrl;
+  const openExternal =
+    typeof hostOpenExternalUrl === "function"
+      ? {
+          fn: hostOpenExternalUrl as (url: string) => Promise<void> | void,
+          receiver: host,
+        }
+      : typeof moduleOpenExternalUrl === "function"
+        ? {
+            fn: moduleOpenExternalUrl as (url: string) => Promise<void> | void,
+            receiver: pluginClient,
+          }
+        : null;
+  if (!openExternal) {
+    throw new Error("宿主未提供 openExternalUrl 能力，交由侧栏降级导航");
+  }
+  // 保留方法调用时的原始 receiver（host 或 pluginClient），并原样透传同步抛错或异步 Promise 拒绝交由侧栏反馈
+  const pending = openExternal.fn.call(openExternal.receiver, externalUrl);
+  if (
+    pending &&
+    (typeof pending === "object" || typeof pending === "function") &&
+    typeof (pending as PromiseLike<unknown>).then === "function"
+  ) {
+    return Promise.resolve(pending).then(() => undefined);
   }
 }
 
@@ -162,35 +187,41 @@ export default function contribute(client: PluginClientContext) {
     Component: CreateWorkspaceScreenView,
   });
 
-  const hasClientOpenScreen =
-    typeof (client as { readonly openScreen?: unknown }).openScreen === "function";
-
-  const MultiRepoSidebarView = (props: PluginSidebarViewProps) => (
-    <MultiRepoSidebar
-      {...props}
-      onOpenCreateScreen={() => {
-        navigateAndDismiss(
-          () => client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID }),
-          props.dismiss,
-          props.layout,
-        );
-      }}
-      onOpenBotConfigScreen={(botId) => {
-        client.openScreen({
-          screenId: BOT_CONFIG_SCREEN_ID,
-          params: { botId },
-        });
-        if (isMobileOrCompact(props.layout)) props.dismiss?.();
-      }}
-      onOpenChangesPanel={openChangesPanel}
-      // 非 Web/原生环境经 openScreen 打开 Work Hub；Web 端保留跨插件 URL 分支，避免 0.18.1 同插件作用域 hijack
-      onOpenDchatTwin={
-        !hasWebDom(props.layout) && hasClientOpenScreen
-          ? (dchatItemId) => {
-              openDchatTwinScreen(client, dchatItemId);
-            }
-          : undefined
-      }
+  const MultiRepoSidebarView = (props: PluginSidebarViewProps) => {
+    const hasOpenExternalUrl =
+      typeof (client as { readonly openExternalUrl?: unknown }).openExternalUrl === "function" ||
+      typeof (pluginClient as { readonly openExternalUrl?: unknown }).openExternalUrl === "function";
+    return (
+      <MultiRepoSidebar
+        {...props}
+        onOpenCreateScreen={() => {
+          navigateAndDismiss(
+            () => client.openScreen({ screenId: CREATE_MULTI_REPO_SCREEN_ID }),
+            props.dismiss,
+            props.layout,
+          );
+        }}
+        onOpenBotConfigScreen={(botId) => {
+          client.openScreen({
+            screenId: BOT_CONFIG_SCREEN_ID,
+            params: { botId },
+          });
+          if (isMobileOrCompact(props.layout)) props.dismiss?.();
+        }}
+        onOpenChangesPanel={openChangesPanel}
+        // 非 Web/原生环境仅在探测到 openExternalUrl 时走 paseo://h/<hostId>/... 跨插件深链；
+        // Web 端保留跨插件 URL/pending-intent 分支，绝不盲调硬绑定本插件的 client.openScreen
+        onOpenDchatTwin={
+          !hasWebDom(props.layout) && hasOpenExternalUrl
+            ? (dchatItemId) =>
+                openDchatTwinScreen(client, dchatItemId, {
+                  hostId:
+                    props.active?.workspace?.hostId ??
+                    props.active?.agent?.hostId ??
+                    readClientExplicitHostId(),
+                })
+            : undefined
+        }
       onOpenExternalPanel={(workspaceId, hostId, panelId, workspaceRef) => {
         const cleanWorkspaceId = workspaceId.trim();
         const cleanHostId = hostId.trim();
@@ -241,7 +272,8 @@ export default function contribute(client: PluginClientContext) {
         }
       }}
     />
-  );
+    );
+  };
 
   const disposeSidebarView = client.addSidebarView({
     id: MULTI_REPO_SIDEBAR_VIEW_ID,

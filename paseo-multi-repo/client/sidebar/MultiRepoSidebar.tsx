@@ -108,6 +108,7 @@ import {
   buildDchatTwinSurfaceUrl,
   buildTaskFlowModel,
   clearPendingDchatTwinNav,
+  DCHAT_TWIN_PENDING_NAV_KEY,
   dispatchDchatTwinNavEvent,
   isManagedBotPathHint,
   mergeTaskFlowWorkspaces,
@@ -245,7 +246,7 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   /** 需求 5：Bot 详情抽屉进入本插件内置完整配置页兜底入口。 */
   readonly onOpenBotConfigScreen?: (botId: string) => void;
   /** 可选：打开 Work Hub D-Chat 数字分身收件箱回调（缺省走 Web URL 参数路由或降级点击 Work Hub 导航项）。 */
-  readonly onOpenDchatTwin?: (dchatItemId?: string) => void;
+  readonly onOpenDchatTwin?: (dchatItemId?: string) => Promise<void> | void;
 }
 
 const QUICK_CREATE_LOCK_MS = 3_000; // 改动原因：MOB001-T02 定义 #8 快捷创建后置跳转失败防重送锁时长（3000ms）；业务背景：创建落盘后 3 秒内同 key 重复点击不重发创建 RPC；影响范围：executeQuickCreateSessionFlow
@@ -4994,6 +4995,7 @@ export function MultiRepoSidebar({
   const requestExternalTaskOpen = useRpc(requestExternalTaskOpenRpc);
   const startingTaskFlowRef = useRef(false);
   const retryingPlanningKeysRef = useRef<Set<string>>(new Set());
+  const dchatTwinOpenSeqRef = useRef(0);
   const queryClient = useQueryClient();
   const toast = useToast();
 
@@ -7110,94 +7112,134 @@ export function MultiRepoSidebar({
     ],
   );
 
-  // 打开 Work Hub D-Chat 数字分身轨道：优先携带 tab=tasks&track=dchat[&dchatItemId]，失败时降级打开 Work Hub 主屏
+  // 打开 Work Hub D-Chat 数字分身轨道：原生直达仅在打开成功后收起抽屉一次，失败时绝不静默跳默认看板
   const handleOpenDchatTwin = useCallback(
     (dchatItemId?: string) => {
-      if (onOpenDchatTwin) {
-        try {
-          navigateAndDismiss(() => onOpenDchatTwin(dchatItemId), dismiss, layout);
-          return;
-        } catch {
-          // 外部回调失败时不阻塞侧栏，继续降级至下方 Web URL/导航项/提示
-        }
-      }
       const workHubNavItem = globalNavItems.find(
         (item) =>
           Boolean(item.testId?.toLowerCase().startsWith("plugin-sidebar-melos-hub-")) ||
           /work hub|melos/i.test(item.label),
       );
-      if (hasWebDomAccess) {
-        const g = globalThis as {
-          readonly location?: { readonly pathname?: string };
-          readonly history?: {
-            readonly pushState?: (state: unknown, title: string, url: string) => void;
+      const runFallback = (afterOpenFailure: boolean) => {
+        if (hasWebDomAccess) {
+          const g = globalThis as {
+            readonly location?: { readonly pathname?: string };
+            readonly history?: {
+              readonly pushState?: (state: unknown, title: string, url: string) => void;
+            };
+            readonly dispatchEvent?: (event: unknown) => boolean;
+            readonly PopStateEvent?: new (type: string) => unknown;
+            readonly Event?: new (type: string) => unknown;
+            [key: string]: unknown;
           };
-          readonly dispatchEvent?: (event: unknown) => boolean;
-          readonly PopStateEvent?: new (type: string) => unknown;
-          readonly Event?: new (type: string) => unknown;
-          [key: string]: unknown;
-        };
-        // 写入短时效跨插件一次性意图（10s TTL，melos-board 挂载或收到事件后立即清除），
-        // 解决 Electron 桌面端非 /h/<hostId> pathname 及宿主侧栏按钮无 params 直落默认看板的问题
-        writePendingDchatTwinNav(g, dchatItemId);
-        if (workHubNavItem) {
-          try {
-            navigateAndDismiss(
-              () => {
-                if (!selectExternalNavItem(workHubNavItem, true)) {
-                  throw new Error("work hub nav click returned false");
-                }
-                dispatchDchatTwinNavEvent(g);
-              },
-              dismiss,
-              layout,
-            );
+          // 写入短时效跨插件一次性意图（10s TTL，melos-board 挂载或收到事件后立即清除），
+          // 解决 Electron 桌面端非 /h/<hostId> pathname 及宿主侧栏按钮无 params 直落默认看板的问题
+          writePendingDchatTwinNav(g, dchatItemId);
+          // 前台工作台会同步取走意图。再次点宿主入口会新开默认看板，盖住已选中的详情。
+          dispatchDchatTwinNavEvent(g);
+          if (g[DCHAT_TWIN_PENDING_NAV_KEY] === undefined) {
+            navigateAndDismiss(() => {}, dismiss, layout);
             return;
-          } catch {
-            // 侧栏主入口点击异常或明确失败时继续降级至 URL 跳转
           }
-        }
-        const targetUrl = buildDchatTwinSurfaceUrl(g.location?.pathname, dchatItemId);
-        if (targetUrl && typeof g.history?.pushState === "function" && typeof g.dispatchEvent === "function") {
-          try {
-            navigateAndDismiss(
-              () => {
-                g.history!.pushState!(null, "", targetUrl);
-                const event =
-                  typeof g.PopStateEvent === "function"
-                    ? new g.PopStateEvent("popstate")
-                    : typeof g.Event === "function"
-                      ? new g.Event("popstate")
-                      : null;
-                if (event) {
-                  g.dispatchEvent!(event);
-                }
-                dispatchDchatTwinNavEvent(g);
-              },
-              dismiss,
-              layout,
-            );
-            setExternalPluginActive(true);
-            queueMicrotask(() => hostNavRailController.current?.rescan());
-            setTimeout(() => hostNavRailController.current?.rescan(), 120);
-            return;
-          } catch {
-            // URL 导航失败时继续降级至提示
+          if (workHubNavItem) {
+            try {
+              navigateAndDismiss(
+                () => {
+                  if (!selectExternalNavItem(workHubNavItem, true)) {
+                    throw new Error("work hub nav click returned false");
+                  }
+                },
+                dismiss,
+                layout,
+              );
+              return;
+            } catch {
+              // 侧栏主入口点击异常或明确失败时继续降级至 URL 跳转
+            }
           }
+          const targetUrl = buildDchatTwinSurfaceUrl(g.location?.pathname, dchatItemId);
+          if (targetUrl && typeof g.history?.pushState === "function" && typeof g.dispatchEvent === "function") {
+            try {
+              navigateAndDismiss(
+                () => {
+                  g.history!.pushState!(null, "", targetUrl);
+                  const event =
+                    typeof g.PopStateEvent === "function"
+                      ? new g.PopStateEvent("popstate")
+                      : typeof g.Event === "function"
+                        ? new g.Event("popstate")
+                        : null;
+                  if (event) {
+                    g.dispatchEvent!(event);
+                  }
+                  dispatchDchatTwinNavEvent(g);
+                },
+                dismiss,
+                layout,
+              );
+              setExternalPluginActive(true);
+              queueMicrotask(() => hostNavRailController.current?.rescan());
+              setTimeout(() => hostNavRailController.current?.rescan(), 120);
+              return;
+            } catch {
+              // URL 导航失败时继续降级至提示
+            }
+          }
+          // 未能触发任何导航路径时立即清理未送达意图，防止后续手动点击 Work Hub 误跳
+          clearPendingDchatTwinNav(g);
         }
-        // 未能触发任何导航路径时立即清理未送达意图，防止后续手动点击 Work Hub 误跳
-        clearPendingDchatTwinNav(g);
-      }
-      if (!hasWebDomAccess && workHubNavItem) {
-        navigateAndDismiss(() => handleSelectExternalNavItem(workHubNavItem), dismiss, layout);
+        // 原生端无 Web DOM 无法通过 pending 意图或 URL 参数直达分身，禁止静默点击默认 Work Hub 看板或收起抽屉
+        if (afterOpenFailure) {
+          toast.show("打开 D-Chat 分身失败，请从导航进入 Work Hub → 任务 → D-Chat 分身", {
+            variant: "error",
+          });
+          return;
+        }
+        toast.show(
+          hasWebDomAccess
+            ? "请从左侧导航打开 Work Hub 查看 D-Chat 分身"
+            : "无法直达 D-Chat 分身，请从导航进入 Work Hub → 任务 → D-Chat 分身",
+          { variant: hasWebDomAccess ? "info" : "error" },
+        );
+      };
+
+      if (onOpenDchatTwin) {
+        const seq = ++dchatTwinOpenSeqRef.current;
+        let openResult: Promise<void> | void;
+        try {
+          openResult = onOpenDchatTwin(dchatItemId);
+        } catch {
+          // 同步异常：不收起抽屉，按目标降级或弹出明确错误指引
+          runFallback(true);
+          return;
+        }
+        if (
+          openResult &&
+          (typeof openResult === "object" || typeof openResult === "function") &&
+          typeof (openResult as PromiseLike<unknown>).then === "function"
+        ) {
+          // 异步打开在 settle 前严禁收起抽屉；以 seq 防止旧请求覆盖新点击结果
+          void Promise.resolve(openResult).then(
+            () => {
+              if (!isMountedRef.current || seq !== dchatTwinOpenSeqRef.current) return;
+              navigateAndDismiss(() => {}, dismiss, layout);
+            },
+            () => {
+              if (!isMountedRef.current || seq !== dchatTwinOpenSeqRef.current) return;
+              runFallback(true);
+            },
+          );
+          return;
+        }
+        navigateAndDismiss(() => {}, dismiss, layout);
         return;
       }
-      toast.show("请从左侧导航打开 Work Hub 查看 D-Chat 分身", { variant: "info" });
+
+      runFallback(false);
     },
     [
       dismiss,
       globalNavItems,
-      handleSelectExternalNavItem,
       hasWebDomAccess,
       layout,
       onOpenDchatTwin,

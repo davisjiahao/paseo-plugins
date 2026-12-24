@@ -1727,6 +1727,8 @@ export function filterTaskFlowModel(model: TaskFlowModel, query: string): TaskFl
   };
 }
 
+export type DchatTwinAiDraftStatus = "idle" | "generating" | "ready" | "failed";
+
 /**
  * Work Hub D-Chat 数字分身跨插件只读摘要条目（对应 SPEC §2.1 `sidebar-summary.json`）。
  * 纯数据结构，供服务端读取器、RPC 契约与 V2 任务流侧栏共享。
@@ -1739,11 +1741,14 @@ export interface DchatTwinSummaryUrgentItem {
   readonly kind: string;
   readonly level: "L0" | "L1" | "L2";
   readonly linkedIssueIdentifier?: string;
+  readonly displayRef?: string;
+  readonly aiDraftStatus?: DchatTwinAiDraftStatus;
+  readonly aiSummary?: string;
   readonly updatedAt: string;
 }
 
 /**
- * 归一化后的 D-Chat 数字分身侧栏摘要（含 TTL 过期标记 `stale`）。
+ * 归一化后的 D-Chat 数字分身侧栏摘要（含 TTL 过期标记 `stale` 与可选 V0.4 扩展字段）。
  */
 export interface DchatTwinSidebarSummary {
   readonly version: 1;
@@ -1755,6 +1760,10 @@ export interface DchatTwinSidebarSummary {
   readonly pendingCount: number;
   readonly urgentApprovalCount: number;
   readonly autoHandledTodayCount: number;
+  readonly archivedCount?: number;
+  readonly windowDays?: number;
+  readonly botBoundLabel?: string;
+  readonly aiAutoDraftEnabled?: boolean;
   readonly urgentItems: readonly DchatTwinSummaryUrgentItem[];
 }
 
@@ -1793,6 +1802,26 @@ export function extractDchatUrgentDisplayRef(
 }
 
 /**
+ * 格式化 D-Chat 数字分身预览项相对时间（如 `44分钟前` / `2天前`）。
+ */
+export function formatDchatRelativeTime(
+  updatedAtIso: string | null | undefined,
+  nowMs = Date.now(),
+): string {
+  const updatedAtMs = parseTimestampMs(updatedAtIso);
+  if (updatedAtMs <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - updatedAtMs) / 1000));
+  if (diffSec < 60) return "刚刚";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay < 30) return `${diffDay}天前`;
+  return `${Math.floor(diffDay / 30)}个月前`;
+}
+
+/**
  * 按任务流搜索关键词过滤 D-Chat 高优待拍板条目（空查询原样返回）。
  */
 export function filterDchatTwinUrgentItems(
@@ -1807,6 +1836,8 @@ export function filterDchatTwinUrgentItems(
         item.title,
         item.senderName,
         item.linkedIssueIdentifier,
+        item.displayRef,
+        item.aiSummary,
         extractDchatUrgentDisplayRef(item) ?? undefined,
         item.level,
         item.kind,
@@ -1871,19 +1902,43 @@ export function dispatchDchatTwinNavEvent(hostGlobal: {
 }
 
 /**
- * 基于当前宿主 Web pathname（须含 `/h/<hostId>` 前缀）生成直达 Work Hub D-Chat 轨道的 URL；
+ * 基于当前宿主 Web pathname（须含 `/h/<hostId>` 前缀）生成直达 Work Hub D-Chat 轨道的 URL。
+ * Paseo 宿主模块 2769 `pluginScreenParamsFromRoute` 强制要求 query 参数携带 `param.` 前缀，
+ * 并附 `param.navSeq` 确保重复点击同一条目也能触发路由与参数消费。
  * 无法识别 host 前缀时返回 null，交由调用方降级点击左侧 Work Hub 导航项打开主屏。
  */
 export function buildDchatTwinSurfaceUrl(
   pathname: string | null | undefined,
   dchatItemId?: string,
+  navSeq?: number,
 ): string | null {
   if (!pathname) return null;
   const hostPrefixMatch = /^(\/h\/[^/?#]+)/.exec(pathname.trim());
   if (!hostPrefixMatch) return null;
   const params = buildDchatTwinScreenParams(dchatItemId);
-  const queryParts = Object.entries(params).map(
-    ([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`,
+  const seq =
+    typeof navSeq === "number" && Number.isFinite(navSeq) ? Math.trunc(navSeq) : Date.now();
+  const queryParts = Object.entries({ ...params, navSeq: String(seq) }).map(
+    ([key, value]) => `param.${encodeURIComponent(key)}=${encodeURIComponent(value)}`,
   );
   return `${hostPrefixMatch[1]}/plugin/melos-hub/surface/melos-board?${queryParts.join("&")}`;
+}
+
+/**
+ * 构造供宿主 `openExternalUrl` 跨插件直达 Work Hub D-Chat 轨道的 `paseo://` 深链。
+ * 无有效 `hostId` 或含非法路径/空白分隔符时返回 null，绝不拼装不安全深链。
+ */
+export function buildDchatTwinExternalUrl(
+  hostId: string | null | undefined,
+  dchatItemId?: string,
+  navSeq?: number,
+): string | null {
+  const cleanHostId = typeof hostId === "string" ? hostId.trim() : "";
+  if (!cleanHostId || /[\s/?#\0]/.test(cleanHostId)) return null;
+  const surfaceUrl = buildDchatTwinSurfaceUrl(
+    `/h/${encodeURIComponent(cleanHostId)}`,
+    dchatItemId,
+    navSeq,
+  );
+  return surfaceUrl ? `paseo:/${surfaceUrl}` : null;
 }

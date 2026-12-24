@@ -484,6 +484,8 @@ export const getRepoPrFeedbackRpc = defineRpc({
  * 跨插件只读摘要文件 `melos-hub/dchat-twin/sidebar-summary.json` 原始输入 Schema（严格校验 version === 1，
  * Zod 默认 strip 模式自动剥离任意未知敏感字段）。
  */
+export const DchatTwinAiDraftStatusSchema = z.enum(["idle", "generating", "ready", "failed"]);
+
 export const DchatTwinSummaryUrgentItemInputSchema = z.object({
   // 输入层放宽为 z.string()，防止单条超长/纯空白/带首尾空白 ID 拖垮整份摘要；逐项严格校验在 normalizeUrgentItem 完成
   id: z.string(),
@@ -493,6 +495,9 @@ export const DchatTwinSummaryUrgentItemInputSchema = z.object({
   kind: z.string().trim().min(1).max(32),
   level: z.enum(["L0", "L1", "L2"]),
   linkedIssueIdentifier: z.string().trim().max(64).nullable().optional(),
+  displayRef: z.string().max(64).nullable().optional(),
+  aiDraftStatus: DchatTwinAiDraftStatusSchema.nullable().optional(),
+  aiSummary: z.string().max(240).nullable().optional(),
   updatedAt: z.string().trim().min(1).max(64),
 });
 
@@ -505,6 +510,10 @@ export const DchatTwinSidebarSummaryInputSchema = z.object({
   pendingCount: z.number().int().nonnegative(),
   urgentApprovalCount: z.number().int().nonnegative(),
   autoHandledTodayCount: z.number().int().nonnegative(),
+  archivedCount: z.number().int().nonnegative().nullable().optional(),
+  windowDays: z.number().int().positive().nullable().optional(),
+  botBoundLabel: z.string().max(120).nullable().optional(),
+  aiAutoDraftEnabled: z.boolean().nullable().optional(),
   urgentItems: z.array(DchatTwinSummaryUrgentItemInputSchema).max(50),
 });
 
@@ -513,10 +522,17 @@ export const DchatTwinSummaryUrgentItemOutputSchema =
   DchatTwinSummaryUrgentItemInputSchema.extend({
     id: z.string().min(1).max(256),
     linkedIssueIdentifier: z.string().trim().max(64).optional(),
+    displayRef: z.string().trim().max(32).optional(),
+    aiDraftStatus: DchatTwinAiDraftStatusSchema.optional(),
+    aiSummary: z.string().trim().max(120).optional(),
   });
 
 /** 经服务端脱敏与 TTL 判定后返回给侧栏的归一化摘要 Schema。 */
 export const DchatTwinSidebarSummaryOutputSchema = DchatTwinSidebarSummaryInputSchema.extend({
+  archivedCount: z.number().int().nonnegative().optional(),
+  windowDays: z.number().int().positive().optional(),
+  botBoundLabel: z.string().trim().max(64).optional(),
+  aiAutoDraftEnabled: z.boolean().optional(),
   urgentItems: z.array(DchatTwinSummaryUrgentItemOutputSchema).max(50).readonly(),
   stale: z.boolean(),
 });
