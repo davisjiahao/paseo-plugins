@@ -16,6 +16,7 @@ import {
   providersDiscoverModelsRpc,
   providersDebugBridgeRpc, // P4-A：协议转换调试台 RPC
   providersGatewayEventsRpc,
+  providersGetQuotasRpc,
   providersListRpc,
   providersPreviewGroupRpc, // B1a：只读路由组干跑预览 RPC
   providersProbeDraftRpc, // B1a：未落盘供应商草稿连通性探测 RPC
@@ -43,6 +44,7 @@ import {
   validateAccountModes,
 } from "./helpers/upstream-request"; // 复用与网关一致的 URL/鉴权/目标绑定规则
 import type { OAuthService, ProvidersStore } from "./oauth/service"; // 引入状态存储与 OAuth 服务
+import type { ProviderQuotaService } from "./quota"; // 引入脱敏剩余额度查询服务
 import { type ProvidersGateway, resolveRoutingGroupPlan } from "./router/gateway"; // 改动原因：复用网关共享路由计划解析纯函数与网关流水句柄；影响范围：providers/rpc.ts
 import { validateSafeRegexPattern } from "./router/middleware"; // 引入统一安全正则校验（防语法错误与 ReDoS）
 import type { ProvidersModuleOptions, StoredRoutingGroup, StoredRoutingGroupMember, StoredUpstreamAccount } from "./types"; // 引入持久化账号、路由组与模块选项结构
@@ -216,6 +218,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
   oauth: OAuthService,
   options: ProvidersModuleOptions = {},
   gateway?: ProvidersGateway,
+  quota?: ProviderQuotaService,
 ): void {
   const { server } = ctx;
 
@@ -225,6 +228,25 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       ok: true as const,
       accounts: section.accounts.map((acct) => store.toAccountView(acct)),
       groups: section.groups.map(toRoutingGroupView),
+    };
+  });
+
+  server.handle(providersGetQuotasRpc, async (input) => { // 1.5 只读查询脱敏剩余额度与余额（官方白名单、内存单飞缓存）
+    if (!quota) {
+      return {
+        ok: true as const,
+        fetchedAt: new Date(ctx.clock.now()).toISOString(),
+        quotas: {},
+      };
+    }
+    const result = await quota.getQuotas({
+      accountIds: input.accountIds,
+      forceRefresh: input.forceRefresh,
+    });
+    return {
+      ok: true as const,
+      fetchedAt: result.fetchedAt,
+      quotas: result.quotas,
     };
   });
 

@@ -19,6 +19,7 @@ import type {
 } from "../../../shared/provider-presets"; // 引入共享预设与路径/鉴权模式类型
 import {
   type ProviderModelMetadata,
+  type ProviderQuotaView,
   eventsStreamSubscription,
   oauthCancelRpc,
   oauthStartRpc,
@@ -27,6 +28,7 @@ import {
   providersDeleteAccountRpc,
   providersDeleteGroupRpc,
   providersDiscoverModelsRpc,
+  providersGetQuotasRpc,
   providersListRpc,
   providersPreviewGroupRpc,
   providersProbeDraftRpc,
@@ -36,7 +38,7 @@ import {
   providersToggleGroupRpc,
   providersUpsertAccountRpc,
   providersUpsertGroupRpc,
-} from "../../../shared/rpc"; // 引入 Providers、路由组与 OAuth RPC 契约
+} from "../../../shared/rpc"; // 引入 Providers、路由组、剩余额度与 OAuth RPC 契约
 import type { ClientTabProps } from "../../../shared/types"; // 引入统一前端 Tab 入参类型（含 layout）
 import { ConfirmModal } from "../../shell/ConfirmModal"; // 复用全站破坏性操作二次确认弹窗
 import {
@@ -87,13 +89,26 @@ import {
   type TargetTransitionResult,
 } from "./providerPresetHelpers"; // 复用既有预设与模型元数据纯状态路径（applyBaseUrlChangeToEditorState 内部委托 applyBaseUrlChangeToDraft 目标守卫）
 import {
+  aggregateAccountsIntoCards,
+  beginQuotaRequest,
+  buildSiblingSyncPayloads,
+  canApplyQuotaResult,
+  chunkAccountIds,
+  createQuotaRequestGuardState,
+  deleteAggregatedCardMembers,
   filterAccountsByCategory,
+  filterAggregatedCards,
+  filterVendorGroupsByCardPredicate,
+  finishQuotaRequest,
   groupAccountsByVendor,
   isAccountHealthy,
   isAccountNeedsAttention,
+  MAX_QUOTA_BATCH_SIZE,
+  resolveAggregatedCardQuota,
   type AccountFilterCategory,
   type AccountView,
-} from "./providers-grouping"; // 引入厂商归组与状态筛选纯函数
+  type AggregatedAccountCard,
+} from "./providers-grouping"; // 引入厂商归组、账号主卡聚合、额度保护与同步/删号纯函数
 import {
   createEditRouteGroupDraft,
   createEmptyRouteGroupDraft,
@@ -135,7 +150,7 @@ interface ActiveOAuthSession { // 当前活跃或刚结束的 OAuth 会话展示
 }
 
 type ConfirmDeleteTarget =
-  | { kind: "account"; account: AccountView; affectedGroups: string[] }
+  | { kind: "account_group"; card: AggregatedAccountCard; affectedGroups: string[] }
   | { kind: "group"; group: RoutingGroupView };
 
 const OAUTH_PROVIDERS: readonly { value: OAuthProvider; label: string; hint: string }[] = [
@@ -198,11 +213,12 @@ export function ProvidersTab({
 }: ClientTabProps) {
   const { width: windowWidth } = useWindowDimensions();
   const isCompact = isCompactViewport(layout, windowWidth);
-  const isExtraWide = !isCompact && windowWidth >= 1020; // 宽视口支持同厂商 ≥3 协议自动 3 列并排
+  const isWideDesktop = !isCompact && windowWidth >= 1050; // 宽>=1050 时聚合卡双列，窄屏单列
   const derived = useMemo(() => derivePccTheme(theme), [theme]);
   const toast = useToast();
 
   const listProviders = useRpc(providersListRpc);
+  const getQuotas = useRpc(providersGetQuotasRpc);
   const discoverModels = useRpc(providersDiscoverModelsRpc);
   const probeDraft = useRpc(providersProbeDraftRpc);
   const upsertAccount = useRpc(providersUpsertAccountRpc);
@@ -229,14 +245,22 @@ export function ProvidersTab({
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<AccountView[]>([]);
+  const accountsRef = useRef<AccountView[]>(accounts);
+  accountsRef.current = accounts;
   const [groups, setGroups] = useState<RoutingGroupView[]>([]);
   const [testResults, setTestResults] = useState<Record<string, AccountProbeResult>>({});
+  const [quotasByAccountId, setQuotasByAccountId] = useState<Record<string, ProviderQuotaView>>({});
+  const [loadingQuotaCardKeys, setLoadingQuotaCardKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const quotaGuardRef = useRef(createQuotaRequestGuardState());
   const [groupTestResults, setGroupTestResults] = useState<Record<string, GroupTestCacheEntry>>({});
   const [testingGroupId, setTestingGroupId] = useState<string | null>(null);
 
   // 账号新增/编辑弹窗状态（刷新列表时绝不覆盖未关闭草稿）
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const editingSiblingIdsRef = useRef<string[]>([]);
+  const accountSubmittingRef = useRef(false);
+  const deleteSubmittingRef = useRef(false);
   const [editingBaseline, setEditingBaseline] = useState<AccountTargetBaseline | null>(null);
   const [editorState, setEditorState] = useState<AccountEditorState>(createEmptyAccountEditorState);
   const editorStateRef = useRef<AccountEditorState>(editorState);
@@ -284,14 +308,96 @@ export function ProvidersTab({
   const oauthLaunchOpIdRef = useRef(0);
   const oauthLaunchGateRef = useRef(createOAuthLaunchGateState());
 
+  const fetchQuotasForAccounts = useCallback(
+    async (accountIds: readonly string[], forceRefresh: boolean, cardKey?: string) => {
+      if (accountIds.length === 0) return;
+      const guard = quotaGuardRef.current;
+      const { reqSeq, targetIds } = beginQuotaRequest(guard, accountIds, forceRefresh);
+      if (targetIds.length === 0) return;
+      const targetIdSet = new Set(targetIds);
+      if (cardKey) {
+        setLoadingQuotaCardKeys((prev) => {
+          const next = new Set(prev);
+          next.add(cardKey);
+          return next;
+        });
+      }
+      try {
+        // 按单批上限 <=100 分片并发查询，避免超出 RPC Zod .max(100)
+        const batches = chunkAccountIds(targetIds, MAX_QUOTA_BATCH_SIZE);
+        const settled = await Promise.allSettled(
+          batches.map((batch) => getQuotas({ accountIds: batch, forceRefresh })),
+        );
+        const mergedQuotas: Record<string, ProviderQuotaView> = {};
+        let firstError: unknown;
+        let hasError = false;
+        for (const entry of settled) {
+          if (entry.status === "fulfilled") {
+            Object.assign(mergedQuotas, entry.value.quotas);
+          } else if (!hasError) {
+            hasError = true;
+            firstError = entry.reason;
+          }
+        }
+        if (Object.keys(mergedQuotas).length > 0) {
+          setQuotasByAccountId((prev) => {
+            const next = { ...prev };
+            for (const [acctId, view] of Object.entries(mergedQuotas)) {
+              if (!targetIdSet.has(acctId)) continue;
+              // 防旧异步响应或在途 forceRefresh 期间的后台读数覆盖新值
+              if (canApplyQuotaResult(guard, acctId, reqSeq, forceRefresh)) {
+                next[acctId] = view;
+              }
+            }
+            return next;
+          });
+        }
+        if (hasError && forceRefresh) {
+          toast.error(firstError instanceof Error ? firstError.message : "刷新剩余额度失败");
+        }
+      } finally {
+        finishQuotaRequest(guard, targetIds, forceRefresh);
+        if (cardKey) {
+          setLoadingQuotaCardKeys((prev) => {
+            if (!prev.has(cardKey)) return prev;
+            const next = new Set(prev);
+            next.delete(cardKey);
+            return next;
+          });
+        }
+      }
+    },
+    [getQuotas, toast],
+  );
+
+  const handleRefreshCardQuota = useCallback(
+    (card: AggregatedAccountCard) => {
+      if (loadingQuotaCardKeys.has(card.cardKey)) return;
+      void fetchQuotasForAccounts(
+        card.members.map((m) => m.accountId),
+        true,
+        card.cardKey,
+      );
+    },
+    [fetchQuotasForAccounts, loadingQuotaCardKeys],
+  );
+
   const refreshProviders = useCallback(async () => { // 只读刷新列表并严格保护未关闭弹窗草稿
     const seq = ++loadSeqRef.current;
     try {
       const res = await listProviders({});
       if (seq !== loadSeqRef.current) return;
-      setAccounts(res.accounts as AccountView[]);
+      const nextAccounts = res.accounts as AccountView[];
+      accountsRef.current = nextAccounts;
+      setAccounts(nextAccounts);
       setGroups(res.groups as RoutingGroupView[]);
       setLoadError(null);
+      if (nextAccounts.length > 0) {
+        void fetchQuotasForAccounts(
+          nextAccounts.map((a) => a.accountId),
+          false,
+        );
+      }
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "加载模型与路由列表失败";
@@ -302,7 +408,7 @@ export function ProvidersTab({
         setInitialLoading(false);
       }
     }
-  }, [listProviders, toast]);
+  }, [fetchQuotasForAccounts, listProviders, toast]);
 
   useEffect(() => {
     void refreshProviders();
@@ -376,15 +482,30 @@ export function ProvidersTab({
   const attentionTotal = useMemo(() => accounts.filter(isAccountNeedsAttention).length, [accounts]);
   const oauthAccountCount = useMemo(() => accounts.filter((a) => a.authType === "oauth").length, [accounts]);
 
-  const searchedAccounts = useMemo(
-    () => filterAccountsBySearch(accounts, searchQuery),
+  // 先基于全量 accounts 聚合完整主卡，再按搜索/筛选条件过滤整张主卡，确保编辑/删除始终包含完整 members
+  const allVendorGroups = useMemo(() => groupAccountsByVendor(accounts), [accounts]);
+  const allFlatAggregatedCards = useMemo(() => aggregateAccountsIntoCards(accounts), [accounts]);
+  const searchedAccountIds = useMemo(
+    () => new Set(filterAccountsBySearch(accounts, searchQuery).map((a) => a.accountId)),
     [accounts, searchQuery],
   );
-  const filteredAccounts = useMemo(
-    () => filterAccountsByCategory(searchedAccounts, accountCategory),
-    [accountCategory, searchedAccounts],
+  const categoryAccountIds = useMemo(
+    () => new Set(filterAccountsByCategory(accounts, accountCategory).map((a) => a.accountId)),
+    [accountCategory, accounts],
   );
-  const vendorGroups = useMemo(() => groupAccountsByVendor(filteredAccounts), [filteredAccounts]);
+  const matchesFilteredMember = useCallback(
+    (member: AccountView) =>
+      searchedAccountIds.has(member.accountId) && categoryAccountIds.has(member.accountId),
+    [categoryAccountIds, searchedAccountIds],
+  );
+  const vendorGroups = useMemo(
+    () => filterVendorGroupsByCardPredicate(allVendorGroups, matchesFilteredMember),
+    [allVendorGroups, matchesFilteredMember],
+  );
+  const flatAggregatedCards = useMemo(
+    () => filterAggregatedCards(allFlatAggregatedCards, matchesFilteredMember),
+    [allFlatAggregatedCards, matchesFilteredMember],
+  );
 
   const filteredGroups = useMemo(
     () => filterRoutingGroupsBySearch(groups, accountsById, searchQuery),
@@ -461,6 +582,7 @@ export function ProvidersTab({
     invalidateDiscovery(true);
     setEditingNeedsCredentials(false);
     setEditingAccountId(null);
+    editingSiblingIdsRef.current = [];
     setEditingBaseline(null);
     labelAutoFilledRef.current = false;
     const emptyState = createEmptyAccountEditorState();
@@ -645,6 +767,7 @@ export function ProvidersTab({
   }, []);
 
   const handleSaveAccount = useCallback(async () => {
+    if (accountSubmittingRef.current) return;
     const current = editorStateRef.current;
     const prepared = prepareAccountUpsertFromEditorState({
       editingAccountId,
@@ -675,6 +798,8 @@ export function ProvidersTab({
       setEditorState(nextState);
     }
 
+    const targetChanged = Boolean(editingBaseline && hasFormTargetChanged(editingBaseline, current.draft));
+    accountSubmittingRef.current = true;
     setAccountSubmitting(true);
     setAccountFormError(null);
     try {
@@ -683,13 +808,40 @@ export function ProvidersTab({
         setAccountFormError(`[${res.code}] ${res.message}`);
         return;
       }
-      toast.show(`已保存账号 ${res.account.label}（${res.account.maskedSecret}）`, { variant: "success" });
+
+      // 聚合账号编辑一致性：换目标时禁同步旧目标兄弟通道；未换目标时仅按 ID 从最新 accounts 读取现状并同步 label/新 apiKey
+      const siblingIds = editingSiblingIdsRef.current;
+      const siblingPayloads = buildSiblingSyncPayloads({
+        siblingIds,
+        latestAccounts: accountsRef.current,
+        targetChanged,
+        nextLabel: prepared.payload.label,
+        nextApiKey: prepared.payload.apiKey,
+      });
+      const siblingFailedLabels: string[] = [];
+      for (const payload of siblingPayloads) {
+        const sibRes = await upsertAccount(payload);
+        if (!sibRes.ok) {
+          siblingFailedLabels.push(`${payload.protocol}: ${sibRes.message}`);
+        }
+      }
+
+      if (siblingFailedLabels.length > 0) {
+        toast.error(`主通道已保存，但部分协议通道同步失败：${siblingFailedLabels.join("；")}`);
+      } else if (targetChanged && siblingIds.length > 0) {
+        toast.show(`已保存账号 ${res.account.label}（${res.account.maskedSecret}），已切换目标未同步旧协议通道`, {
+          variant: "success",
+        });
+      } else {
+        toast.show(`已保存账号 ${res.account.label}（${res.account.maskedSecret}）`, { variant: "success" });
+      }
       handleCloseAccountModal();
       await refreshProviders();
       onRefreshRuntime();
     } catch (err) {
       setAccountFormError(err instanceof Error ? err.message : "保存账号失败");
     } finally {
+      accountSubmittingRef.current = false;
       setAccountSubmitting(false);
     }
   }, [
@@ -704,7 +856,8 @@ export function ProvidersTab({
   ]);
 
   const handleStartEditAccount = useCallback(
-    (acct: AccountView) => {
+    (card: AggregatedAccountCard, specificMember?: AccountView) => {
+      const acct = specificMember ?? card.primary;
       invalidateDiscovery(true);
       const pathMode: ProviderPathMode = acct.pathMode ?? "legacy";
       const credentialMode: ProviderCredentialMode = acct.credentialMode ?? "protocol-default";
@@ -714,6 +867,9 @@ export function ProvidersTab({
       }
       setEditingNeedsCredentials(Boolean(acct.needsCredentials));
       setEditingAccountId(acct.accountId);
+      editingSiblingIdsRef.current = specificMember
+        ? []
+        : card.members.filter((m) => m.accountId !== acct.accountId).map((m) => m.accountId);
       setEditingBaseline({
         protocol: acct.protocol,
         baseUrl: acct.baseUrl,
@@ -791,10 +947,15 @@ export function ProvidersTab({
   );
 
   const handleRequestDeleteAccount = useCallback(
-    (acct: AccountView) => {
+    (card: AggregatedAccountCard) => {
       setDeleteError(null);
-      const affectedGroups = findAffectedRoutingGroups(acct.accountId, groups);
-      setDeleteTarget({ kind: "account", account: acct, affectedGroups });
+      const affectedSet = new Set<string>();
+      for (const member of card.members) {
+        for (const item of findAffectedRoutingGroups(member.accountId, groups)) {
+          affectedSet.add(item);
+        }
+      }
+      setDeleteTarget({ kind: "account_group", card, affectedGroups: [...affectedSet] });
     },
     [groups],
   );
@@ -905,20 +1066,50 @@ export function ProvidersTab({
   );
 
   const handleConfirmDelete = useCallback(async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deleteSubmittingRef.current) return;
+    deleteSubmittingRef.current = true;
     setDeleteSubmitting(true);
     setDeleteError(null);
     try {
-      if (deleteTarget.kind === "account") {
-        const res = await deleteAccount({ accountId: deleteTarget.account.accountId });
-        if (!res.ok) {
-          setDeleteError(`[${res.code}] ${res.message}`);
+      if (deleteTarget.kind === "account_group") {
+        const outcome = await deleteAggregatedCardMembers(
+          deleteTarget.card.members,
+          (accountId) => deleteAccount({ accountId }),
+          (accountId) => {
+            if (editingAccountId === accountId) {
+              handleCloseAccountModal();
+            }
+          },
+        );
+        if (outcome.remainingMembers.length > 0) {
+          const nextCard = aggregateAccountsIntoCards(outcome.remainingMembers)[0]!;
+          const remainingAffectedSet = new Set<string>();
+          for (const member of outcome.remainingMembers) {
+            for (const item of findAffectedRoutingGroups(member.accountId, groups)) {
+              remainingAffectedSet.add(item);
+            }
+          }
+          setDeleteTarget({
+            kind: "account_group",
+            card: nextCard,
+            affectedGroups: [...remainingAffectedSet],
+          });
+          const prefix =
+            outcome.deletedIds.length > 0
+              ? `已删除 ${outcome.deletedIds.length} 个协议通道，剩余 ${outcome.remainingMembers.length} 个通道删除失败：`
+              : "";
+          setDeleteError(`${prefix}${outcome.errors.join("；")}`);
+          if (outcome.deletedIds.length > 0) {
+            await refreshProviders();
+            onRefreshRuntime();
+          }
           return;
         }
-        if (editingAccountId === deleteTarget.account.accountId) {
-          handleCloseAccountModal();
-        }
-        toast.show(`已删除账号 ${deleteTarget.account.label}`, { variant: "info" });
+        const suffix =
+          deleteTarget.card.members.length > 1
+            ? `（共 ${deleteTarget.card.members.length} 个协议通道）`
+            : "";
+        toast.show(`已删除账号 ${deleteTarget.card.label}${suffix}`, { variant: "info" });
       } else {
         const res = await deleteGroup({ groupId: deleteTarget.group.groupId });
         if (!res.ok) {
@@ -936,6 +1127,7 @@ export function ProvidersTab({
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : "删除失败");
     } finally {
+      deleteSubmittingRef.current = false;
       setDeleteSubmitting(false);
     }
   }, [
@@ -944,6 +1136,7 @@ export function ProvidersTab({
     deleteTarget,
     editingAccountId,
     groupDraft.groupId,
+    groups,
     handleCloseAccountModal,
     onRefreshRuntime,
     refreshProviders,
@@ -1410,7 +1603,7 @@ export function ProvidersTab({
       {/* 2. 分段一：上游账号（默认按厂商折叠分组，支持一键切回平铺） */}
       {!initialLoading && activeSubTab === "accounts" ? (
         <View testID="pcc-providers-accounts-section" style={styles.sectionWrap}>
-          {filteredAccounts.length === 0 ? (
+          {flatAggregatedCards.length === 0 ? (
             <EmptyState
               theme={theme}
               icon={accounts.length === 0 ? "KeyRound" : "SearchX"}
@@ -1436,8 +1629,8 @@ export function ProvidersTab({
             <View style={styles.vendorGroupsList}>
               {vendorGroups.map((vendor) => {
                 const isCollapsed = collapsedVendors.has(vendor.vendorKey);
-                const cols = isCompact ? 1 : isExtraWide && vendor.accounts.length >= 3 ? 3 : 2;
-                const rows = chunkItems(vendor.accounts, cols);
+                const cols = isWideDesktop ? 2 : 1;
+                const rows = chunkItems(vendor.aggregatedAccounts, cols);
                 const firstProto = vendor.accounts[0]?.protocol;
                 const monogramAccent = getProtocolAccent(
                   derived,
@@ -1483,7 +1676,8 @@ export function ProvidersTab({
                         ) : null}
                         <View style={[styles.groupCountPill, { backgroundColor: theme.colors.surface2 }]}>
                           <Text style={[styles.groupCountText, { color: theme.colors.foregroundMuted }]}>
-                            {vendor.accounts.length} 个协议{vendor.isInternalGateway ? " · 内部网关" : ""}
+                            {vendor.aggregatedAccounts.length} 个账号 · {vendor.accounts.length} 个协议
+                            {vendor.isInternalGateway ? " · 内部网关" : ""}
                           </Text>
                         </View>
                       </View>
@@ -1504,16 +1698,17 @@ export function ProvidersTab({
                       <View style={styles.gridRows}>
                         {rows.map((row, rowIdx) => (
                           <View key={`${vendor.vendorKey}-row-${rowIdx}`} style={styles.gridRow}>
-                            {row.map((acct) => (
+                            {row.map((card) => (
                               <AccountCard
-                                key={acct.accountId}
+                                key={card.cardKey}
                                 theme={theme}
-                                account={acct}
+                                card={card}
                                 grouped
-                                vendorDisplayName={vendor.displayName}
-                                probeResult={testResults[acct.accountId]}
-                                compactDensity={cols === 3}
+                                probeResults={testResults}
+                                quota={resolveAggregatedCardQuota(card, quotasByAccountId)}
+                                quotaLoading={loadingQuotaCardKeys.has(card.cardKey)}
                                 style={styles.gridCell}
+                                onRefreshQuota={handleRefreshCardQuota}
                                 onToggleEnabled={(item) => {
                                   void handleToggleAccount(item);
                                 }}
@@ -1539,16 +1734,19 @@ export function ProvidersTab({
             </View>
           ) : (
             <View style={styles.gridRows}>
-              {chunkItems(filteredAccounts, isCompact ? 1 : 2).map((row, rowIdx) => (
+              {chunkItems(flatAggregatedCards, isWideDesktop ? 2 : 1).map((row, rowIdx) => (
                 <View key={`flat-row-${rowIdx}`} style={styles.gridRow}>
-                  {row.map((acct) => (
+                  {row.map((card) => (
                     <AccountCard
-                      key={acct.accountId}
+                      key={card.cardKey}
                       theme={theme}
-                      account={acct}
+                      card={card}
                       grouped={false}
-                      probeResult={testResults[acct.accountId]}
+                      probeResults={testResults}
+                      quota={resolveAggregatedCardQuota(card, quotasByAccountId)}
+                      quotaLoading={loadingQuotaCardKeys.has(card.cardKey)}
                       style={styles.gridCell}
+                      onRefreshQuota={handleRefreshCardQuota}
                       onToggleEnabled={(item) => {
                         void handleToggleAccount(item);
                       }}
@@ -1559,7 +1757,7 @@ export function ProvidersTab({
                       onDelete={handleRequestDeleteAccount}
                     />
                   ))}
-                  {!isCompact && row.length < 2 ? <View style={styles.gridCell} /> : null}
+                  {isWideDesktop && row.length < 2 ? <View style={styles.gridCell} /> : null}
                 </View>
               ))}
             </View>
@@ -1948,18 +2146,20 @@ export function ProvidersTab({
         open={deleteTarget !== null}
         theme={theme}
         title={
-          deleteTarget?.kind === "account"
-            ? `确认删除账号「${deleteTarget.account.label}」？`
+          deleteTarget?.kind === "account_group"
+            ? `确认删除账号「${deleteTarget.card.label}」？`
             : deleteTarget?.kind === "group"
               ? `确认删除路由组「${deleteTarget.group.name}」？`
               : "确认删除"
         }
         description={
-          deleteTarget?.kind === "account"
-            ? "删除后将同步销毁该账号保存在 Vault 中的凭据且不可撤销。"
+          deleteTarget?.kind === "account_group"
+            ? deleteTarget.card.members.length > 1
+              ? `删除后将同步删除该账号下全部 ${deleteTarget.card.members.length} 个协议通道及其保存在 Vault 中的凭据且不可撤销。`
+              : "删除后将同步销毁该账号保存在 Vault 中的凭据且不可撤销。"
             : "删除路由组后，指向该模型别名的网关请求将无法继续路由。"
         }
-        affectedItems={deleteTarget?.kind === "account" ? deleteTarget.affectedGroups : undefined}
+        affectedItems={deleteTarget?.kind === "account_group" ? deleteTarget.affectedGroups : undefined}
         affectedLabel="以下路由组引用了该账号，删除后将失去此备选成员："
         confirmLabel="确认删除"
         cancelLabel="取消"

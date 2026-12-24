@@ -1,4 +1,4 @@
-import type { ProviderModelMetadata, UpstreamAccountViewSchema } from "../../../shared/rpc"; // 引入脱敏账号视图与逐模型元数据契约
+import type { ProviderModelMetadata, ProviderQuotaView, UpstreamAccountViewSchema } from "../../../shared/rpc"; // 引入脱敏账号视图、逐模型元数据与额度契约
 import { formatModelCapabilities, formatTokenLimit } from "./providerPresetHelpers"; // 复用统一 Token 单位与能力文案格式化
 import { extractDomainLabel } from "./providers-helpers"; // 复用安全 URL 域名提取函数
 
@@ -9,6 +9,21 @@ export type AccountView = typeof UpstreamAccountViewSchema["_output"];
 export type AccountFilterCategory = "all" | "healthy" | "attention" | "oauth" | "apikey"; // 账号快捷筛选分类
 export type AccountSortMode = "default" | "status" | "name" | "models"; // 账号排序策略
 
+export interface AggregatedAccountCard { // 组内聚合后的账号主卡（底层 accountId 与路由保持独立不变）
+  readonly cardKey: string; // 聚合主卡稳定键（label + 归一化 baseUrl + authType/oauthProvider + maskedSecret）
+  readonly primary: AccountView; // 首个成员账号（用于兼容单账号 testID 与默认编辑入口）
+  readonly label: string; // 展示账号名称
+  readonly baseUrl: string; // 主展示 Base URL
+  readonly authType: AccountView["authType"];
+  readonly oauthProvider?: AccountView["oauthProvider"];
+  readonly maskedSecret: string;
+  readonly members: readonly AccountView[]; // 聚合内的全部协议通道成员（保持原始相对顺序）
+  readonly models: readonly string[]; // 去重汇总后的全部声明模型
+  readonly modelMetadata: readonly ProviderModelMetadata[]; // 去重汇总后的逐模型元数据
+  readonly healthyCount: number;
+  readonly attentionCount: number;
+}
+
 export interface VendorAccountGroup { // 厂商分组视图模型
   readonly vendorKey: string; // 归一化分组稳定键（优先 host，缺失回退规范化 label）
   readonly displayName: string; // 面向用户展示的厂商名
@@ -16,6 +31,7 @@ export interface VendorAccountGroup { // 厂商分组视图模型
   readonly monogram: string; // 厂商首字母微标（1-2 字符）
   readonly isInternalGateway: boolean; // 是否为内部/局域网网关（用于辅助徽标提示）
   readonly accounts: readonly AccountView[]; // 组内按原始相对顺序保留的账号列表
+  readonly aggregatedAccounts: readonly AggregatedAccountCard[]; // 组内聚合后的账号主卡列表
   readonly healthyCount: number; // 状态为正常（active 且无需补凭据）的账号数
   readonly attentionCount: number; // 待补凭据、冷却中、凭据过期或已禁用的账号数
 }
@@ -256,8 +272,95 @@ function resolveVendorIdentity(acct: AccountView): ResolvedVendorIdentity { // �
   };
 }
 
+function normalizeBaseUrlForAggregation(baseUrl: string): string { // 归一化账号 Base URL：保留租户路径差异，仅剔除尾斜杠与常见协议后缀（/v1、/v1beta、/anthropic、/openai）
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const origin = parsed.origin.toLowerCase();
+    let pathname = parsed.pathname.replace(/\/+$/, "");
+    // 同厂商不同协议通道常仅在末尾附加 /v1、/v1beta、/anthropic 或 /openai，剔除后可合并为同一账号主卡，同时保留 /coding、/tenant-a 等语义路径
+    pathname = pathname.replace(/\/(?:v1beta|v1|anthropic|openai)$/i, "");
+    return `${origin}${pathname.toLowerCase()}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+/** 计算单个账号在厂商组内的聚合主卡稳定键（相同 label + baseUrl + authType/oauthProvider + maskedSecret） */
+export function buildAggregatedAccountKey(acct: AccountView): string {
+  return JSON.stringify([
+    acct.label.trim().toLowerCase(),
+    normalizeBaseUrlForAggregation(acct.baseUrl),
+    acct.authType,
+    acct.oauthProvider ?? "",
+    acct.maskedSecret.trim(),
+  ]);
+}
+
 /**
- * 按厂商/域名归组上游账号，保持首次出现顺序与组内相对顺序稳定。
+ * 将同组（或平铺）账号按「label + baseUrl + authType/oauthProvider + maskedSecret」聚合为账号主卡，
+ * 底层 accountId、协议通道与相对顺序完整保留。
+ */
+export function aggregateAccountsIntoCards(accounts: readonly AccountView[]): AggregatedAccountCard[] {
+  const order: string[] = [];
+  const buckets = new Map<string, AccountView[]>();
+
+  for (const acct of accounts) {
+    const key = buildAggregatedAccountKey(acct);
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+      order.push(key);
+    }
+    list.push(acct);
+  }
+
+  return order.map((cardKey) => {
+    const members = buckets.get(cardKey)!;
+    const primary = members[0]!;
+    const modelSet = new Set<string>();
+    const models: string[] = [];
+    const metaById = new Map<string, ProviderModelMetadata>();
+    let healthyCount = 0;
+    let attentionCount = 0;
+
+    for (const member of members) {
+      if (isAccountHealthy(member)) healthyCount += 1;
+      else attentionCount += 1;
+      for (const m of member.models) {
+        if (!modelSet.has(m)) {
+          modelSet.add(m);
+          models.push(m);
+        }
+      }
+      for (const meta of member.modelMetadata ?? []) {
+        if (!metaById.has(meta.id)) {
+          metaById.set(meta.id, meta);
+        }
+      }
+    }
+
+    return {
+      cardKey,
+      primary,
+      label: primary.label,
+      baseUrl: primary.baseUrl,
+      authType: primary.authType,
+      ...(primary.oauthProvider ? { oauthProvider: primary.oauthProvider } : {}),
+      maskedSecret: primary.maskedSecret,
+      members,
+      models,
+      modelMetadata: [...metaById.values()],
+      healthyCount,
+      attentionCount,
+    };
+  });
+}
+
+/**
+ * 按厂商/域名归组上游账号，保持首次出现顺序与组内相对顺序稳定，并在组内聚合为账号主卡。
  */
 export function groupAccountsByVendor(accounts: readonly AccountView[]): VendorAccountGroup[] {
   const bucketOrder: string[] = [];
@@ -301,6 +404,7 @@ export function groupAccountsByVendor(accounts: readonly AccountView[]): VendorA
       monogram: bucket.identity.monogram,
       isInternalGateway: bucket.identity.isInternalGateway,
       accounts: bucket.accounts,
+      aggregatedAccounts: aggregateAccountsIntoCards(bucket.accounts),
       healthyCount: bucket.healthyCount,
       attentionCount: bucket.attentionCount,
     };
@@ -416,4 +520,241 @@ export function formatCompactModelMetadata(
   const shown = formattedItems.slice(0, 2).map((item) => `${item.id}: ${item.summary}`);
   const restCount = formattedItems.length - shown.length;
   return restCount > 0 ? `${shown.join(" · ")} · +${restCount}` : shown.join(" · ");
+}
+
+/** 聚合主卡额度状态优先级：auth_error 最高绝不被 ok/stale 掩盖，同时保持 ok/stale 优先于非鉴权阻断态 */
+export const QUOTA_STATUS_PRIORITY: Readonly<Record<ProviderQuotaView["status"], number>> = {
+  auth_error: 0,
+  ok: 1,
+  stale: 2,
+  temporary_error: 3,
+  local_auth_required: 4,
+  unsupported: 5,
+};
+
+/** 聚合主卡额度视图选择：任一成员 auth_error 时必须透出（保留脱敏错误信息） */
+export function resolveAggregatedCardQuota(
+  card: AggregatedAccountCard,
+  quotasByAccountId: Readonly<Record<string, ProviderQuotaView>>,
+): ProviderQuotaView | undefined {
+  let best: ProviderQuotaView | undefined;
+  for (const member of card.members) {
+    const q = quotasByAccountId[member.accountId];
+    if (!q) continue;
+    if (!best || QUOTA_STATUS_PRIORITY[q.status] < QUOTA_STATUS_PRIORITY[best.status]) {
+      best = q;
+    }
+  }
+  return best;
+}
+
+export interface SiblingUpsertPayload {
+  readonly accountId: string;
+  readonly label: string;
+  readonly protocol: AccountView["protocol"];
+  readonly baseUrl: string;
+  readonly pathMode: AccountView["pathMode"];
+  readonly credentialMode: AccountView["credentialMode"];
+  readonly apiKey?: string;
+  readonly models: string[];
+  readonly modelMetadata?: ProviderModelMetadata[];
+  readonly disabled: boolean;
+}
+
+/**
+ * 构建聚合编辑后需同步的兄弟通道 upsert 载荷：
+ * - targetChanged=true 时返回空数组，严禁向仍指向旧目标的兄弟通道写入新 apiKey/label；
+ * - 未换目标时仅按 siblingIds 从最新 accounts 读取现状，仅更新 label/新 apiKey，保留并发修改的 disabled/models/元数据。
+ */
+export function buildSiblingSyncPayloads(params: {
+  readonly siblingIds: readonly string[];
+  readonly latestAccounts: readonly AccountView[];
+  readonly targetChanged: boolean;
+  readonly nextLabel: string;
+  readonly nextApiKey?: string;
+}): SiblingUpsertPayload[] {
+  if (params.targetChanged || params.siblingIds.length === 0) {
+    return [];
+  }
+  const latestById = new Map(params.latestAccounts.map((a) => [a.accountId, a]));
+  const hasNewApiKey = Boolean(params.nextApiKey);
+  const payloads: SiblingUpsertPayload[] = [];
+  for (const siblingId of params.siblingIds) {
+    const sibling = latestById.get(siblingId);
+    if (!sibling || sibling.authType !== "api_key") continue;
+    const labelChanged = sibling.label !== params.nextLabel;
+    if (!labelChanged && !hasNewApiKey) continue;
+    payloads.push({
+      accountId: sibling.accountId,
+      label: params.nextLabel,
+      protocol: sibling.protocol,
+      baseUrl: sibling.baseUrl,
+      pathMode: sibling.pathMode,
+      credentialMode: sibling.credentialMode,
+      ...(hasNewApiKey ? { apiKey: params.nextApiKey } : {}),
+      models: [...sibling.models],
+      ...(sibling.modelMetadata.length > 0 ? { modelMetadata: [...sibling.modelMetadata] } : {}),
+      disabled: sibling.disabled,
+    });
+  }
+  return payloads;
+}
+
+export interface AggregatedDeleteOutcome {
+  readonly deletedIds: string[];
+  readonly remainingMembers: AccountView[];
+  readonly errors: string[];
+}
+
+/** 逐通道执行聚合账号删除：记录成功与失败成员，支持部分失败后仅对剩余通道安全重试 */
+export async function deleteAggregatedCardMembers(
+  members: readonly AccountView[],
+  deleteOne: (accountId: string) => Promise<{ ok: true } | { ok: false; code: string; message: string }>,
+  onDeleted?: (accountId: string) => void,
+): Promise<AggregatedDeleteOutcome> {
+  const deletedIds: string[] = [];
+  const remainingMembers: AccountView[] = [];
+  const errors: string[] = [];
+
+  for (const member of members) {
+    try {
+      const res = await deleteOne(member.accountId);
+      if (res.ok) {
+        deletedIds.push(member.accountId);
+        onDeleted?.(member.accountId);
+      } else {
+        remainingMembers.push(member);
+        errors.push(`${member.protocol} (${member.accountId}): [${res.code}] ${res.message}`);
+      }
+    } catch (err) {
+      remainingMembers.push(member);
+      const msg = err instanceof Error ? err.message : "删除失败";
+      errors.push(`${member.protocol} (${member.accountId}): ${msg}`);
+    }
+  }
+
+  return { deletedIds, remainingMembers, errors };
+}
+
+/** 按成员谓词过滤已聚合主卡：任一成员命中即保留整张主卡及其完整 members */
+export function filterAggregatedCards(
+  cards: readonly AggregatedAccountCard[],
+  matchesMember: (acct: AccountView) => boolean,
+): AggregatedAccountCard[] {
+  return cards.filter((card) => card.members.some(matchesMember));
+}
+
+/** 在全量厂商分组基础上按完整主卡过滤，避免筛选态静默拆卡或缩水编辑/删除范围 */
+export function filterVendorGroupsByCardPredicate(
+  groups: readonly VendorAccountGroup[],
+  matchesMember: (acct: AccountView) => boolean,
+): VendorAccountGroup[] {
+  const result: VendorAccountGroup[] = [];
+  for (const group of groups) {
+    const matchedCards = filterAggregatedCards(group.aggregatedAccounts, matchesMember);
+    if (matchedCards.length === 0) continue;
+    const matchedAccounts = matchedCards.flatMap((card) => card.members);
+    let healthyCount = 0;
+    let attentionCount = 0;
+    for (const acct of matchedAccounts) {
+      if (isAccountHealthy(acct)) healthyCount += 1;
+      else attentionCount += 1;
+    }
+    result.push({
+      ...group,
+      accounts: matchedAccounts,
+      aggregatedAccounts: matchedCards,
+      healthyCount,
+      attentionCount,
+    });
+  }
+  return result;
+}
+
+export const MAX_QUOTA_BATCH_SIZE = 100; // 对齐 shared/rpc.ts providersGetQuotasRpc.input.accountIds.max(100)
+
+/** 将账号 ID 列表按单批上限分片并保持顺序，避免超出 RPC Zod .max(100) */
+export function chunkAccountIds(
+  accountIds: readonly string[],
+  maxBatchSize: number = MAX_QUOTA_BATCH_SIZE,
+): string[][] {
+  if (!Number.isInteger(maxBatchSize) || maxBatchSize <= 0) {
+    throw new Error("maxBatchSize 必须为正整数");
+  }
+  const batches: string[][] = [];
+  for (let i = 0; i < accountIds.length; i += maxBatchSize) {
+    batches.push(accountIds.slice(i, i + maxBatchSize));
+  }
+  return batches;
+}
+
+export interface QuotaRequestGuardState {
+  seqCounter: number;
+  seqByAccount: Record<string, number>;
+  inFlightForceRefreshCount: Record<string, number>;
+}
+
+/** 创建额度请求序号与在途 forceRefresh 保护状态 */
+export function createQuotaRequestGuardState(): QuotaRequestGuardState {
+  return {
+    seqCounter: 0,
+    seqByAccount: {},
+    inFlightForceRefreshCount: {},
+  };
+}
+
+/**
+ * 发起额度请求前登记序号与在途 forceRefresh 计数：
+ * 在途 forceRefresh 期间的后台 !forceRefresh 请求将排除对应账号且不推进其 seq，防止抢占丢弃新余额或 401。
+ */
+export function beginQuotaRequest(
+  state: QuotaRequestGuardState,
+  accountIds: readonly string[],
+  forceRefresh: boolean,
+): { reqSeq: number; targetIds: string[] } {
+  const uniqueIds = [...new Set(accountIds)];
+  const targetIds = forceRefresh
+    ? uniqueIds
+    : uniqueIds.filter((id) => (state.inFlightForceRefreshCount[id] ?? 0) === 0);
+  if (targetIds.length === 0) {
+    return { reqSeq: state.seqCounter, targetIds: [] };
+  }
+  const reqSeq = ++state.seqCounter;
+  for (const id of targetIds) {
+    state.seqByAccount[id] = reqSeq;
+    if (forceRefresh) {
+      state.inFlightForceRefreshCount[id] = (state.inFlightForceRefreshCount[id] ?? 0) + 1;
+    }
+  }
+  return { reqSeq, targetIds };
+}
+
+/** 合入额度回包前校验序号与在途 forceRefresh 状态，拒绝旧值覆盖 */
+export function canApplyQuotaResult(
+  state: QuotaRequestGuardState,
+  accountId: string,
+  reqSeq: number,
+  forceRefresh: boolean,
+): boolean {
+  if (!forceRefresh && (state.inFlightForceRefreshCount[accountId] ?? 0) > 0) {
+    return false;
+  }
+  return (state.seqByAccount[accountId] ?? 0) <= reqSeq;
+}
+
+/** 请求结束时释放对应账号的在途 forceRefresh 计数 */
+export function finishQuotaRequest(
+  state: QuotaRequestGuardState,
+  targetIds: readonly string[],
+  forceRefresh: boolean,
+): void {
+  if (!forceRefresh || targetIds.length === 0) return;
+  for (const id of targetIds) {
+    const nextCount = (state.inFlightForceRefreshCount[id] ?? 0) - 1;
+    if (nextCount > 0) {
+      state.inFlightForceRefreshCount[id] = nextCount;
+    } else {
+      delete state.inFlightForceRefreshCount[id];
+    }
+  }
 }

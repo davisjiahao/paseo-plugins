@@ -125,6 +125,16 @@ export interface ProvidersModuleOptions { // 测试与可观测接缝注入选�
     monotonicStartMs: number;
   }) => void;
   probeTimeoutMs?: number; // 改动原因：支持测试覆盖探测超时预算（服务端封顶 10_000ms）；影响范围：server/modules/providers/
+  quotaTimeoutMs?: number; // 配额查询超时预算（服务端封顶 8_000ms）
+  quotaCacheTtlMs?: number; // 配额内存缓存 TTL（默认 60_000ms）
+  quotaTransport?: (req: { // 配额查询受控传输接缝（供单测注入本地 Mock，严禁公网真实凭据请求）
+    url: string;
+    method: "GET" | "POST";
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs: number;
+    maxBytes: number;
+  }) => Promise<{ statusCode: number; bodyText: string }>;
   probeTransport?: (req: { // 改动原因：提供受控测试探测传输接缝（避免单测发公网请求并校验超时封顶）；影响范围：server/modules/providers/
     account: StoredUpstreamAccount;
     url: URL;
