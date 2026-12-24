@@ -56,6 +56,8 @@ import {
 } from "../changes/diff-model";
 import { hasWebDom, isMobileOrCompact } from "../../shared/layout"; // 改动原因：MOB001-T02/T03 引入跨端正交布局与 Web DOM 能力判定纯函数；业务背景：驱动方案 A 移动端常显操作条、navigateAndDismiss 与 Web/compact 焦点回落；影响范围：MultiRepoSidebar.tsx 全视图与操作菜单
 import {
+  clearPersonalAssistantBinding,
+  isPersonalAssistantBindingReady,
   collapseAllSubAgents,
   expandAllMultiRepos, // MSG-001：工具栏「展开子会话」同步展开已折叠子仓（CONTRACT-MSG001-04/05）
   expandAllSubAgents,
@@ -66,6 +68,7 @@ import {
   reconcileWorkspaceReposUiState, // 改动原因：MRS-001 F2 P1-06 引入权威成员清单对账清理动作；业务背景：在公共多仓列表消费点清理跨端/Agent 移除子仓后的批注与折叠键；影响范围：MultiRepoSidebar.tsx
   setFocusedRepo,
   setLastSessionSelection, // 弹窗创建成功后持久化记住用户上次选用的 Profile/自定义智能体
+  setPersonalAssistantBinding,
   setSidebarSortMode, // 改动原因：导入 Web 端排序偏好写入动作；业务背景：工具栏快捷菜单立即应用并保存排序；影响范围：MultiRepoSidebar.tsx
   setSidebarViewMode, // 焊点 1B：顶部任务流｜仓库树视图切换持久化动作
   toggleMultiRepo, // MSG-001：点击子仓行左侧折叠箭头切换子仓会话折叠态（CONTRACT-MSG001-04/05）
@@ -76,7 +79,11 @@ import {
   toggleHostNativeMenuExpanded, // V2：顶部 36px 图标条最右侧唯一且 100% 双向可逆的原生菜单开关
   useUiStore,
 } from "../store/ui-store";
-import { DeviceUiStoreSync, useSafeSettings } from "../store/use-device-ui-store-sync"; // 保留通用设备偏好桥接，并为原生排序订阅复用 SDK 能力检测。
+import {
+  DeviceUiStoreSync,
+  PersonalAssistantBindingSync,
+  useSafeSettings,
+} from "../store/use-device-ui-store-sync"; // 保留通用设备偏好桥接，并挂载原生个人助理绑定独立设备同步与排序能力检测。
 import { SIDEBAR_SORT_OPTIONS, getSidebarSortLabel, submitSidebarSort, syncNativeSortSettings } from "../settings/sidebar-sort-submit"; // 改动原因：引入 syncNativeSortSettings 统一原生排序订阅同步与兜底；业务背景：TC-SSF001-03；影响范围：MultiRepoSidebar.tsx
 import { AbandonEmptyWorkspaceModal } from "../wizard/AbandonEmptyWorkspaceModal";
 import { isFailedPlanningWithoutAgent, runRetryPlanningSession } from "../wizard/ai-workspace-model";
@@ -119,6 +126,14 @@ import {
 } from "../../shared/sidebar-task-flow";
 import { TaskFlowSidebar } from "./TaskFlowSidebar";
 import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots + 项目工作区）
+import { PersonalAssistantSection } from "./PersonalAssistantSection"; // 筛选栏上方单层「个人助理」卡片 + 默认收起的独立会话管理面板
+import {
+  buildPersonalAssistantCreateMetadata,
+  resolveHermesCreateProviderModelAsync,
+  resolvePersonalAssistantCreateWorkspace,
+  resolvePersonalAssistantState,
+  subscribeHostAgentPendingPermissions,
+} from "./personal-assistant-model";
 import {
   BOTS_TEAMS_QUERY_KEY,
   buildEffectiveBotsAndSessions,
@@ -5060,6 +5075,30 @@ export function MultiRepoSidebar({
       }),
     [configuredHosts, hostDirectoryQuery.data],
   );
+  // 只使用当前侧栏已确认的 self，不允许在点击后另查主机并沿用旧空绑定。
+  const assistantHostId = hostDirectoryQuery.data?.self?.serverId?.trim() || null;
+  const canCreateAssistantSession = !!assistantHostId && isPersonalAssistantBindingReady();
+  const currentHostIdRef = useRef(assistantHostId);
+  currentHostIdRef.current = assistantHostId;
+  // QA T1：Paseo useAgents() 快照不含 pendingPermissions，通过宿主真实 SDK 实时订阅当前 Host 审批态
+  const [livePendingPermissionsByKey, setLivePendingPermissionsByKey] = useState<
+    Readonly<Record<string, number>>
+  >({});
+  // QA T5：新建/直达个人助理失败时的面板内持久化可见错误提示（避免 Toast 自动消失导致无反馈）
+  const [assistantActionError, setAssistantActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAssistantActionError(null);
+    if (!assistantHostId) {
+      setLivePendingPermissionsByKey({});
+      return;
+    }
+    return subscribeHostAgentPendingPermissions(
+      paseo,
+      assistantHostId,
+      setLivePendingPermissionsByKey,
+    );
+  }, [assistantHostId, paseo]);
 
   const webCompactFocusEnabled = hasWebDom(layout) && layout?.compact === true; // 改动原因：MOB001-T03 判定 Web/compact 焦点回落与 Escape 关闭守卫；业务背景：原生端即使有 polyfill 也不触达 DOM；影响范围：ActionMenu 打开/关闭/Escape 监听
 
@@ -5220,6 +5259,13 @@ export function MultiRepoSidebar({
   const [openingChat, setOpeningChat] = useState(false);
   const [creatingBotId, setCreatingBotId] = useState<string | null>(null);
   const inFlightBotSessionRef = useRef(false); // 同步防重入锁：避免快速双击 Bot `+` 在 React 状态刷新前并发冷起两个 Agent 进程
+  const [openingAssistantSession, setOpeningAssistantSession] = useState(false);
+  const inFlightAssistantSessionRef = useRef<number | null>(null); // 同步令牌防重入锁：避免快速双击个人助理「新建会话」并发冷起多个 Hermes 会话
+  const assistantRequestSeqRef = useRef(0); // S2：单调递增请求序号，切换主机/手动改绑/卸载后使旧异步回包失效
+  const pendingCreatedAssistantRef = useRef<{
+    readonly hostId: string;
+    readonly agentId: string;
+  } | null>(null); // S4：创建成功但后置导航抛错时暂存已创建 ID，重试仅打开不重复建单
   const [abandonEmptyTarget, setAbandonEmptyTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 防误删空多仓二次确认弹窗目标
   const [unlockPlanningTarget, setUnlockPlanningTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 跳过拉仓解锁对话确认弹窗目标
 
@@ -5425,6 +5471,9 @@ export function MultiRepoSidebar({
         parentAgent: a.parentAgent ? { id: a.parentAgent.id, key: a.parentAgent.key, hostId: a.parentAgent.hostId } : null,
         parentAgentId: a.parentAgentId,
         archivedAt: (a as { archivedAt?: string | null }).archivedAt ?? null,
+        pendingPermissionsCount: Array.isArray((a as { pendingPermissions?: readonly unknown[] }).pendingPermissions)
+          ? (a as { pendingPermissions?: readonly unknown[] }).pendingPermissions!.length
+          : 0,
         labels: a.labels,
         metadata: a.metadata,
         createdAt: a.createdAt,
@@ -5687,6 +5736,23 @@ export function MultiRepoSidebar({
   const activeAgentKey = active.agent
     ? toHostScopedKey(active.agent.hostId, active.agent.id)
     : null;
+
+  // 记录每次主机与导航切换，A → 未知/B → A 也会使旧闭包失效。
+  const assistantContext = useMemo(
+    () => ({ hostId: assistantHostId, activeAgentKey, activeWorkspaceKey }),
+    [assistantHostId, activeAgentKey, activeWorkspaceKey],
+  );
+  const assistantContextRef = useRef(assistantContext);
+  assistantContextRef.current = assistantContext;
+
+  // 宿主标签页也可能完成上次失败的跳转，只消费明确选中的同一主机会话。
+  useEffect(() => {
+    const pending = pendingCreatedAssistantRef.current;
+    if (pending && active.agent?.hostId === pending.hostId && active.agent.id === pending.agentId) {
+      pendingCreatedAssistantRef.current = null;
+      setAssistantActionError(null);
+    }
+  }, [active.agent?.hostId, active.agent?.id]);
 
   // 预先归属会话以筛选可见单仓目录，避免对已隐藏的空工作区触发无谓 git 探测
   const groupedAgents = useMemo(
@@ -6748,6 +6814,7 @@ export function MultiRepoSidebar({
   // 改动原因：MOB001-T02 新增 #9 工作区直导包装器；业务背景：统一为单仓行/多仓头/子仓行点击工作区接入 navigateAndDismiss 与异常提示，同时清除顶部外部插件高亮；影响范围：renderSingleWorkspaceEntry 与 renderUnifiedItem
   const handleOpenWorkspaceWithDismiss = useCallback(
     (ref: WorkspaceRef) => { // 包装 navigation.openWorkspace
+      assistantRequestSeqRef.current += 1;
       try { // 隔离同步导航抛错
         setExternalPluginActive(false);
         setClickedExternalId(null);
@@ -6761,21 +6828,284 @@ export function MultiRepoSidebar({
     [dismiss, layout, navigation, toast], // 依赖抽屉收起与导航上下文
   ); // 结束 handleOpenWorkspaceWithDismiss
 
+  // 助理错误只接收本地提示文案，面板与通知使用同一限长结果。
+  const reportAssistantError = useCallback((message: string) => {
+    const safeMessage = message.slice(0, 120);
+    setAssistantActionError(safeMessage);
+    toast.show(safeMessage, { variant: "error", durationMs: 5000 });
+  }, [toast]);
+
   // 改动原因：MOB001-T02 新增 #10 会话直导包装器；业务背景：统一为普通会话/子会话/Bots/自由对话会话点击接入 navigateAndDismiss 与异常提示，同时清除顶部外部插件高亮；影响范围：renderSingleWorkspaceEntry、renderUnifiedItem 与固定置顶区
   const handleOpenAgentWithDismiss = useCallback(
-    (ref: AgentRef) => { // 包装 navigation.openAgent
+    (ref: AgentRef, assistantError?: string) => {
+      assistantRequestSeqRef.current += 1;
       try { // 隔离同步导航抛错
         setExternalPluginActive(false);
         setClickedExternalId(null);
         navigateAndDismiss(() => navigation.openAgent(ref), dismiss, layout); // 仅移动/紧凑态且无抛错后收起抽屉
+        const pending = pendingCreatedAssistantRef.current;
+        if (pending?.hostId === ref.hostId && pending.agentId === ref.id) {
+          pendingCreatedAssistantRef.current = null;
+          setAssistantActionError(null);
+        }
         queueMicrotask(() => hostNavRailController.current?.rescan());
-      } catch (error) { // 捕获异常，0 次 dismiss
-        const message = error instanceof Error ? error.message : String(error); // 提取错误描述
-        toast.show(`打开会话失败: ${message}`, { variant: "error" }); // 弹出错误提示
-      } // 结束异常隔离
+      } catch (error) {
+        if (assistantError) {
+          reportAssistantError(assistantError);
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        toast.show(`打开会话失败: ${message}`, { variant: "error" });
+      }
     },
-    [dismiss, layout, navigation, toast], // 依赖抽屉收起与导航上下文
+    [dismiss, layout, navigation, reportAssistantError, toast],
   ); // 结束 handleOpenAgentWithDismiss
+
+  // 个人助理（Hermes ACP）常驻会话状态解析：按 Host 隔离、排除已知 Bot 与项目主控、去重统计关联任务，绝不依赖 paseo-bots
+  const personalAssistantState = useMemo(
+    () =>
+      resolvePersonalAssistantState({
+        agents,
+        workspaces: [...workspaces, ...backgroundWorkspaces],
+        currentHostId: assistantHostId,
+        persistedBindingByHost: uiState.personalAssistantBindingByHost,
+        managedBotDirs,
+        pendingPermissionsCountByAgentKey: livePendingPermissionsByKey,
+      }),
+    [
+      agents,
+      backgroundWorkspaces,
+      assistantHostId,
+      livePendingPermissionsByKey,
+      managedBotDirs,
+      uiState.personalAssistantBindingByHost,
+      workspaces,
+    ],
+  );
+
+  const handleOpenPersonalAssistantSession = useCallback(
+    (agent: SidebarAgentItem) => {
+      // S1：多 Host 未解析或目标会话不属于当前确认主机时严禁跨 Host 误直达
+      const activeHost = currentHostIdRef.current;
+      if (!activeHost || agent.hostId !== activeHost) {
+        reportAssistantError("当前主机身份未确认或与会话不匹配，请稍后重试");
+        return;
+      }
+      setAssistantActionError(null);
+      // R1：唯一助理归属候选经用户确认直达后固化其持久化绑定，防止后续外部新会话致退化为歧义态
+      if (
+        personalAssistantState.status === "bound" &&
+        personalAssistantState.bindingSource === "auto_unique" &&
+        personalAssistantState.primarySession?.id === agent.id &&
+        personalAssistantState.primarySession.hostId === agent.hostId
+      ) {
+        setPersonalAssistantBinding(agent.hostId, {
+          hostId: agent.hostId,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId,
+          boundAt: new Date().toISOString(),
+        });
+      }
+      handleOpenAgentWithDismiss(agent.ref, "打开个人助理会话失败，请重试");
+    },
+    [handleOpenAgentWithDismiss, personalAssistantState, reportAssistantError],
+  );
+
+  const handleBindPrimaryAssistantSession = useCallback(
+    (agent: SidebarAgentItem) => {
+      const targetHost = agent.hostId?.trim() || currentHostIdRef.current?.trim() || "";
+      if (!targetHost || targetHost !== currentHostIdRef.current) return;
+      // S2/S4：手动改绑立即失效此前在途创建请求与挂起重试导航
+      assistantRequestSeqRef.current += 1;
+      pendingCreatedAssistantRef.current = null;
+      setAssistantActionError(null);
+      setPersonalAssistantBinding(targetHost, {
+        hostId: targetHost,
+        agentId: agent.id,
+        workspaceId: agent.workspaceId,
+        boundAt: new Date().toISOString(),
+      });
+      toast.show(`已将「${agent.title?.trim() || "助理会话"}」设为个人助理主会话`, {
+        variant: "info",
+      });
+    },
+    [toast],
+  );
+
+  const handleClearInvalidAssistantBinding = useCallback(() => {
+    const targetHost =
+      personalAssistantState.staleBinding?.hostId ??
+      personalAssistantState.targetHostId ??
+      currentHostIdRef.current;
+    if (!targetHost || targetHost !== currentHostIdRef.current) return;
+    assistantRequestSeqRef.current += 1;
+    pendingCreatedAssistantRef.current = null;
+    setAssistantActionError(null);
+    clearPersonalAssistantBinding(targetHost);
+    toast.show("已清除失效的个人助理主会话绑定", { variant: "info" });
+  }, [personalAssistantState.staleBinding, personalAssistantState.targetHostId, toast]);
+
+  const openCreatedAssistant = useCallback((hostId: string, agentId: string) => {
+    pendingCreatedAssistantRef.current = { hostId, agentId };
+    handleOpenAgentWithDismiss(
+      { kind: "agent", key: toHostScopedKey(hostId, agentId), hostId, id: agentId },
+      "个人助理会话已创建，但跳转失败，请重试",
+    );
+  }, [handleOpenAgentWithDismiss]);
+
+  const handleNewPersonalAssistantSession = useCallback(async () => {
+    const targetHostId = assistantContext.hostId;
+    if (
+      !targetHostId || !canCreateAssistantSession || !isMountedRef.current ||
+      assistantContextRef.current !== assistantContext ||
+      inFlightAssistantSessionRef.current !== null || openingAssistantSession
+    ) return;
+
+    const binding = uiState.personalAssistantBindingByHost[targetHostId];
+    const bindingChanged = () => {
+      const latest = getUiStoreSnapshot().personalAssistantBindingByHost[targetHostId];
+      return latest?.agentId !== binding?.agentId || latest?.workspaceId !== binding?.workspaceId ||
+        latest?.boundAt !== binding?.boundAt;
+    };
+    if (bindingChanged()) return;
+    setAssistantActionError(null);
+    const pending = pendingCreatedAssistantRef.current;
+    if (pending?.hostId === targetHostId) {
+      openCreatedAssistant(pending.hostId, pending.agentId);
+      return;
+    }
+
+    const requestSeq = ++assistantRequestSeqRef.current;
+    const isContextStale = () =>
+      !isMountedRef.current || assistantRequestSeqRef.current !== requestSeq ||
+      assistantContextRef.current !== assistantContext || bindingChanged();
+
+    inFlightAssistantSessionRef.current = requestSeq;
+    setOpeningAssistantSession(true);
+    try {
+      const allWorkspaces = [...workspaces, ...backgroundWorkspaces];
+      // R2/S1：严格按同 Host 确定目标工作区，失效先验原工作区，歧义不猜工作区
+      const wsResolution = resolvePersonalAssistantCreateWorkspace({
+        state: personalAssistantState,
+        targetHostId,
+        workspaces: allWorkspaces,
+        chatEntries: sidebarModel.chatEntries,
+        managedBotDirs,
+      });
+      if (wsResolution.kind === "require_explicit_selection") {
+        reportAssistantError(wsResolution.message);
+        return;
+      }
+
+      if (isContextStale()) return;
+      let targetWorkspaceId: string;
+      let targetWorkspaceDir: string;
+      let targetWorkspaceRef: WorkspaceRef | null = null;
+
+      if (wsResolution.kind === "existing_workspace") {
+        targetWorkspaceId = wsResolution.workspaceId;
+        targetWorkspaceDir = wsResolution.directory;
+        targetWorkspaceRef = wsResolution.workspace?.ref ?? null;
+      } else {
+        const openedWs = await paseo.workspaces.open(`~/${CHAT_DIR_NAME}`);
+        if (isContextStale()) return;
+        targetWorkspaceId = openedWs.id;
+        targetWorkspaceDir = openedWs.directory ?? `~/${CHAT_DIR_NAME}`;
+      }
+
+      // S3：仅向目标 Host 的 Hermes ACP 按需解析完整 "provider/model"，缺失模型明确提示并阻止创建
+      const referenceSession =
+        personalAssistantState.status === "bound" ? personalAssistantState.primarySession : null;
+      const modelResult = await resolveHermesCreateProviderModelAsync(
+        paseo,
+        targetWorkspaceDir || `~/${CHAT_DIR_NAME}`,
+        referenceSession,
+      );
+      if (isContextStale()) return;
+      if (!modelResult.ok) {
+        reportAssistantError(modelResult.message);
+        return;
+      }
+
+      const scopedWsRef: WorkspaceRef =
+        targetWorkspaceRef && targetWorkspaceRef.hostId === targetHostId
+          ? targetWorkspaceRef
+          : {
+              kind: "workspace",
+              key: toHostScopedKey(targetHostId, targetWorkspaceId),
+              hostId: targetHostId,
+              id: targetWorkspaceId,
+            };
+      const wsHandle = paseo.workspaces.ref(scopedWsRef);
+      const shouldBindCreated =
+        personalAssistantState.status === "unbound" ||
+        personalAssistantState.status === "invalid_binding";
+
+      // R6：新建助理主会话与分支均写入统一专属归属元数据，与旧 Bot 自由对话分组严格隔离
+      const created = await wsHandle.agents.create({
+        config: { provider: modelResult.providerModel },
+        metadata: buildPersonalAssistantCreateMetadata(shouldBindCreated ? "primary" : "branch"),
+      });
+
+      // S2：异步返回后核验挂载、主机、请求序号与绑定版本；过期回包保留远端会话但不改绑定不抢导航
+      if (isContextStale()) {
+        if (isMountedRef.current) {
+          refreshMultiRepoWorkspaces();
+        }
+        return;
+      }
+
+      if (shouldBindCreated) {
+        setPersonalAssistantBinding(targetHostId, {
+          hostId: targetHostId,
+          agentId: created.id,
+          workspaceId: targetWorkspaceId,
+          boundAt: new Date().toISOString(),
+        });
+      } else if (
+        personalAssistantState.status === "bound" &&
+        personalAssistantState.bindingSource === "auto_unique" &&
+        personalAssistantState.primarySession &&
+        personalAssistantState.primarySession.hostId === targetHostId
+      ) {
+        // 原主会话仅靠唯一助理归属自动收敛时，在创建第 2 条分支会话成功后固化原主绑定
+        const currentPrimary = personalAssistantState.primarySession;
+        setPersonalAssistantBinding(currentPrimary.hostId, {
+          hostId: currentPrimary.hostId,
+          agentId: currentPrimary.id,
+          workspaceId: currentPrimary.workspaceId,
+          boundAt: new Date().toISOString(),
+        });
+      }
+
+      refreshMultiRepoWorkspaces();
+
+      openCreatedAssistant(targetHostId, created.id);
+    } catch {
+      if (!isContextStale()) reportAssistantError("新建个人助理会话失败，请重试");
+    } finally {
+      if (inFlightAssistantSessionRef.current === requestSeq) {
+        inFlightAssistantSessionRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setOpeningAssistantSession(false);
+      }
+    }
+  }, [
+    assistantContext,
+    backgroundWorkspaces,
+    canCreateAssistantSession,
+    managedBotDirs,
+    openCreatedAssistant,
+    uiState.personalAssistantBindingByHost,
+    openingAssistantSession,
+    paseo,
+    personalAssistantState,
+    refreshMultiRepoWorkspaces,
+    reportAssistantError,
+    sidebarModel.chatEntries,
+    workspaces,
+  ]);
 
   // V2 双轨任务流视图模型（融合 chatEntries / botsEntries / managedBotDirs 确定性分流，严禁暴露路径与目录树）
   const taskFlowModel = useMemo(() => {
@@ -7538,6 +7868,8 @@ export function MultiRepoSidebar({
 
       {/* 非 Web 端挂载设备级 UI Store 持久化同步桥（与 ChangesPanel / CreateWorkspaceScreen 共享去重调度器，Web 端返回 null） */}
       <DeviceUiStoreSync />
+      {/* R4：非 Web 端挂载个人助理绑定独立设备设置同步桥（Web 端返回 null，不破坏 14 字段 ui_state 契约） */}
+      <PersonalAssistantBindingSync />
       {/* 只有原生侧栏挂载独立排序文档订阅。 */}
       {Platform.OS !== "web" ? <NativeSidebarSortSync onChange={setNativeSortMode} settingsRef={nativeSortSettingsRef} onReadyChange={setNativeSortReady} /> : null}
 
@@ -7670,57 +8002,74 @@ export function MultiRepoSidebar({
             style={{ flex: 1 }}
             contentContainerStyle={{ paddingBottom: 18 }}
           >
-            {/* 纯 Orca 无框纵向双行：自上而下依次展示 Bots → 项目工作区（不分 Tab，无独立自由对话） */}
-            <BotsUnifiedSection
-              bots={effectiveBotsState.effectiveBots}
-              activeBotId={effectiveBotsState.activeBotId}
-              sessionsByBotId={effectiveBotsState.sessionsByBotId}
-              openingChat={openingChat}
-              creatingBotId={creatingBotId}
+            {/* 筛选栏上方单层「个人助理」卡片 + 默认收起的独立会话管理面板（同时承载个人助理多会话与完整 BotsUnifiedSection） */}
+            <PersonalAssistantSection
+              state={personalAssistantState}
+              activeAgentKey={activeAgentKey}
+              openingAssistantSession={openingAssistantSession}
+              canCreateAssistantSession={canCreateAssistantSession}
+              actionError={assistantActionError}
+              onDismissActionError={() => setAssistantActionError(null)}
               mobileOrCompact={mobileOrCompact}
-              hasSearchQuery={hasSearchQuery}
               palette={palette}
-              onSelectBot={setSelectedBotId}
-              onOpenBotDrawer={setDrawerBot}
-              onNewBotSession={(bot) => void handleNewBotSession(bot)}
-              onOpenCreateBot={() => setCreateBotOpen(true)}
-              renderBotSessionRow={(item, index, total, _bot, _meta) => (
-                <DirectWorkspaceAgentRow
-                  key={item.node.key}
-                  node={item.node}
-                  last={index === total - 1}
-                  botName={resolveBotWorkspaceDisplayName(item.workspace)}
-                  selectedAgentRow={effectiveSelectedAgentRow}
-                  onSelectAgentRow={handleSelectAgentRow}
-                  searchLocked={false}
-                  expandedParentAgents={uiState.expandedParentAgents}
-                  collapsedParentAgents={uiState.collapsedParentAgents}
-                  expandedParentWorkspaces={uiState.expandedParentWorkspaces}
-                  collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
-                  tempExpandedParentKeys={undefined}
-                  tempExpandedWorkspaceKeys={undefined}
-                  tempExpandedRepoKeys={undefined}
-                  collapsedMultiRepos={uiState.collapsedMultiRepos}
-                  focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
-                  activeWorkspaceKey={activeWorkspaceKey}
-                  activeAgentKey={activeAgentKey}
-                  creatingRepoKey={creatingRepoKey}
+              onOpenSession={handleOpenPersonalAssistantSession}
+              onNewAssistantSession={() => void handleNewPersonalAssistantSession()}
+              onBindPrimarySession={handleBindPrimaryAssistantSession}
+              onClearInvalidBinding={handleClearInvalidAssistantBinding}
+              onOpenAgentActionMenu={handleOpenAgentActionMenu}
+              renderBotsSection={() => (
+                <BotsUnifiedSection
+                  bots={effectiveBotsState.effectiveBots}
+                  activeBotId={effectiveBotsState.activeBotId}
+                  sessionsByBotId={effectiveBotsState.sessionsByBotId}
+                  openingChat={openingChat}
+                  creatingBotId={creatingBotId}
                   mobileOrCompact={mobileOrCompact}
-                  compactLayout={Boolean(layout?.compact)}
-                  compactInBotPanel={true}
-                  flattenSubSessions={true}
-                  reserveChevronSlot={false}
-                  themeColors={theme.colors}
+                  hasSearchQuery={hasSearchQuery}
                   palette={palette}
-                  onOpenWorkspace={handleOpenWorkspaceWithDismiss}
-                  onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
-                  onOpenAgent={handleOpenAgentWithDismiss}
-                  onArchiveAgent={handleArchiveAgent}
-                  onCreateWorkspaceSession={handleCreateWorkspaceSession}
-                  onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
-                  onCreateRepoSession={handleOpenCreateRepoModal}
-                  onOpenActionMenu={handleOpenActionMenu}
-                  onOpenAgentActionMenu={handleOpenAgentActionMenu}
+                  onSelectBot={setSelectedBotId}
+                  onOpenBotDrawer={setDrawerBot}
+                  onNewBotSession={(bot) => void handleNewBotSession(bot)}
+                  onOpenCreateBot={() => setCreateBotOpen(true)}
+                  renderBotSessionRow={(item, index, total, _bot, _meta) => (
+                    <DirectWorkspaceAgentRow
+                      key={item.node.key}
+                      node={item.node}
+                      last={index === total - 1}
+                      botName={resolveBotWorkspaceDisplayName(item.workspace)}
+                      selectedAgentRow={effectiveSelectedAgentRow}
+                      onSelectAgentRow={handleSelectAgentRow}
+                      searchLocked={false}
+                      expandedParentAgents={uiState.expandedParentAgents}
+                      collapsedParentAgents={uiState.collapsedParentAgents}
+                      expandedParentWorkspaces={uiState.expandedParentWorkspaces}
+                      collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
+                      tempExpandedParentKeys={undefined}
+                      tempExpandedWorkspaceKeys={undefined}
+                      tempExpandedRepoKeys={undefined}
+                      collapsedMultiRepos={uiState.collapsedMultiRepos}
+                      focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
+                      activeWorkspaceKey={activeWorkspaceKey}
+                      activeAgentKey={activeAgentKey}
+                      creatingRepoKey={creatingRepoKey}
+                      mobileOrCompact={mobileOrCompact}
+                      compactLayout={Boolean(layout?.compact)}
+                      compactInBotPanel={true}
+                      flattenSubSessions={true}
+                      reserveChevronSlot={false}
+                      themeColors={theme.colors}
+                      palette={palette}
+                      onOpenWorkspace={handleOpenWorkspaceWithDismiss}
+                      onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
+                      onOpenAgent={handleOpenAgentWithDismiss}
+                      onArchiveAgent={handleArchiveAgent}
+                      onCreateWorkspaceSession={handleCreateWorkspaceSession}
+                      onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
+                      onCreateRepoSession={handleOpenCreateRepoModal}
+                      onOpenActionMenu={handleOpenActionMenu}
+                      onOpenAgentActionMenu={handleOpenAgentActionMenu}
+                    />
+                  )}
                 />
               )}
             />

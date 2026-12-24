@@ -1,4 +1,5 @@
 import type { BotEntry } from "../../shared/bots-teams";
+import { isOwnedPersonalAssistantSession } from "./personal-assistant-model";
 import {
   normalizeFsPath,
   resolveBotWorkspaceDisplayName,
@@ -193,6 +194,9 @@ export function buildEffectiveBotsAndSessions<W extends WorkspaceLike, A extends
     const seen = seenAgentKeysByBot.get(targetBotId);
     if (!list || !seen) return;
     for (const node of entry.agentForest) {
+      // R6：新建个人助理主会话与分支均带专属归属标记，在旧 `.paseo-chat` 自由对话分桶时跳过，
+      // 完整保留存量自由对话与全部旧 Bot 会话，不改写任何存量数据
+      if (migratedFromFreeChat && isOwnedPersonalAssistantSession(node.agent)) continue;
       if (seen.has(node.key)) continue;
       seen.add(node.key);
       list.push({ node, workspace: entry.workspace, migratedFromFreeChat });

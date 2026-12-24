@@ -97,6 +97,14 @@ export interface LastMultiRepoSelection {
   readonly savedAt: string;
 }
 
+/** 个人助理常驻 Hermes ACP 主会话绑定记忆（按 Host 隔离，纯本地设备偏好，不污染 14 字段 UiDeviceSettingsSchema）。 */
+export interface PersonalAssistantBinding {
+  readonly hostId: string;
+  readonly agentId: string;
+  readonly workspaceId?: string;
+  readonly boundAt: string;
+}
+
 export interface UiStoreState {
   /** 折叠的项目分组 key 集合（已按 Host 作用域隔离）。 */
   readonly collapsedProjects: Readonly<Record<string, true>>;
@@ -144,6 +152,8 @@ export interface UiStoreState {
   readonly lastSessionSelection: LastSessionSelection | null; // 合并保留本地未提交：持久化设备级会话选型记忆，影响 CreateSessionModal 默认预选
   /** Phase 1：最近一次成功新建多仓的仓库与基准分支组合记忆，默认 `null`。 */
   readonly lastMultiRepoSelection: LastMultiRepoSelection | null;
+  /** 个人助理常驻 Hermes ACP 主会话绑定表（按 hostId 隔离，默认 `{}`，兼容旧 v1 快照）。 */
+  readonly personalAssistantBindingByHost: Readonly<Record<string, PersonalAssistantBinding>>;
   // 决策 C：移除多余的 showEmptyWorkspaces 开关字段，空工作区规则由侧边栏模型固定收敛
 }
 
@@ -172,6 +182,7 @@ function createEmptyState(): UiStoreState {
     storageDegraded: false, // 合并保留 Phase 2：纯内存降级标志默认 false
     lastSessionSelection: null, // 合并保留本地未提交：首次使用无记忆时交由弹窗按历史会话与 agentProfiles 顺序推导
     lastMultiRepoSelection: null,
+    personalAssistantBindingByHost: {},
   };
 }
 
@@ -412,6 +423,36 @@ function sanitizeLastMultiRepoSelection(raw: unknown): LastMultiRepoSelection | 
   return { projectIds, baseBranches, savedAt };
 }
 
+/** 清洗并校验按 Host 隔离的个人助理主会话绑定表，剔除空键、跨 Host 错配或损坏条目。 */
+function sanitizePersonalAssistantBindingByHost(
+  raw: unknown,
+): Record<string, PersonalAssistantBinding> {
+  if (!isPlainRecord(raw)) return {};
+  const result: Record<string, PersonalAssistantBinding> = {};
+  for (const [hostKey, entry] of Object.entries(raw)) {
+    const cleanHostKey = hostKey.trim();
+    if (!cleanHostKey || !isPlainRecord(entry)) continue;
+    const hostId = typeof entry.hostId === "string" ? entry.hostId.trim() : "";
+    const agentId = typeof entry.agentId === "string" ? entry.agentId.trim() : "";
+    if (!hostId || hostId !== cleanHostKey || !agentId) continue;
+    const workspaceId =
+      typeof entry.workspaceId === "string" && entry.workspaceId.trim()
+        ? entry.workspaceId.trim()
+        : undefined;
+    const boundAt =
+      typeof entry.boundAt === "string" && entry.boundAt.trim()
+        ? entry.boundAt.trim()
+        : new Date(0).toISOString();
+    result[cleanHostKey] = {
+      hostId,
+      agentId,
+      ...(workspaceId ? { workspaceId } : {}),
+      boundAt,
+    };
+  }
+  return result;
+}
+
 function sanitizeState(raw: unknown): UiStoreState {
   if (!isPlainRecord(raw)) {
     return createEmptyState();
@@ -441,6 +482,7 @@ function sanitizeState(raw: unknown): UiStoreState {
     storageDegraded: false, // 合并保留 Phase 2：storageDegraded 仅维护在内存态，从存储加载初始化为 false
     lastSessionSelection: sanitizeLastSessionSelection(raw.lastSessionSelection), // 合并保留本地未提交：兼容旧 v1 快照与坏值，保留其余全部 UI 偏好
     lastMultiRepoSelection: sanitizeLastMultiRepoSelection(raw.lastMultiRepoSelection),
+    personalAssistantBindingByHost: sanitizePersonalAssistantBindingByHost(raw.personalAssistantBindingByHost),
   };
 }
 
@@ -865,6 +907,7 @@ function applyPendingDevicePatchToBase( // 合并适配：以清洗后的磁盘�
     lastSessionSelection: // 重放或保留磁盘上次新建会话选型
       patch.lastSessionSelection !== undefined ? patch.lastSessionSelection : cleaned.lastSessionSelection, // 取增量值或基底值
     lastMultiRepoSelection: currentState.lastMultiRepoSelection,
+    personalAssistantBindingByHost: currentState.personalAssistantBindingByHost,
   }; // 结束合并快照构造
 } // 结束 applyPendingDevicePatchToBase
 
@@ -2141,6 +2184,227 @@ export function setLastMultiRepoSelection(selection: LastMultiRepoSelection | nu
   }));
 }
 
+/** 持久化绑定指定 Host 下的个人助理常驻 Hermes ACP 主会话（幂等短路，绝不污染 14 字段 UiDeviceSettingsSchema）。 */
+export interface PersonalAssistantBindingSettingsStateLike {
+  readonly status: "loading" | "error" | "invalid" | "ready";
+  readonly values?: { readonly bindingByHost?: Readonly<Record<string, PersonalAssistantBinding>> };
+  readonly revision?: string;
+  readonly saving: boolean;
+  readonly saveError: string | null;
+  readonly save: (
+    values: { readonly bindingByHost: Readonly<Record<string, PersonalAssistantBinding>> },
+    revision: string,
+  ) => Promise<boolean>;
+  readonly reload: () => Promise<void>;
+}
+
+export interface PersonalAssistantDevicePersistenceEndpoint {
+  getState(): PersonalAssistantBindingSettingsStateLike | null;
+}
+
+let hasHydratedAssistantBindingsFromDevice = false;
+const pendingAssistantBindingOps = new Map<string, PersonalAssistantBinding | null>();
+let assistantBindingEndpoints: Array<{ readonly id: number; readonly endpoint: PersonalAssistantDevicePersistenceEndpoint }> = [];
+let nextAssistantBindingEndpointId = 1;
+let inFlightAssistantBindingSave = false;
+let pausedAssistantRevision: string | null = null;
+
+export function isPersonalAssistantBindingReady(): boolean {
+  return isWebPlatform() || hasHydratedAssistantBindingsFromDevice;
+}
+let assistantBindingSyncGeneration = 0;
+
+function getActiveAssistantBindingEndpoint(): PersonalAssistantDevicePersistenceEndpoint | null {
+  return assistantBindingEndpoints[0]?.endpoint ?? null;
+}
+
+function mergeAssistantBindingsWithPendingOps(
+  base: Readonly<Record<string, PersonalAssistantBinding>>,
+  ops: ReadonlyMap<string, PersonalAssistantBinding | null>,
+): Record<string, PersonalAssistantBinding> {
+  const merged: Record<string, PersonalAssistantBinding> = { ...base };
+  for (const [hostId, op] of ops.entries()) {
+    if (op === null) {
+      delete merged[hostId];
+    } else {
+      merged[hostId] = op;
+    }
+  }
+  return merged;
+}
+
+function isSamePersonalAssistantBindingMap(
+  a: Readonly<Record<string, PersonalAssistantBinding>>,
+  b: Readonly<Record<string, PersonalAssistantBinding>>,
+): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    const va = a[k];
+    const vb = b[k];
+    if (!va || !vb) return false;
+    if (va.hostId !== vb.hostId || va.agentId !== vb.agentId || va.workspaceId !== vb.workspaceId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function hydratePersonalAssistantBindingsFromDeviceSettings(rawValues: unknown): void {
+  const rawRecord = isPlainRecord(rawValues) ? rawValues : {};
+  const diskCleaned = sanitizePersonalAssistantBindingByHost(rawRecord.bindingByHost);
+  const merged = mergeAssistantBindingsWithPendingOps(diskCleaned, pendingAssistantBindingOps);
+  // 空文档首次水合也需发布新快照，唤醒正在等待绑定的侧栏。
+  const first = !hasHydratedAssistantBindingsFromDevice;
+  hasHydratedAssistantBindingsFromDevice = true;
+  if (first || !isSamePersonalAssistantBindingMap(currentState.personalAssistantBindingByHost, merged)) {
+    currentState = {
+      ...currentState,
+      personalAssistantBindingByHost: merged,
+    };
+    emitChange();
+  }
+}
+
+async function flushPersonalAssistantBindingsToDevice(): Promise<void> {
+  if (isWebPlatform()) return;
+  if (pendingAssistantBindingOps.size === 0) return;
+  if (inFlightAssistantBindingSave) return;
+  const endpoint = getActiveAssistantBindingEndpoint();
+  const settings = endpoint?.getState();
+  if (!settings || settings.status !== "ready" || !settings.revision || settings.saving) {
+    return;
+  }
+  if (pausedAssistantRevision === settings.revision) return;
+  pausedAssistantRevision = null;
+  if (!hasHydratedAssistantBindingsFromDevice) {
+    hydratePersonalAssistantBindingsFromDeviceSettings(settings.values);
+  }
+  const gen = assistantBindingSyncGeneration;
+  const opsSnapshot = new Map(pendingAssistantBindingOps);
+  pendingAssistantBindingOps.clear();
+  const diskBase = sanitizePersonalAssistantBindingByHost(settings.values?.bindingByHost);
+  const nextDoc = mergeAssistantBindingsWithPendingOps(diskBase, opsSnapshot);
+
+  inFlightAssistantBindingSave = true;
+  try {
+    let saved = false;
+    try {
+      saved = await settings.save({ bindingByHost: nextDoc }, settings.revision);
+    } catch {
+      saved = false;
+    }
+    if (gen !== assistantBindingSyncGeneration) return;
+    if (!saved) {
+      // 本次写入期间没有新操作时暂停同版本，reload 导致的重复通知不能重启写入。
+      if (!pendingAssistantBindingOps.size) pausedAssistantRevision = settings.revision;
+      // 保存失败时无损回填未确认增量（保留期间新增的更新），并尝试一次 reload
+      for (const [hostId, op] of opsSnapshot.entries()) {
+        if (!pendingAssistantBindingOps.has(hostId)) {
+          pendingAssistantBindingOps.set(hostId, op);
+        }
+      }
+      try {
+        await settings.reload();
+      } catch {
+        // 忽略 reload 失败，等待下次状态推进或用户重试
+      }
+    }
+  } finally {
+    if (gen === assistantBindingSyncGeneration) {
+      inFlightAssistantBindingSave = false;
+      if (pendingAssistantBindingOps.size) void flushPersonalAssistantBindingsToDevice();
+    }
+  }
+}
+
+/** R4：注册非 Web 端个人助理绑定独立设备设置持久化端点（不污染 14 字段 ui_state）。 */
+export function bindPersonalAssistantDevicePersistence(
+  endpoint: PersonalAssistantDevicePersistenceEndpoint,
+): DeviceUiPersistenceBinding {
+  const id = nextAssistantBindingEndpointId++;
+  assistantBindingEndpoints.push({ id, endpoint });
+  return {
+    notifyUpdated() {
+      if (isWebPlatform()) return;
+      const settings = endpoint.getState();
+      if (!settings || settings.status !== "ready") return;
+      if (!hasHydratedAssistantBindingsFromDevice) {
+        hydratePersonalAssistantBindingsFromDeviceSettings(settings.values);
+      }
+      if (pendingAssistantBindingOps.size > 0) {
+        void flushPersonalAssistantBindingsToDevice();
+      }
+    },
+    dispose() {
+      assistantBindingEndpoints = assistantBindingEndpoints.filter((item) => item.id !== id);
+    },
+  };
+}
+
+export function setPersonalAssistantBinding(
+  hostId: string,
+  binding: PersonalAssistantBinding,
+): void {
+  const cleanHost = hostId.trim();
+  const cleanAgent = binding.agentId.trim();
+  if (!cleanHost || !cleanAgent || binding.hostId.trim() !== cleanHost) return;
+  const cleanWorkspaceId = binding.workspaceId?.trim() || undefined;
+  const normalized: PersonalAssistantBinding = {
+    hostId: cleanHost,
+    agentId: cleanAgent,
+    ...(cleanWorkspaceId ? { workspaceId: cleanWorkspaceId } : {}),
+    boundAt: binding.boundAt?.trim() || new Date().toISOString(),
+  };
+  let changed = false;
+  updateState((prev) => {
+    const existing = prev.personalAssistantBindingByHost[cleanHost];
+    if (
+      existing &&
+      existing.agentId === normalized.agentId &&
+      existing.workspaceId === normalized.workspaceId
+    ) {
+      return prev;
+    }
+    changed = true;
+    return {
+      ...prev,
+      personalAssistantBindingByHost: {
+        ...prev.personalAssistantBindingByHost,
+        [cleanHost]: normalized,
+      },
+    };
+  });
+  if (changed && !isWebPlatform()) {
+    pausedAssistantRevision = null;
+    pendingAssistantBindingOps.set(cleanHost, normalized);
+    void flushPersonalAssistantBindingsToDevice();
+  }
+}
+
+/** 清除指定 Host 下失效或不再需要的个人助理绑定记录（仅清理本地 UI 偏好，绝不触碰真实会话数据）。 */
+export function clearPersonalAssistantBinding(hostId: string): void {
+  const cleanHost = hostId.trim();
+  if (!cleanHost) return;
+  let changed = false;
+  updateState((prev) => {
+    if (!(cleanHost in prev.personalAssistantBindingByHost)) return prev;
+    changed = true;
+    const next = { ...prev.personalAssistantBindingByHost };
+    delete next[cleanHost];
+    return {
+      ...prev,
+      personalAssistantBindingByHost: next,
+    };
+  });
+  if (changed && !isWebPlatform()) {
+    pausedAssistantRevision = null;
+    pendingAssistantBindingOps.set(cleanHost, null);
+    void flushPersonalAssistantBindingsToDevice();
+  }
+}
+
 // 决策 C：已移除 toggleShowEmptyWorkspaces / setShowEmptyWorkspaces，保持 UI Store 最小够用
 
 let reviewCommentSeq = 0; // 递增序号避免同一毫秒批量创建批注产生 ID 碰撞
@@ -2507,6 +2771,12 @@ export function resetUiStoreForTest(): void {
   awaitingReloadRetry = null; // 合并保留本地未提交：清空冲突重载挂起状态
   devicePersistPausedAfterExhaustion = false; // 合并保留本地未提交：重置重试耗尽暂停标记
   exhaustedDeviceRevision = null; // 合并保留本地未提交：重置耗尽版本号记录
+  hasHydratedAssistantBindingsFromDevice = false; // R4：重置原生个人助理绑定水合标记
+  pendingAssistantBindingOps.clear(); // R4：清空待写个人助理绑定队列
+  assistantBindingEndpoints = []; // R4：清空个人助理绑定端点登记
+  inFlightAssistantBindingSave = false; // R4：重置在途写盘标记
+  pausedAssistantRevision = null;
+  assistantBindingSyncGeneration += 1; // R4：递增代数阻断旧异步回调污染新用例
   const empty = createEmptyState(); // 合并保留 Phase 2：生成干净默认态
   const persisted = writeLocalJson(UI_STORE_STORAGE_KEY, toPersistedState(empty)); // 合并保留 Phase 2：写入剥离 storageDegraded 的纯持久化字段
   currentState = persisted ? empty : { ...empty, storageDegraded: true }; // 合并保留 Phase 2：同步内存态降级标志
