@@ -11,6 +11,7 @@ import {
   createWorkspaceRpc,
   detachRepoRpc,
   dropPendingMemberRpc,
+  getExternalTaskFeedRpc,
   getFileDiffRpc,
   getDchatTwinSidebarSummaryRpc, // Work Hub D-Chat 数字分身侧栏摘要只读 RPC（fail-open）
   getMelosWatchBindingsRpc,
@@ -26,12 +27,14 @@ import {
   preUpgradeCheckRpc, // 改动原因：引入 MRS-001 单仓升级前只读权威预检独立 RPC（CONTRACT-MRS001-07）；业务背景：T4-A 注册 multi_repo.pre_upgrade_check；影响范围：index.server.ts
   probeGitRepoRpc, // 引入 Git 探测独立 RPC 契约，供前端防抖实时校验路径
   registerProjectRpc, // 引入本地 Git 项目注册独立 RPC 契约，供三处入口现场注册项目
+  requestExternalTaskOpenRpc,
   resolveGitProjectsRpc, // 注册服务端 git 归属项目批量解析只读 RPC
   retryPendingMemberRpc,
   retryUpgradeHandoffRpc, // 改动原因：引入 MRS-001 升级 Handoff 幂等重试独立 RPC（CONTRACT-MRS001-05）；业务背景：T4-A 注册 multi_repo.retry_upgrade_handoff；影响范围：index.server.ts
   setBaseBranchRpc, // 改动原因：引入 Phase 2 切换对比基准独立 RPC 契约；业务背景：注册 multi_repo.set_base_branch；影响范围：index.server.ts
   setFileReviewedRpc, // 改动原因：引入 Phase 2 文件已阅标记独立 RPC 契约；业务背景：注册 multi_repo.set_file_reviewed；影响范围：index.server.ts
   upgradeToMultiRepoRpc, // 改动原因：引入 MRS-001 存量单仓升级多仓独立 RPC（CONTRACT-MRS001-05）；业务背景：T4-A 注册 multi_repo.upgrade_to_multi_repo；影响范围：index.server.ts
+  watchExternalTaskFeedSubscription,
   watchSummarySubscription,
   watchTopologySubscription, // 改动原因：引入 MRS-001 全局轻量拓扑变更订阅契约（CONTRACT-MRS001-06）；业务背景：T2 注册零 FS Watcher 实时拓扑推送；影响范围：index.server.ts
   startAiSessionPlanningRpc, // MRA-002：秒建空多仓并启动只读规划会话 RPC
@@ -85,6 +88,12 @@ import {
 } from "./server/ai-session-planning";
 import { ClaimBridgeError, startClaimBridge } from "./server/claim-bridge";
 import { readDchatTwinSidebarSummary } from "./server/dchat-twin-summary-reader";
+import {
+  EMPTY_EXTERNAL_TASK_FEED_SNAPSHOT,
+  ExternalTaskFeedReader,
+  type ExternalTaskFeedSnapshot,
+} from "./server/external-task-feed-reader";
+import { writeExternalTaskOpenRequest } from "./server/external-task-open-request-writer";
 import { loadMelosWatchBindings } from "./server/melos-watch-state";
 import { recommendMelosProject } from "./server/melos-kickoff-client";
 import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
@@ -140,6 +149,8 @@ export default function contribute(server: PluginServerContext) {
   const aiJobRegistry = new AiJobRegistry(); // 改动原因：创建 MRA-001 活跃 AI 任务注册表（CONTRACT-MRA001-04）；业务背景：统一管理 ai_plan_watch 与 ai_provision_watch 取消、分界点前/后语义与插件卸载清理；影响范围：index.server.ts
   const planningRegistry = new AiSessionPlanningRegistry(); // 创建 MRA-002 空多仓会话规划与后台建仓任务注册表
   const leadResendCache = new LeadResendCache(); // 改动原因：创建 MRA-001 T3 分界点后 Lead 重发内存缓存（10 分钟 TTL，上限 50）；业务背景：支撑 ai_resend_lead 幂等重发与 dispose 统一清理；影响范围：index.server.ts
+  const externalTaskFeedReader = new ExternalTaskFeedReader(); // Phase B2：定时（30s）安全只读加载外部任务源并维护内存缓存
+  externalTaskFeedReader.start();
   const multiRepoIndex: MultiRepoIndex = defaultMultiRepoIndex;
   let cachedSettings: MultiRepoSettings = DEFAULT_MULTI_REPO_SETTINGS;
 
@@ -667,6 +678,48 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  // Phase B2：只读返回外部任务源最新缓存快照（fail-open，文件缺失或校验失败均返回空列表）
+  handleRpc(getExternalTaskFeedRpc, async () => {
+    try {
+      return await externalTaskFeedReader.getSnapshot();
+    } catch {
+      return EMPTY_EXTERNAL_TASK_FEED_SNAPSHOT;
+    }
+  });
+
+  // Phase B2：订阅外部任务源变更流（连接即推送当前快照，后续仅指纹变化时推送，退订自动清理）
+  handleRpc(watchExternalTaskFeedSubscription, (_input, context) => {
+    const pushSnapshot = (snapshot: ExternalTaskFeedSnapshot) => {
+      if (context.signal.aborted) return;
+      void context.push(snapshot).catch(() => {});
+    };
+    const unsubscribe = externalTaskFeedReader.subscribe(pushSnapshot);
+    void externalTaskFeedReader.getSnapshot().then(pushSnapshot).catch(() => {});
+    if (context.signal.aborted) {
+      unsubscribe();
+      return;
+    }
+    context.signal.addEventListener("abort", unsubscribe, { once: true });
+  });
+
+  // Phase B2：点击外部任务卡片后原子写入目标插件打开信箱（fail-open，错误脱敏不抛异常）
+  handleRpc(requestExternalTaskOpenRpc, async (input) => {
+    try {
+      const result = await writeExternalTaskOpenRequest(input);
+      if (result.ok) {
+        return { ok: true, requestId: result.requestId };
+      }
+      return { ok: false, reason: result.reason, error: result.error };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "写入外部任务打开请求失败");
+      return {
+        ok: false,
+        reason: "write_failed",
+        error: redactSecrets(msg),
+      };
+    }
+  });
+
   const mcpReadonlyVerifier = createCachedMcpReadonlyVerifier(); // 改动原因：创建进程级带实例配置指纹缓存的 MCP 只读核验器（CR-P1-07）；业务背景：生产 plan 模式按实际 MCP Server 配置实时核验工具只读注解，无法证明者默认剥离；影响范围：index.server.ts
   const removeOpenBeforeHook = registerAgentBridge(server, multiRepoIndex, { // 改动原因：合并向 agent.open.before 透传 MRA-001 AI 只读核验器/门控核验器与 MRS-001 通知通道/最新配置读取器；业务背景：保证 Planner 只读隔离与 Lead T2/T3 受管操作及桌面通知同时生效；影响范围：index.server.ts
     getAiSettings: () => cachedSettings.ai, // 返回最新缓存的 AI 工作区配置
@@ -722,6 +775,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    externalTaskFeedReader.stop();
     claimBridge.stop();
     removeCaptureTurnHook();
     removeCaptureOpenHook();

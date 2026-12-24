@@ -213,7 +213,7 @@ const pluginClientStubUrl = writeTempStub(
     "export function useAgents() { return (globalThis as Record<string, any>).__MOB001_T03_DATA__?.agentGroups ?? []; }",
     "export function useProjects() { return (globalThis as Record<string, any>).__MOB001_T03_DATA__?.projects ?? []; }",
     "export function useRpc() { return async () => ({ projects: {} }); }",
-    "export function useSubscription() {}",
+    "export function useSubscription() { return { status: 'live' }; }",
     "export function useHosts() { return [{ serverId: 'host-1' }]; }",
     "export function getPaseoClient() { return (globalThis as Record<string, any>).__MOB001_T03_PASEO__; }",
   ].join("\n"),

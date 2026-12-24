@@ -61,6 +61,11 @@ const DAILY_CATEGORY_LABEL: Readonly<Record<TaskFlowDailyItem["dailyCategory"], 
   general: "日常",
 };
 
+function formatExternalSourceLabel(source: string): string {
+  if (source === "melos-hub") return "Melos";
+  return source;
+}
+
 function resolveToneColor(tone: TaskFlowStatusTone, palette: AtriumPalette): string {
   switch (tone) {
     case "danger":
@@ -383,12 +388,34 @@ export function TaskFlowSidebar({
             </View>
 
             <View style={styles.cardBottomRow}>
+              {card.externalSource ? (
+                <View
+                  testID={`task-flow-external-source-${card.workspaceId}`}
+                  style={[
+                    styles.externalSourceBadge,
+                    {
+                      borderColor: palette.guide,
+                      backgroundColor: palette.background,
+                    },
+                  ]}
+                >
+                  <Icon name="ExternalLink" size={9} color={palette.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.externalSourceBadgeText, { color: palette.accent }]}
+                  >
+                    {formatExternalSourceLabel(card.externalSource)}
+                  </Text>
+                </View>
+              ) : null}
               <Text
                 numberOfLines={1}
                 ellipsizeMode="tail"
                 style={[styles.cardStatusText, { color: cardToneColor }]}
               >
-                {card.statusText}
+                {card.externalSource && card.issueIdentifier && card.rightTag !== card.issueIdentifier
+                  ? `${card.issueIdentifier} · ${card.statusText}`
+                  : card.statusText}
               </Text>
             </View>
 
@@ -1648,7 +1675,22 @@ const styles = StyleSheet.create({
   cardBottomRow: {
     flexDirection: "row",
     alignItems: "center",
+    gap: 5,
     minWidth: 0,
+  },
+  externalSourceBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    flexShrink: 0,
+  },
+  externalSourceBadgeText: {
+    fontSize: 9,
+    fontWeight: "700",
   },
   cardStatusText: {
     flex: 1,

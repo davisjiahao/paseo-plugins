@@ -1,6 +1,10 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
+  externalTaskFeedItemSchema,
+  externalTaskOpenTargetSchema,
+} from "./external-task-feed-contract";
+import {
   AbandonEmptyWorkspaceInputSchema, // 改动原因：引入 MRA-002 放弃空多仓入参 Schema；业务背景：定义 abandonEmptyWorkspaceRpc；影响范围：shared/rpc.ts
   AbandonEmptyWorkspaceOutputSchema, // 引入放弃空多仓出参 Schema
   AiCancelJobInputSchema, // 改动原因：引入 MRA-001 取消任务入参 Schema（CONTRACT-MRA001-04）；业务背景：定义独立具名 RPC；影响范围：shared/rpc.ts
@@ -538,4 +542,47 @@ export const getMelosWatchBindingsRpc = defineRpc({
   name: "multi_repo.melos_watch_bindings",
   input: z.object({}),
   output: MelosWatchBindingsOutputSchema,
+});
+
+/** 外部任务源快照出参 Schema（供左侧任务流只读消费，严守 multiRepoContracts 原 10 项不变）。 */
+export const ExternalTaskFeedSnapshotOutputSchema = z.object({
+  source: z.string(),
+  generatedAt: z.string().nullable(),
+  truncated: z.boolean(),
+  items: z.array(externalTaskFeedItemSchema),
+});
+export type ExternalTaskFeedSnapshotOutput = z.output<
+  typeof ExternalTaskFeedSnapshotOutputSchema
+>;
+
+/** 读取外部任务源最新缓存快照的只读 RPC。 */
+export const getExternalTaskFeedRpc = defineRpc({
+  name: "multi_repo.get_external_task_feed",
+  input: z.object({}),
+  output: ExternalTaskFeedSnapshotOutputSchema,
+});
+
+/** 外部任务源实时变更推送订阅（服务端 30s 定时刷新并在指纹变化时主动推送）。 */
+export const watchExternalTaskFeedSubscription = defineSubscription({
+  name: "multi_repo.watch_external_task_feed",
+  input: z.object({}),
+  event: ExternalTaskFeedSnapshotOutputSchema,
+});
+
+/** 外部任务卡片点击转发至原子信箱的回执 Schema（fail-open，不阻塞用户操作）。 */
+export const RequestExternalTaskOpenOutputSchema = z.object({
+  ok: z.boolean(),
+  requestId: z.string().optional(),
+  reason: z.string().optional(),
+  error: z.string().optional(),
+});
+export type RequestExternalTaskOpenOutput = z.output<
+  typeof RequestExternalTaskOpenOutputSchema
+>;
+
+/** 用户点击外部任务卡片时将打开请求原子写入目标插件信箱的 RPC。 */
+export const requestExternalTaskOpenRpc = defineRpc({
+  name: "multi_repo.request_external_task_open",
+  input: externalTaskOpenTargetSchema,
+  output: RequestExternalTaskOpenOutputSchema,
 });

@@ -240,10 +240,13 @@ const tanstackStubUrl = writeTempStub(
     "export function useQuery(opts?: { queryKey?: unknown[] }) {",
     `  const state = (globalThis as Record<string, any>)[${JSON.stringify(DATA_KEY)}] ?? {};`,
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('hostDirectory')) {",
-    "    return { data: { self: { serverId: 'host-1' }, hosts: [{ serverId: 'host-1' }] }, status: 'success' };",
+    "    return { data: { self: { serverId: state.selfHostId ?? 'host-1' }, hosts: [{ serverId: state.selfHostId ?? 'host-1' }] }, status: 'success' };",
     "  }",
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('bots-teams')) {",
     "    return { data: { bots: [], sourcesDetected: { paseoBots: false, localStore: false } }, status: 'success' };",
+    "  }",
+    "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('externalTaskFeed')) {",
+    "    return { data: state.externalTaskFeed ?? { source: 'melos-hub', generatedAt: null, truncated: false, items: [] }, dataUpdatedAt: state.externalTaskFeedUpdatedAt ?? 1, status: 'success' };",
     "  }",
     "  return { data: { workspaces: state.multiRepoList ?? [] }, status: 'success' };",
     "}",
@@ -302,7 +305,29 @@ const pluginClientStubUrl = writeTempStub(
     "  }",
     "  return fn;",
     "}",
-    "export function useSubscription() {}",
+    "export function useSubscription(def: { name?: string }, input: unknown, onEvent: (event: unknown) => void) {",
+    `  const harness = (globalThis as Record<string, any>)[${JSON.stringify(HARNESS_KEY)}];`,
+    `  const state = (globalThis as Record<string, any>)[${JSON.stringify(DATA_KEY)}] ?? {};`,
+    "  const onEventRef = harness.useRef(onEvent);",
+    "  onEventRef.current = onEvent;",
+    "  const isExternalFeed = Boolean(def?.name?.includes('external_task_feed'));",
+    "  harness.useEffect(() => {",
+    "    if (!isExternalFeed) return;",
+    "    const observer = {",
+    "      unsubscribed: false,",
+    "      emit: (event: unknown) => onEventRef.current(event),",
+    "    };",
+    "    const list = Array.isArray(state.externalTaskSubscriptionObservers)",
+    "      ? state.externalTaskSubscriptionObservers",
+    "      : (state.externalTaskSubscriptionObservers = []);",
+    "    list.push(observer);",
+    "    state.externalTaskSubscriptionHandler = observer.emit;",
+    "    return () => {",
+    "      observer.unsubscribed = true;",
+    "    };",
+    "  }, [isExternalFeed, def?.name]);",
+    "  return state.externalTaskSubscription ?? { status: 'live' };",
+    "}",
     "export function useHosts() { return [{ serverId: 'host-1' }]; }",
     `export function getPaseoClient() { return (globalThis as Record<string, any>)[${JSON.stringify(PASEO_KEY)}]; }`,
   ].join("\n"),
@@ -2833,6 +2858,279 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         }
       }
     } finally {
+      uiStoreMod.setSidebarViewMode("repos");
+    }
+  });
+
+  await t.test("Phase B2: 外部任务卡片渲染 Melos 来源标签，点击触发 requestExternalTaskOpenRpc（含成功与 fail-open 失败路径）", async () => {
+    function makeSidebarExternalTask(id: string) {
+      return {
+        id,
+        title: `外部 Melos ${id}`,
+        status: "待协作审批",
+        statusCategory: "review",
+        projectKey: id.split("-")[0],
+        isMine: true,
+        updatedAt: "2026-12-23T11:55:00.000Z",
+        open: {
+          pluginId: "melos-hub",
+          screenId: "melos-board",
+          params: { issue: id },
+        },
+      };
+    }
+
+    type SidebarViewFn = (props: PluginSidebarViewProps) => unknown;
+    let capturedSidebarView: SidebarViewFn | null = null;
+    const fakeClient = {
+      addSettingsScreen: () => () => {},
+      addScreen: () => () => {},
+      addSidebarView: (def: { Component: SidebarViewFn }) => {
+        capturedSidebarView = def.Component;
+        return () => {};
+      },
+      addSidebarHeaderItem: () => () => {},
+      addCommandCenterItem: () => () => {},
+      addWorkspacePanel: () => () => {},
+      openScreen: () => {},
+      openPanel: () => {},
+    } as unknown as PluginClientContext;
+    indexMod.default(fakeClient);
+    assert.ok(capturedSidebarView, "必须注册 MultiRepoSidebarView");
+    const SidebarView: SidebarViewFn = capturedSidebarView;
+
+    const openReqCalls: unknown[] = [];
+    const shownToasts: Array<{ msg: string; variant?: string }> = [];
+    let rpcOk = true;
+    let dismissCount = 0;
+
+    (globalThis as Record<string, unknown>)[TOAST_KEY] = {
+      show: (msg: string, opts?: { variant?: string }) => {
+        shownToasts.push({ msg, variant: opts?.variant });
+      },
+      error: (msg: string) => {
+        shownToasts.push({ msg, variant: "error" });
+      },
+    };
+    (globalThis as Record<string, unknown>)[QUERY_CLIENT_KEY] = { invalidateQueries: async () => {} };
+    (globalThis as Record<string, unknown>)[PASEO_KEY] = {
+      hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [{ serverId: "host-1" }] }) },
+      providers: { snapshot: async () => ({ entries: [] }) },
+      config: { get: async () => ({ config: {} }) },
+    };
+    (globalThis as Record<string, unknown>)[DATA_KEY] = {
+      ...makeSidebarFixtureData(),
+      externalTaskFeed: {
+        source: "melos-hub",
+        generatedAt: "2026-12-23T12:00:00.000Z",
+        truncated: false,
+        items: [
+          {
+            id: "BAOX-1363",
+            title: "外部 Melos 工单测试",
+            status: "待协作审批",
+            statusCategory: "review",
+            projectKey: "BAOX",
+            isMine: true,
+            updatedAt: "2026-12-23T11:55:00.000Z",
+            open: {
+              pluginId: "melos-hub",
+              screenId: "melos-board",
+              params: { issue: "BAOX-1363" },
+            },
+          },
+        ],
+      },
+    };
+    (globalThis as Record<string, unknown>)[RPC_KEY] = {
+      "multi_repo.request_external_task_open": async (input: unknown) => {
+        openReqCalls.push(input);
+        return rpcOk
+          ? { ok: true, requestId: "1798000000123-deadbeef" }
+          : { ok: false, reason: "unsafe_directory", error: "blocked" };
+      },
+    };
+
+    uiStoreMod.setSidebarViewMode("tasks");
+    try {
+      const mounted = mountWithHarness<PluginSidebarViewProps>(SidebarView, {
+        theme: TEST_THEME as PluginSidebarViewProps["theme"],
+        layout: { platform: "web", compact: true },
+        active: { workspace: null, agent: null },
+        navigation: {
+          openProject: () => {},
+          openWorkspace: () => {},
+          openAgent: () => {},
+          openTerminal: () => {},
+        },
+        dismiss: () => {
+          dismissCount += 1;
+        },
+      });
+      try {
+        const expectedCardId = "task-flow-card-external:melos-hub:BAOX-1363";
+        const card = mounted.getNodes().find(
+          (n) => n.type === "Pressable" && n.props.testID === expectedCardId,
+        );
+        assert.ok(card, "必须渲染外部 Melos 工单卡片");
+
+        const badge = mounted.getNodes().find(
+          (n) => n.props.testID === "task-flow-external-source-external:melos-hub:BAOX-1363",
+        );
+        assert.ok(badge, "外部任务卡片必须渲染 Melos 来源标识");
+
+        // 正常路径：触发 requestExternalTaskOpenRpc 并收起紧凑抽屉
+        (card.props.onPress as () => void)();
+        await flushMicrotasks();
+        assert.deepEqual(openReqCalls, [
+          {
+            pluginId: "melos-hub",
+            screenId: "melos-board",
+            params: { issue: "BAOX-1363" },
+          },
+        ]);
+        assert.equal(dismissCount, 1);
+
+        // 失败路径（fail-open）：返回 ok=false 时提示错误且不误收起抽屉
+        rpcOk = false;
+        dismissCount = 0;
+        (card.props.onPress as () => void)();
+        await flushMicrotasks();
+        assert.equal(openReqCalls.length, 2);
+        assert.equal(dismissCount, 0);
+        assert.equal(shownToasts.some((item) => item.variant === "error"), true);
+      } finally {
+        mounted.unmount();
+      }
+    } finally {
+      uiStoreMod.setSidebarViewMode("repos");
+    }
+  });
+
+  await t.test("Phase B2 CR R1: 真实侧栏在订阅关闭/错误与 Host 切换后采用当前 Query，拒绝旧订阅事件", async () => {
+    type SidebarViewFn = (props: PluginSidebarViewProps) => unknown;
+    let capturedSidebarView: SidebarViewFn | null = null;
+    indexMod.default({
+      addSettingsScreen: () => () => {},
+      addScreen: () => () => {},
+      addSidebarView: (def: { Component: SidebarViewFn }) => {
+        capturedSidebarView = def.Component;
+        return () => {};
+      },
+      addSidebarHeaderItem: () => () => {},
+      addCommandCenterItem: () => () => {},
+      addWorkspacePanel: () => () => {},
+      openScreen: () => {},
+      openPanel: () => {},
+    } as unknown as PluginClientContext);
+    assert.ok(capturedSidebarView);
+    const SidebarView: SidebarViewFn = capturedSidebarView;
+    const makeItem = (id: string) => ({
+      id,
+      title: id,
+      status: "进行中",
+      statusCategory: "in_progress",
+      projectKey: "BAOX",
+      isMine: true,
+      updatedAt: "2026-12-23T11:55:00.000Z",
+      open: { pluginId: "melos-hub", screenId: "melos-board", params: { issue: id } },
+    });
+    const props: PluginSidebarViewProps = {
+      theme: TEST_THEME as PluginSidebarViewProps["theme"],
+      layout: { platform: "web", compact: true },
+      active: { workspace: null, agent: null },
+      navigation: { openProject: () => {}, openWorkspace: () => {}, openAgent: () => {}, openTerminal: () => {} },
+      dismiss: () => {},
+    };
+    const state: Record<string, unknown> = {
+      ...makeSidebarFixtureData(),
+      externalTaskFeed: { items: [makeItem("BAOX-1")] },
+      externalTaskFeedUpdatedAt: 1,
+      externalTaskSubscription: { status: "live" },
+    };
+    (globalThis as Record<string, unknown>)[DATA_KEY] = state;
+    (globalThis as Record<string, unknown>)[PASEO_KEY] = {
+      hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [{ serverId: "host-1" }] }) },
+      providers: { snapshot: async () => ({ entries: [] }) },
+      config: { get: async () => ({ config: {} }) },
+    };
+    (globalThis as Record<string, unknown>)[QUERY_CLIENT_KEY] = { invalidateQueries: async () => {} };
+    uiStoreMod.setSidebarViewMode("tasks");
+    const mounted = mountWithHarness<PluginSidebarViewProps>(SidebarView, props);
+    const renderedIds = () => mounted.getNodes()
+      .map((node) => String(node.props.testID ?? ""))
+      .filter((id) => id.startsWith("task-flow-card-external:"));
+    const push = (id: string) => (state.externalTaskSubscriptionHandler as (event: unknown) => void)({ items: [makeItem(id)] });
+    try {
+      push("BAOX-10");
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-10"]);
+
+      // 同一 Host 收到更新的 Query 时，不得永久停留在旧推送快照。
+      state.externalTaskFeedUpdatedAt = Date.now() + 1;
+      state.externalTaskFeed = { items: [makeItem("BAOX-11")] };
+      mounted.rerender(props);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-11"]);
+
+      push("BAOX-20");
+      state.externalTaskSubscription = { status: "closed" };
+      state.externalTaskFeed = { items: [makeItem("BAOX-21")] };
+      mounted.rerender(props);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-21"]);
+      push("BAOX-OLD");
+      mounted.rerender(props);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-21"]);
+
+      state.externalTaskSubscription = { status: "error", error: new Error("closed") };
+      mounted.rerender(props);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-21"]);
+
+      // Host B 的 Query 与旧 Host A 推送同时存在时，只能展示 B，且保存的旧 A 观察者投递合法事件不得覆盖 B。
+      const observers = state.externalTaskSubscriptionObservers as Array<{
+        unsubscribed: boolean;
+        emit: (event: unknown) => void;
+      }>;
+      assert.equal(observers.length, 1);
+      const observerA = observers[0]!;
+      assert.equal(observerA.unsubscribed, false);
+
+      state.selfHostId = "host-2";
+      state.externalTaskSubscription = { status: "live" };
+      state.externalTaskFeed = { items: [makeItem("BAOX-30")] };
+      mounted.rerender(props);
+      assert.equal(observerA.unsubscribed, true);
+      assert.equal(observers.length, 2);
+      const observerB = observers[1]!;
+      assert.equal(observerB.unsubscribed, false);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-30"]);
+
+      // 旧 Host A 的观察者在切换后继续投递合法事件，必须被彻底拦截，界面仍显示 Host B 的 Query。
+      observerA.emit({ items: [makeItem("BAOX-12")] });
+      mounted.rerender(props);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-30"]);
+
+      // 仅 Host B 自身新观察者的推送可以更新 Host B 列表。
+      observerB.emit({ items: [makeItem("BAOX-31")] });
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-31"]);
+
+      // 切回 Host A（B -> A）：不得复活 A 旧代次推送，且旧 B/旧 A 观察者的迟到事件均不得污染 A。
+      state.selfHostId = "host-1";
+      state.externalTaskFeedUpdatedAt = 1;
+      state.externalTaskFeed = { items: [makeItem("BAOX-4")] };
+      mounted.rerender(props);
+      assert.equal(observerB.unsubscribed, true);
+      assert.equal(observers.length, 3);
+      const observerA2 = observers[2]!;
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-4"]);
+
+      observerB.emit({ items: [makeItem("BAOX-32")] });
+      observerA.emit({ items: [makeItem("BAOX-13")] });
+      mounted.rerender(props);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-4"]);
+
+      observerA2.emit({ items: [makeItem("BAOX-5")] });
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-5"]);
+    } finally {
+      mounted.unmount();
       uiStoreMod.setSidebarViewMode("repos");
     }
   });

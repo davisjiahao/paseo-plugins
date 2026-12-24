@@ -31,3 +31,18 @@ if (!process.env.PASEO_MELOS_WATCH_STATE_HOME) {
     }
   });
 }
+
+// 测试环境隔离：严禁单测默认读写本机真实 ~/.paseo/plugin-data/external-task-feed
+if (!process.env.PASEO_EXTERNAL_TASK_FEED_HOME) {
+  const isolatedExternalFeedHome = fs.mkdtempSync(
+    path.join(os.tmpdir(), "paseo-multi-repo-test-external-feed-"),
+  );
+  process.env.PASEO_EXTERNAL_TASK_FEED_HOME = isolatedExternalFeedHome;
+  process.once("exit", () => {
+    try {
+      fs.rmSync(isolatedExternalFeedHome, { recursive: true, force: true });
+    } catch {
+      // 忽略退出清理竞态
+    }
+  });
+}

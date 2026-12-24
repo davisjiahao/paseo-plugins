@@ -22,16 +22,21 @@ import {
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   getDchatTwinSidebarSummaryRpc,
+  getExternalTaskFeedRpc,
   getMelosWatchBindingsRpc,
   listMultiRepoWorkspacesRpc,
+  requestExternalTaskOpenRpc,
   resolveGitProjectsRpc,
   retryPlanningSessionRpc,
   startAiSessionPlanningRpc,
+  watchExternalTaskFeedSubscription,
   watchPlanningProgressSubscription, // MRA-002：仅规划态多仓挂载实时进度订阅
   watchSummarySubscription,
   watchTopologySubscription, // 改动原因：导入 MRS-001 全局轻量拓扑变更订阅契约；业务背景：在 MultiRepoSidebar 顶层单一订阅响应拓扑变更（CONTRACT-MRS001-06）；影响范围：MultiRepoSidebar.tsx
+  type ExternalTaskFeedSnapshotOutput,
   type GitProjectInfo,
 } from "../../shared/rpc";
+import type { ExternalTaskFeedItem } from "../../shared/external-task-feed-contract";
 import {
   extractExternalWorkspaceBadges,
   resolveWorkspacePlanningPhase, // MRA-002：解析多仓规划阶段（缺失默认回退 ready）
@@ -2466,6 +2471,64 @@ function PlanningProgressWatcher({
   return null;
 }
 
+type ExternalTaskFeedSubscriptionStatus = "connecting" | "live" | "closed" | "error";
+
+/**
+ * 按 Host 与订阅代次隔离外部任务源订阅生命周期：
+ * - 以 `key={`${hostId}:${generation}`}` 挂载，切换 Host 时由 React 卸载旧实例、创建新实例，
+ *   不复用旧连接或旧 `onEventRef`；
+ * - 回调与状态均显式绑定创建时的 `hostId` 与 `generation`，并在卸载时置 `activeRef=false`，
+ *   杜绝旧观察者在切换窗口（旧 effect 清理前）或卸载后向新 Host 注入事件。
+ */
+function ExternalTaskFeedWatcher({
+  hostId,
+  generation,
+  onSnapshot,
+  onStatusChange,
+}: {
+  readonly hostId: string;
+  readonly generation: number;
+  readonly onSnapshot: (
+    hostId: string,
+    generation: number,
+    items: readonly ExternalTaskFeedItem[],
+  ) => void;
+  readonly onStatusChange: (
+    hostId: string,
+    generation: number,
+    status: ExternalTaskFeedSubscriptionStatus,
+  ) => void;
+}) {
+  const activeRef = useRef(true);
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+    };
+  }, []);
+
+  const handleEvent = useCallback(
+    (event: ExternalTaskFeedSnapshotOutput) => {
+      if (!activeRef.current || !Array.isArray(event?.items)) return;
+      onSnapshot(hostId, generation, event.items);
+    },
+    [hostId, generation, onSnapshot],
+  );
+
+  const subState = useSubscription(
+    watchExternalTaskFeedSubscription,
+    WATCH_TOPOLOGY_SUBSCRIPTION_INPUT,
+    handleEvent,
+  );
+
+  useEffect(() => {
+    if (!activeRef.current) return;
+    onStatusChange(hostId, generation, subState.status);
+  }, [hostId, generation, onStatusChange, subState.status]);
+
+  return null;
+}
+
 /**
  * 多仓工作区树节点（MSG-001：工作区 -> 聚合未归位会话树 + 各子仓分组及下挂子仓会话树）：
  * - L1 展示 `Layers` 图标、`N repos` 徽标与全量聚合紧急状态点，hover 原地切换操作条（新建会话 / 安全归档 / 更多菜单）
@@ -4817,6 +4880,8 @@ export function MultiRepoSidebar({
   const createBot = useRpc(createBotRpc);
   const updateBot = useRpc(updateBotRpc);
   const getMelosWatchBindings = useRpc(getMelosWatchBindingsRpc);
+  const getExternalTaskFeed = useRpc(getExternalTaskFeedRpc);
+  const requestExternalTaskOpen = useRpc(requestExternalTaskOpenRpc);
   const startingTaskFlowRef = useRef(false);
   const retryingPlanningKeysRef = useRef<Set<string>>(new Set());
   const queryClient = useQueryClient();
@@ -5363,6 +5428,90 @@ export function MultiRepoSidebar({
     enabled: Boolean(currentHostId),
     staleTime: 30_000,
   });
+
+  // Phase B2：只读拉取并按 Host+代次隔离订阅外部任务源（如 Melos 全空间活跃单），fail-open 不影响既有任务流
+  const externalTaskFeedQuery = useQuery({
+    queryKey: ["multiRepo", "externalTaskFeed", currentHostId ?? "unknown"],
+    queryFn: () => getExternalTaskFeed({}),
+    enabled: Boolean(currentHostId),
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+  });
+  const externalTaskFeedHostRef = useRef<{ hostId: string | null; generation: number }>({
+    hostId: currentHostId,
+    generation: currentHostId ? 1 : 0,
+  });
+  if (externalTaskFeedHostRef.current.hostId !== currentHostId) {
+    externalTaskFeedHostRef.current = {
+      hostId: currentHostId,
+      generation: externalTaskFeedHostRef.current.generation + 1,
+    };
+  }
+  const externalTaskFeedGeneration = externalTaskFeedHostRef.current.generation;
+
+  const [pushedExternalTasks, setPushedExternalTasks] = useState<{
+    hostId: string;
+    generation: number;
+    receivedAtMs: number;
+    items: readonly ExternalTaskFeedItem[];
+  } | null>(null);
+  const [externalTaskFeedSubStatus, setExternalTaskFeedSubStatus] = useState<{
+    hostId: string;
+    generation: number;
+    status: ExternalTaskFeedSubscriptionStatus;
+  } | null>(null);
+  const handleExternalTaskFeedEvent = useCallback(
+    (hostId: string, generation: number, items: readonly ExternalTaskFeedItem[]) => {
+      const current = externalTaskFeedHostRef.current;
+      if (!isMountedRef.current || current.hostId !== hostId || current.generation !== generation) {
+        return;
+      }
+      setPushedExternalTasks({ hostId, generation, receivedAtMs: Date.now(), items });
+    },
+    [],
+  );
+  const handleExternalTaskFeedStatusChange = useCallback(
+    (hostId: string, generation: number, status: ExternalTaskFeedSubscriptionStatus) => {
+      const current = externalTaskFeedHostRef.current;
+      if (!isMountedRef.current || current.hostId !== hostId || current.generation !== generation) {
+        return;
+      }
+      setExternalTaskFeedSubStatus((prev) =>
+        prev?.hostId === hostId && prev.generation === generation && prev.status === status
+          ? prev
+          : { hostId, generation, status },
+      );
+    },
+    [],
+  );
+  const externalTasks = useMemo(() => {
+    const queryItems = externalTaskFeedQuery.data?.items;
+    const queryUpdatedAtMs = externalTaskFeedQuery.dataUpdatedAt;
+    const currentStatus =
+      externalTaskFeedSubStatus?.hostId === currentHostId &&
+      externalTaskFeedSubStatus.generation === externalTaskFeedGeneration
+        ? externalTaskFeedSubStatus.status
+        : "connecting";
+    const subscriptionAvailable =
+      currentStatus === "connecting" || currentStatus === "live";
+    // 推送仅在当前 Host + 当前订阅代次、订阅可用且不比 Query 旧时生效；关闭/报错或切换 Host 后必须回到当前 Host 最新 Query。
+    if (
+      subscriptionAvailable &&
+      pushedExternalTasks?.hostId === currentHostId &&
+      pushedExternalTasks.generation === externalTaskFeedGeneration &&
+      pushedExternalTasks.receivedAtMs > queryUpdatedAtMs
+    ) {
+      return pushedExternalTasks.items;
+    }
+    return Array.isArray(queryItems) ? queryItems : undefined;
+  }, [
+    currentHostId,
+    externalTaskFeedGeneration,
+    externalTaskFeedQuery.data,
+    externalTaskFeedQuery.dataUpdatedAt,
+    externalTaskFeedSubStatus,
+    pushedExternalTasks,
+  ]);
 
   const multiRepoMap = useMemo(() => {
     const map = new Map<string, MultiRepoMeta>();
@@ -6499,12 +6648,14 @@ export function MultiRepoSidebar({
       botsWorkspaceKeys,
       managedBotDirs,
       melosWatchBindings,
+      externalTasks,
     });
   }, [
     agents,
     backgroundWorkspaces,
     currentHostId,
     effectiveBotsState.effectiveBots,
+    externalTasks,
     localBotWorkspaceEntries,
     managedBotDirs,
     melosWatchBindingsQuery.data,
@@ -6697,6 +6848,25 @@ export function MultiRepoSidebar({
 
   const handleOpenTaskFlowCard = useCallback(
     (card: TaskFlowCard) => {
+      // Phase B2：外部任务卡片点击经原子信箱转发至目标插件（fail-open，不阻塞用户操作）
+      if (card.targetAction === "external_open" && card.externalOpen) {
+        const target = card.externalOpen;
+        void requestExternalTaskOpen(target)
+          .then((res) => {
+            if (!isMountedRef.current) return;
+            if (res && res.ok === false) {
+              toast.show("打开外部任务失败，请稍后重试", { variant: "error" });
+              return;
+            }
+            navigateAndDismiss(() => {}, dismiss, layout);
+          })
+          .catch(() => {
+            if (isMountedRef.current) {
+              toast.show("打开外部任务失败，请稍后重试", { variant: "error" });
+            }
+          });
+        return;
+      }
       // V2 智能路由：open_planning 必须先于 targetAgentId 分支，优先直入规划会话或失败空工作区恢复路径（无旧规划大屏）
       if (card.targetAction === "open_planning") {
         const meta = multiRepoMap.get(toHostScopedKey(card.hostId, card.workspaceId));
@@ -6741,10 +6911,14 @@ export function MultiRepoSidebar({
     },
     [
       agents,
+      dismiss,
       handleOpenAgentWithDismiss,
       handleOpenWorkspaceWithDismiss,
       handleRetryOrOpenFailedPlanningWorkspace,
+      layout,
       multiRepoMap,
+      requestExternalTaskOpen,
+      toast,
       workspaces,
     ],
   );
@@ -7221,6 +7395,16 @@ export function MultiRepoSidebar({
               </Pressable>
             </View>
           </View>
+
+          {currentHostId ? (
+            <ExternalTaskFeedWatcher
+              key={`${currentHostId}:${externalTaskFeedGeneration}`}
+              hostId={currentHostId}
+              generation={externalTaskFeedGeneration}
+              onSnapshot={handleExternalTaskFeedEvent}
+              onStatusChange={handleExternalTaskFeedStatusChange}
+            />
+          ) : null}
 
           {creatingPlanningWorkspaceIds.map((wsId) => (
             <PlanningProgressWatcher

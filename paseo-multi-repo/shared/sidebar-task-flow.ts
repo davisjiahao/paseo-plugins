@@ -1,3 +1,8 @@
+import type {
+  ExternalTaskFeedItem,
+  ExternalTaskOpenTarget,
+  ExternalTaskStatusCategory,
+} from "./external-task-feed-contract";
 import {
   resolveWorkspacePlanningPhase,
   type ExternalWorkspaceBadge,
@@ -13,7 +18,11 @@ export type TaskFlowGroupKey = "needs_me" | "ai_working" | "delivered" | "discus
 
 export type TaskFlowStatusTone = "danger" | "warning" | "info" | "success" | "muted";
 
-export type TaskFlowTargetAction = "open_agent" | "open_planning" | "open_workspace";
+export type TaskFlowTargetAction =
+  | "open_agent"
+  | "open_planning"
+  | "open_workspace"
+  | "external_open";
 
 export const TASK_TRACK_META_KEY = "paseo.taskTrack";
 export const DAILY_CATEGORY_META_KEY = "paseo.dailyCategory";
@@ -148,6 +157,10 @@ export interface TaskFlowCard {
   readonly updatedAtMs: number;
   readonly targetAction: TaskFlowTargetAction;
   readonly targetAgentId?: string;
+  /** 外部任务源标识（如 "melos-hub"），非空时表示该卡片来自外部只读任务源。 */
+  readonly externalSource?: string;
+  /** 外部任务点击后通过原子信箱转发的目标页面参数。 */
+  readonly externalOpen?: ExternalTaskOpenTarget;
   readonly sessions: readonly TaskFlowSessionRow[];
 }
 
@@ -188,6 +201,8 @@ export interface BuildTaskFlowModelInput {
   readonly botsWorkspaceKeys?: ReadonlySet<string>;
   readonly managedBotDirs?: ReadonlySet<string>;
   readonly melosWatchBindings?: MelosWatchBindings;
+  /** 外部任务源（如 Melos 全空间活跃单）合入研发任务流。 */
+  readonly externalTasks?: readonly ExternalTaskFeedItem[];
   readonly nowMs?: number;
 }
 
@@ -1269,6 +1284,70 @@ function classifyWorkspaceTask(
 }
 
 /**
+ * 将外部任务源的 5 类标准状态映射至研发任务流分组、紧急度与色调：
+ * - `todo` 且 `isMine` → `needs_me`；非本人 `todo` → `discussing`；
+ * - `in_progress` → `ai_working`；
+ * - `review` / `blocked` → `needs_me`；
+ * - `other` → `discussing`。
+ */
+function classifyExternalTaskCategory(
+  statusCategory: ExternalTaskStatusCategory,
+  isMine: boolean,
+): {
+  readonly group: TaskFlowGroupKey;
+  readonly urgencyRank: number;
+  readonly statusTone: TaskFlowStatusTone;
+} {
+  switch (statusCategory) {
+    case "blocked":
+      return { group: "needs_me", urgencyRank: 28, statusTone: "danger" };
+    case "review":
+      return { group: "needs_me", urgencyRank: 40, statusTone: "warning" };
+    case "todo":
+      return isMine
+        ? { group: "needs_me", urgencyRank: 45, statusTone: "warning" }
+        : { group: "discussing", urgencyRank: 35, statusTone: "muted" };
+    case "in_progress":
+      return { group: "ai_working", urgencyRank: 30, statusTone: "info" };
+    case "other":
+    default:
+      return { group: "discussing", urgencyRank: 40, statusTone: "muted" };
+  }
+}
+
+/** 将外部任务源条目转换为统一 TaskFlowCard（零路径泄露，携带 externalSource 与 externalOpen）。 */
+function mapExternalTaskToCard(item: ExternalTaskFeedItem): TaskFlowCard {
+  const source = item.open.pluginId;
+  const key = `external:${source}:${item.id}`;
+  const { group, urgencyRank, statusTone } = classifyExternalTaskCategory(
+    item.statusCategory,
+    item.isMine,
+  );
+  const title = sanitizeTaskFlowText(item.title, 72) || item.id;
+  const statusText = sanitizeTaskFlowText(item.status, 64) || "进行中";
+  const rightTag = sanitizeTaskFlowText(item.projectKey, 32) || item.id;
+  const updatedAtMs = parseTimestampMs(item.updatedAt);
+
+  return {
+    key,
+    workspaceId: key,
+    hostId: `external:${source}`,
+    group,
+    urgencyRank,
+    title,
+    statusText,
+    statusTone,
+    rightTag,
+    issueIdentifier: item.id,
+    updatedAtMs,
+    targetAction: "external_open",
+    externalSource: source,
+    externalOpen: item.open,
+    sessions: [],
+  };
+}
+
+/**
  * 纯函数：将工作区、多仓规划态与关联会话按双轨契约分流为 `dailyItems` 与 4 组 `rdGroups`，
  * 严格收紧「已交付」、拆分 3 天自动降温项、保留完整多会话列表，并精确统计未入流纯空底层目录数。
  */
@@ -1280,6 +1359,7 @@ export function buildTaskFlowModel({
   botsWorkspaceKeys,
   managedBotDirs,
   melosWatchBindings,
+  externalTasks,
   nowMs = Date.now(),
 }: BuildTaskFlowModelInput): TaskFlowModel {
   const dailyItems: TaskFlowDailyItem[] = [];
@@ -1475,6 +1555,25 @@ export function buildTaskFlowModel({
     });
   }
 
+  // 外部任务先按全部本地卡收集的单号全局去重，再按外部 key 去重；保留本地导航，且不影响无绑定外部任务。
+  if (externalTasks && externalTasks.length > 0) {
+    const seenExternalKeys = new Set<string>();
+    const localIssueIdentifiers = new Set(
+      Object.values(buckets)
+        .flatMap((cards) => cards)
+        .map((card) => card.issueIdentifier?.trim().toUpperCase())
+        .filter((issue): issue is string => Boolean(issue)),
+    );
+    for (const item of externalTasks) {
+      if (!item || !item.id || !item.open?.pluginId) continue;
+      if (localIssueIdentifiers.has(item.id.trim().toUpperCase())) continue;
+      const card = mapExternalTaskToCard(item);
+      if (seenExternalKeys.has(card.key)) continue;
+      seenExternalKeys.add(card.key);
+      buckets[card.group].push(card);
+    }
+  }
+
   dailyItems.sort((a, b) => {
     if (a.updatedAtMs !== b.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
     return a.title.localeCompare(b.title);
@@ -1543,7 +1642,10 @@ function matchesNeedle(fields: ReadonlyArray<string | undefined>, needle: string
 
 function cardMatchesNeedle(card: TaskFlowCard, needle: string): boolean {
   if (
-    matchesNeedle([card.title, card.issueIdentifier, card.statusText, card.rightTag], needle)
+    matchesNeedle(
+      [card.title, card.issueIdentifier, card.statusText, card.rightTag, card.externalSource],
+      needle,
+    )
   ) {
     return true;
   }
