@@ -17,6 +17,7 @@ Context Handoff 在每次 Agent 回合完成后监测上下文 token 用量，�
   - **子 Agent**（默认 200,000 tokens）：在同一工作区以相同父 ID 嵌套创建接力子会话（同时设置 `parent` 与 `paseo.parent-agent-id`），保留角色前缀与约束块，向未归档父会话发送新 ID 与归档计划通知；开启对应归档开关时按 `archiveDelayMinutes`（默认在接力首轮完成后延迟 `30` 分钟归档，`0` 立即归档，`-1` 永不自动归档）持久化调度旧会话归档。
 - **已知限制（延迟归档）**：宿主 Paseo 0.18.1 调用 `contribute()` 时不传 API 且无插件就绪事件，插件重载后若无任何会话事件，到期的待归档任务需等待下一次会话或工作区事件才会被处理（记录不丢，仅执行延迟）。宿主归档为无条件操作（`archive_agent_request` 仅带 `agentId`），即便插件在归档前紧邻重新校验，延迟到期瞬间若用户恰好在旧会话启动新回合，该回合仍可能因残留竞态窗口被归档取消。以上两项均需宿主提供启动钩子与条件归档能力后才能彻底消除。
 - **其他 Provider** 保留原有的 `/compact` 兼容路径。双 ID 路径不发送 `/clear` 或 `/compact`。
+- **AGY 冷缓存原地交接**：主会话完成回合后达到 `120,000` tokens，即准备同族原生切换待办；闲置超过 `300` 秒后，下一次人工纯文本输入或 `subscribe: true` 子 Agent 的 `agent-notification` 推送由 AGY `PreInvocation` Hook 零 Token 刹停，再复用静默回执在原窗口续传摘要与原消息。独立于 `300K` 的 `auto` / `silent` 策略，保持原模型与权限；`AGENT_CTX_MAIN_COLD_THRESHOLD_TOKENS=0` 可关闭，`AGENT_CTX_COLD_GAP_SECONDS` 可覆盖闲置秒数。带图/附件、斜杠命令、待审权限及非通知类 `<paseo-message>` 均安全绕过；`paseo-wait-batch` 的后台 `[Message]` 唤醒不拦截。
 - **确认与恢复** 发请求前持久化待办。目标配置匹配、底层 Session ID 已变更且续接消息对应的首轮正常完成后才确认。超时保留待办，后续事件继续核对，不重投。首轮明确失败或取消时保留快照，后续新回合可再次交接。
 
 ## 配置与要求

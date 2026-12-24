@@ -107,6 +107,41 @@ export interface PendingSilentNewSessionRecord {
   createdAt: string;
 }
 
+/** 被 Hook 截停后暂存待合并或回送原会话的输入消息记录（按 sourceTurnId:interceptedAtMs 去重，有界最多保留 5 条）。 */
+export interface RetainedInterceptedMessage {
+  id: string;
+  userMessage: string;
+  interceptedAtMs: number;
+}
+
+/** 暂存拦截消息最大保留条数。 */
+export const MAX_RETAINED_INTERCEPTED_MESSAGES = 5;
+
+/** 按 id 去重合并暂存的拦截消息（保留原串不裁剪空白，仅过滤空白消息，超过上限时保留最新 5 条）。 */
+export function mergeRetainedInterceptedMessages(
+  existing: ReadonlyArray<RetainedInterceptedMessage> | undefined,
+  incoming?: RetainedInterceptedMessage,
+): RetainedInterceptedMessage[] {
+  const merged: RetainedInterceptedMessage[] = [];
+  const seen = new Set<string>();
+  const source = incoming ? [...(existing ?? []), incoming] : [...(existing ?? [])];
+  for (const item of source) {
+    if (!item || typeof item.id !== "string" || item.id.length === 0) continue;
+    if (typeof item.userMessage !== "string" || item.userMessage.trim().length === 0) continue;
+    if (typeof item.interceptedAtMs !== "number" || !Number.isFinite(item.interceptedAtMs)) continue;
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push({
+      id: item.id,
+      userMessage: item.userMessage,
+      interceptedAtMs: Math.floor(item.interceptedAtMs),
+    });
+  }
+  return merged.length > MAX_RETAINED_INTERCEPTED_MESSAGES
+    ? merged.slice(merged.length - MAX_RETAINED_INTERCEPTED_MESSAGES)
+    : merged;
+}
+
 /** 路径 B1：主会话静默原地交接的待切换状态（持久化挂在原会话 agentId 下，等用户输入下一条消息或点击 Pill 时合批切换）。 */
 export interface PendingSilentInPlaceRecord {
   mode: "native_switch" | "compact_resume";
@@ -133,6 +168,10 @@ export interface PendingSilentInPlaceRecord {
   baselineCursor?: { epoch: string; seq: number };
   /** 静默原地切换遇到瞬态失败（switch_busy / 瞬态 confirmed_failure）时的累计重试次数，超限自动解除拦截。 */
   transientRetryCount?: number;
+  /** 切换可恢复失败后保留的被 Hook 截停输入（含通道 B 通知），供下次切换合并或解除拦截时回送原会话。 */
+  retainedInterceptedMessages?: RetainedInterceptedMessage[];
+  /** 冷缓存原地交接所需的最小闲置秒数（仅冷缓存待切写入，旧 300K 静默待切不设置此字段）。 */
+  coldMinIdleSeconds?: number;
   createdAt: string;
 }
 
@@ -259,6 +298,27 @@ export interface SilentHookMarkerRecord {
   conversationId: string;
   sourceProvider: string;
   createdAt: string;
+  /** 冷缓存待切最小闲置秒数（可选，仅冷缓存 marker 写入，向后兼容旧 v1 marker）。 */
+  minIdleSeconds?: number;
+  /** 冷缓存待切武装时间戳（epoch ms，派生自 pending.createdAt；仅冷缓存 marker 写入）。 */
+  armedAtMs?: number;
+}
+
+/** 控制 silent-hooks marker 同步策略：boolean 兼容旧全量开关，对象可独立控制 300K 常规静默与冷缓存两类 marker。 */
+export type SilentHookMarkerSyncPolicy =
+  | boolean
+  | {
+      regular: boolean;
+      cold: boolean;
+    };
+
+export interface SilentHookMarkerSyncOptions {
+  /** 为 true 时仅更新策略并删除当前不允许的 marker，绝不写入或复活任何未核验 marker。 */
+  removeOnly?: boolean;
+  /** 本次同步跳过补写并清理残留 marker 的会话集合（如启动恢复尾页扫描失败的会话）。 */
+  skipAgentIds?: ReadonlySet<string>;
+  /** 可选时钟覆盖（毫秒），供恢复与单测校验回执 5 分钟时效。 */
+  nowMs?: number;
 }
 
 /** 服务端从 silent-intercepts/<agentId>.json 消费并校验通过的拦截回执。 */
@@ -496,8 +556,10 @@ export class HandoffStateStore {
   readonly silentStateEpochId: string;
   /** 当前 epoch 内静默交接状态单调递增版本号（每次新建/刷新/清理/执行/忽略原子递增）。 */
   private silentStateRevision = 0;
-  /** 控制是否允许向 silent-hooks/ 写入 marker（关闭插件或切为 auto 时置 false 并清空残留 marker）。 */
-  private silentHooksEnabled = true;
+  /** 控制是否允许向 silent-hooks/ 写入常规 300K 静默 marker（关闭插件或切为 auto 时置 false）。 */
+  private silentHooksRegularEnabled = true;
+  /** 控制是否允许向 silent-hooks/ 写入冷缓存 marker（独立于 300K auto/silent，仅随插件总开关与冷缓存独立开关变化）。 */
+  private silentHooksColdEnabled = true;
   private readonly agentQueues = new Map<string, Promise<void>>();
   // 独立维护待归档生命周期锁队列，避免旧会话持锁投递首条 prompt 时与接力首轮激活锁互锁死；影响范围：pendingArchives 并发安全。
   private readonly archiveQueues = new Map<string, Promise<void>>();
@@ -616,12 +678,19 @@ export class HandoffStateStore {
     agentId: string,
     pending: PendingSilentInPlaceRecord | undefined,
   ): SilentHookMarkerRecord | null {
-    if (!this.silentHooksEnabled || !pending || !isHookInterceptSupportedProvider(pending.sourceProvider)) {
+    if (!pending || !isHookInterceptSupportedProvider(pending.sourceProvider)) {
+      return null;
+    }
+    const isCold =
+      typeof pending.coldMinIdleSeconds === "number" &&
+      Number.isFinite(pending.coldMinIdleSeconds) &&
+      pending.coldMinIdleSeconds > 0;
+    if (isCold ? !this.silentHooksColdEnabled : !this.silentHooksRegularEnabled) {
       return null;
     }
     const conversationId = extractConversationId(pending.sourceSessionId);
     if (!conversationId || !pending.sourceSessionId) return null;
-    return {
+    const base: SilentHookMarkerRecord = {
       version: 1,
       agentId,
       sourceTurnId: pending.sourceTurnId,
@@ -629,6 +698,18 @@ export class HandoffStateStore {
       conversationId,
       sourceProvider: pending.sourceProvider,
       createdAt: pending.createdAt,
+    };
+    if (!isCold) {
+      return base;
+    }
+    const armedAtMs = Date.parse(pending.createdAt);
+    if (!Number.isFinite(armedAtMs) || armedAtMs < 0) {
+      return null;
+    }
+    return {
+      ...base,
+      minIdleSeconds: Math.floor(pending.coldMinIdleSeconds!),
+      armedAtMs: Math.floor(armedAtMs),
     };
   }
 
@@ -680,10 +761,14 @@ export class HandoffStateStore {
     agentId: string,
     prevPending: PendingSilentInPlaceRecord | undefined,
     nextPending: PendingSilentInPlaceRecord | undefined,
+    options?: { skipWrite?: boolean },
   ): Promise<void> {
     const nextMarker = this.buildSilentHookMarker(agentId, nextPending);
     const prevConvId = prevPending ? extractConversationId(prevPending.sourceSessionId) : null;
     if (nextMarker) {
+      if (options?.skipWrite) {
+        return;
+      }
       await this.writeSilentHookMarkerFile(nextMarker);
       const keepFileName = `${nextMarker.conversationId}.json`;
       await this.removeSilentHookMarkersMatching(
@@ -736,9 +821,17 @@ export class HandoffStateStore {
       }
       for (const id of touchedAgentIds) {
         const prevPending = beforePendingByAgent.get(id);
-        const nextPending = state.agents[id]?.pendingSilentInPlace;
+        const rec = state.agents[id];
+        const nextPending = rec?.pendingSilentInPlace;
         if (JSON.stringify(prevPending) !== JSON.stringify(nextPending)) {
-          await this.syncAgentSilentHookMarkerUnsafe(id, prevPending, nextPending);
+          // 仅在存在未过期且匹配当前 pending 的有效回执或原地切换/压缩在途时跳过补写 marker，避免历史残文件永久阻断后续 300K marker。
+          const skipWrite = Boolean(
+            nextPending &&
+              (rec?.pendingInPlaceSwitch ||
+                rec?.pendingInPlaceCompact ||
+                (await this.hasSilentInterceptReceipt(id, nextPending))),
+          );
+          await this.syncAgentSilentHookMarkerUnsafe(id, prevPending, nextPending, { skipWrite });
         }
       }
 
@@ -784,25 +877,76 @@ export class HandoffStateStore {
     return result;
   }
 
+  /** 读取当前内存中的 silent-hooks marker 启用策略（供入口追踪 lastSyncedPolicy）。 */
+  getSilentHookMarkerPolicy(): { regular: boolean; cold: boolean } {
+    return {
+      regular: this.silentHooksRegularEnabled,
+      cold: this.silentHooksColdEnabled,
+    };
+  }
+
+  /**
+   * 轻量同步 silent-hooks marker 类别开关（零磁盘扫描，仅在 stateWriteQueue 内更新内存标志）。
+   * 供 runAgentTurnAfter 在未触发 settingsHandle.subscribe 或插件重载时即时响应 .env 冷缓存开关变化。
+   */
+  async syncSilentHookMarkerPolicy(policy: { regular?: boolean; cold?: boolean }): Promise<boolean> {
+    let changed = false;
+    const run = this.stateWriteQueue.then(() => {
+      if (typeof policy.regular === "boolean" && policy.regular !== this.silentHooksRegularEnabled) {
+        this.silentHooksRegularEnabled = policy.regular;
+        changed = true;
+      }
+      if (typeof policy.cold === "boolean" && policy.cold !== this.silentHooksColdEnabled) {
+        this.silentHooksColdEnabled = policy.cold;
+        changed = true;
+      }
+    });
+    this.stateWriteQueue = run.catch(() => undefined);
+    await run;
+    return changed;
+  }
+
   /**
    * 同步全部 silent-hooks/<convId>.json：
-   * - enabled=false（插件禁用或切为 auto）时清空全部残留 marker；
-   * - enabled=true 时按 state.json 补写所有 AGY pendingSilentInPlace 的 marker 并清理过期孤儿 marker。
+   * - 传入 boolean 时同时控制常规 300K 与冷缓存两类 marker（向后兼容既有调用）；
+   * - 传入 `{ regular, cold }` 时分别控制常规 300K 与冷缓存 marker（支持 auto 下保留冷缓存 marker、关闭冷缓存时保留 300K marker）；
+   * - `removeOnly: true` 仅删除当前不允许的残留 marker，绝不补写/复活未核验记录。
+   * - 回执待消费或原地切换/压缩在途的会话跳过补写（且不列入保留清单，防止回执与 marker 并存导致二次输入覆盖首条回执）。
    */
-  async syncAllSilentHookMarkers(enabled: boolean): Promise<void> {
+  async syncAllSilentHookMarkers(
+    policy: SilentHookMarkerSyncPolicy,
+    options?: SilentHookMarkerSyncOptions,
+  ): Promise<void> {
+    const regular = typeof policy === "boolean" ? policy : policy.regular;
+    const cold = typeof policy === "boolean" ? policy : policy.cold;
+    const removeOnly = Boolean(options?.removeOnly);
+    const skipAgentIds = options?.skipAgentIds;
+    const nowMs = options?.nowMs;
     const run = this.stateWriteQueue.then(async () => {
-      this.silentHooksEnabled = enabled;
-      if (!enabled) {
+      this.silentHooksRegularEnabled = regular;
+      this.silentHooksColdEnabled = cold;
+      if (!regular && !cold) {
         await this.removeSilentHookMarkersMatching(() => true);
         return;
       }
       const state = await this.readState();
       const desiredFiles = new Set<string>();
       for (const [agentId, rec] of Object.entries(state.agents)) {
+        if (
+          rec.pendingInPlaceSwitch ||
+          rec.pendingInPlaceCompact ||
+          skipAgentIds?.has(agentId) ||
+          (rec.pendingSilentInPlace &&
+            (await this.hasSilentInterceptReceipt(agentId, rec.pendingSilentInPlace, nowMs)))
+        ) {
+          continue;
+        }
         const marker = this.buildSilentHookMarker(agentId, rec.pendingSilentInPlace);
         if (marker) {
-          await this.writeSilentHookMarkerFile(marker);
           desiredFiles.add(`${marker.conversationId}.json`);
+          if (!removeOnly) {
+            await this.writeSilentHookMarkerFile(marker);
+          }
         }
       }
       await this.removeSilentHookMarkersMatching((fileName) => !desiredFiles.has(fileName));
@@ -811,11 +955,66 @@ export class HandoffStateStore {
     await run;
   }
 
-  /** 强制按 state.json 补写或清理单个会话的 silent-hooks/<convId>.json（用于切换确认失败后恢复已被 Hook 消费的 marker）。 */
-  async syncSilentHookMarkerForAgent(agentId: string): Promise<void> {
+  /**
+   * 轻量同步已有冷缓存 pendingSilentInPlace 的阈值与最小闲置秒数：
+   * - usedTokens < thresholdTokens 时清理对应冷缓存 pending（mutateState 自动撤 marker，并顺手清残余回执）；
+   * - coldMinIdleSeconds !== gapSeconds 时更新 pending 并由 mutateState 自动重写磁盘 marker。
+   */
+  async syncColdPendingConfigs(params: {
+    thresholdTokens: number;
+    gapSeconds: number;
+  }): Promise<boolean> {
+    if (params.thresholdTokens <= 0 || params.gapSeconds <= 0) {
+      return false;
+    }
+    const clearedAgentIds: string[] = [];
+    const changed = await this.mutateState((state) => {
+      let mutated = false;
+      for (const [agentId, rec] of Object.entries(state.agents)) {
+        const pending = rec?.pendingSilentInPlace;
+        if (
+          !pending ||
+          typeof pending.coldMinIdleSeconds !== "number" ||
+          !Number.isFinite(pending.coldMinIdleSeconds) ||
+          pending.coldMinIdleSeconds <= 0
+        ) {
+          continue;
+        }
+        if (pending.usedTokens < params.thresholdTokens) {
+          delete rec.pendingSilentInPlace;
+          clearedAgentIds.push(agentId);
+          mutated = true;
+          continue;
+        }
+        if (pending.coldMinIdleSeconds !== params.gapSeconds) {
+          rec.pendingSilentInPlace = {
+            ...pending,
+            coldMinIdleSeconds: params.gapSeconds,
+          };
+          mutated = true;
+        }
+      }
+      return mutated;
+    });
+    for (const agentId of clearedAgentIds) {
+      await this.clearSilentInterceptReceipt(agentId);
+    }
+    return changed;
+  }
+
+  /** 强制按 state.json 补写或清理单个会话的 silent-hooks/<convId>.json（存在匹配有效回执或切换/压缩在途时跳过补写）。 */
+  async syncSilentHookMarkerForAgent(agentId: string, nowMs?: number): Promise<void> {
     const run = this.stateWriteQueue.then(async () => {
       const state = await this.readState();
-      const pending = state.agents[agentId]?.pendingSilentInPlace;
+      const rec = state.agents[agentId];
+      const pending = rec?.pendingSilentInPlace;
+      if (
+        rec?.pendingInPlaceSwitch ||
+        rec?.pendingInPlaceCompact ||
+        (pending && (await this.hasSilentInterceptReceipt(agentId, pending, nowMs)))
+      ) {
+        return;
+      }
       await this.syncAgentSilentHookMarkerUnsafe(agentId, pending, pending);
     });
     this.stateWriteQueue = run.catch(() => undefined);
@@ -827,11 +1026,79 @@ export class HandoffStateStore {
     return path.join(this.silentInterceptsDir, `${sanitizeFilenameSegment(agentId)}.json`);
   }
 
-  /** 轻量探测指定 agentId 是否存在待消费的拦截回执文件。 */
-  async hasSilentInterceptReceipt(agentId: string): Promise<boolean> {
+  /** 解析并校验拦截回执文本（纯函数，无磁盘副作用）。 */
+  private parseValidatedSilentInterceptReceipt(
+    raw: string,
+    params: {
+      agentId: string;
+      pending: PendingSilentInPlaceRecord;
+      nowMs?: number;
+    },
+  ): ConsumedSilentInterceptReceipt | null {
+    let parsed: Record<string, unknown>;
     try {
-      await stat(this.getSilentInterceptReceiptPath(agentId));
-      return true;
+      const json = JSON.parse(raw);
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        return null;
+      }
+      parsed = json as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+
+    const expectedConvId = extractConversationId(params.pending.sourceSessionId);
+    const rawMs =
+      typeof parsed.interceptedAtMs === "number" && Number.isFinite(parsed.interceptedAtMs)
+        ? parsed.interceptedAtMs
+        : typeof parsed.interceptedAt === "string"
+          ? Date.parse(parsed.interceptedAt)
+          : Number.NaN;
+    const nowMs = params.nowMs ?? Date.now();
+    const isValid =
+      Boolean(expectedConvId) &&
+      parsed.version === 1 &&
+      parsed.agentId === params.agentId &&
+      parsed.sourceTurnId === params.pending.sourceTurnId &&
+      parsed.conversationId === expectedConvId &&
+      typeof parsed.userMessage === "string" &&
+      parsed.userMessage.trim().length > 0 &&
+      Number.isFinite(rawMs) &&
+      Math.abs(nowMs - rawMs) <= SILENT_INTERCEPT_MAX_AGE_MS;
+
+    if (!isValid) {
+      return null;
+    }
+    return {
+      agentId: params.agentId,
+      sourceTurnId: params.pending.sourceTurnId,
+      conversationId: expectedConvId!,
+      userMessage: parsed.userMessage as string,
+      interceptedAtMs: rawMs,
+    };
+  }
+
+  /**
+   * 探测指定 agentId 是否存在拦截回执：
+   * - 未传 `pending` 时做轻量存在性检查（仅用于入口门控或测试断言）；
+   * - 传入 `pending` 时只读校验 5 分钟时效与回合/会话匹配性，确保过期/错回合/畸形残文件绝不阻断后续 marker。
+   */
+  async hasSilentInterceptReceipt(
+    agentId: string,
+    pending?: PendingSilentInPlaceRecord,
+    nowMs?: number,
+  ): Promise<boolean> {
+    const receiptPath = this.getSilentInterceptReceiptPath(agentId);
+    if (!pending) {
+      try {
+        await stat(receiptPath);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const raw = await readFile(receiptPath, "utf8");
+      return this.parseValidatedSilentInterceptReceipt(raw, { agentId, pending, nowMs }) !== null;
     } catch {
       return false;
     }
@@ -843,9 +1110,9 @@ export class HandoffStateStore {
   }
 
   /**
-   * 读取、严格校验并无条件删除 silent-intercepts/<agentId>.json：
+   * 读取、严格校验并无条件立即删除 silent-intercepts/<agentId>.json：
    * 仅当 version/agentId/sourceTurnId/conversationId/userMessage/5 分钟时效全部通过时返回消费结果；
-   * 过期、错回合、畸形或缺失字段一律清理文件并返回 null，绝不触发切换。
+   * 过期、错回合、畸形或缺失字段一律清理文件并返回 null，绝不留脏回执在磁盘。
    */
   async consumeSilentInterceptReceipt(params: {
     agentId: string;
@@ -863,49 +1130,8 @@ export class HandoffStateStore {
       await unlink(receiptPath).catch(() => undefined);
       return null;
     }
-
-    // 无论命中还是过期/畸形均立即安全清理该 receipt，防止重复消费或脏文件残留。
     await unlink(receiptPath).catch(() => undefined);
-
-    let parsed: Record<string, unknown>;
-    try {
-      const json = JSON.parse(raw);
-      if (!json || typeof json !== "object" || Array.isArray(json)) {
-        return null;
-      }
-      parsed = json as Record<string, unknown>;
-    } catch {
-      return null;
-    }
-
-    const expectedConvId = extractConversationId(params.pending.sourceSessionId);
-    if (!expectedConvId) return null;
-    if (parsed.version !== 1) return null;
-    if (parsed.agentId !== params.agentId) return null;
-    if (parsed.sourceTurnId !== params.pending.sourceTurnId) return null;
-    if (parsed.conversationId !== expectedConvId) return null;
-    if (typeof parsed.userMessage !== "string" || parsed.userMessage.trim().length === 0) {
-      return null;
-    }
-
-    const rawMs =
-      typeof parsed.interceptedAtMs === "number" && Number.isFinite(parsed.interceptedAtMs)
-        ? parsed.interceptedAtMs
-        : typeof parsed.interceptedAt === "string"
-          ? Date.parse(parsed.interceptedAt)
-          : Number.NaN;
-    const nowMs = params.nowMs ?? Date.now();
-    if (!Number.isFinite(rawMs) || Math.abs(nowMs - rawMs) > SILENT_INTERCEPT_MAX_AGE_MS) {
-      return null;
-    }
-
-    return {
-      agentId: params.agentId,
-      sourceTurnId: params.pending.sourceTurnId,
-      conversationId: expectedConvId,
-      userMessage: parsed.userMessage,
-      interceptedAtMs: rawMs,
-    };
+    return this.parseValidatedSilentInterceptReceipt(raw, params);
   }
 
   /**

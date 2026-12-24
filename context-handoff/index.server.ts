@@ -73,6 +73,7 @@ import {
   type RunSyncCommand,
   type ThresholdEnvVar,
 } from "./server/env-thresholds";
+import { resolveColdHandoffConfig } from "./server/cold-handoff";
 
 function extractSettings(state: PluginSettingsState<typeof contextHandoffSettingsSchema>): ContextHandoffSettings {
   if (state.status !== "ready") return DEFAULT_SETTINGS;
@@ -146,28 +147,62 @@ export default function contribute(
   // 仅当 restorePendingArchives 成功完成真实存活与 Provider 漂移核验后，才允许主动按启用态全量补写 silent-hooks marker。
   let restoreCompleted = false;
   // 记录恢复尚未完成期间收到的启用态同步意图，避免恢复流程内部读到旧禁用配置时丢失最新启用切换。
-  let deferredSilentHooksEnable = false;
+  let deferredSilentHooksSync = false;
+  // 显式记录上次已同步的 marker 策略（含冷缓存数值阈值与闲置秒数），防止 .env 热改后同环境比较或仅改数值时漏同步。
+  type MarkerSyncPolicy = {
+    regular: boolean;
+    cold: boolean;
+    coldThresholdTokens: number;
+    coldGapSeconds: number;
+  };
+  let lastSyncedPolicy: MarkerSyncPolicy | null = null;
 
-  const syncSilentHookMarkersIfAllowed = (active: boolean, logLabel: string) => {
-    if (!active) {
-      deferredSilentHooksEnable = false;
-      void store.syncAllSilentHookMarkers(false).catch((error) => {
+  // 固定当前插件实例与 handoff-engine 共享的同一 env 对象引用，使保存后原位更新对当前 Daemon 立即生效；业务背景：AC-4/TC-CHTS-14 同引用热生效；影响范围：engineDeps 与 RPC handlers。
+  const effectiveEnv: NodeJS.ProcessEnv = overrides?.env ?? process.env;
+
+  const computeMarkerSyncPolicy = (settings: ContextHandoffSettings): MarkerSyncPolicy => {
+    const coldConfig = resolveColdHandoffConfig(effectiveEnv, overrides?.thresholdEnvFile);
+    if (!settings.enabled) {
+      return {
+        regular: false,
+        cold: false,
+        coldThresholdTokens: coldConfig.thresholdTokens,
+        coldGapSeconds: coldConfig.gapSeconds,
+      };
+    }
+    return {
+      regular: allowsSilentMainHandoff(settings),
+      cold: coldConfig.enabled,
+      coldThresholdTokens: coldConfig.thresholdTokens,
+      coldGapSeconds: coldConfig.gapSeconds,
+    };
+  };
+
+  const syncSilentHookMarkersIfAllowed = (
+    policy: MarkerSyncPolicy,
+    logLabel: string,
+  ) => {
+    lastSyncedPolicy = { ...policy };
+    if (!policy.regular && !policy.cold) {
+      deferredSilentHooksSync = false;
+      void store.syncAllSilentHookMarkers(policy).catch((error) => {
         logger.warn(`[context-handoff] ${logLabel}:`, error);
       });
       return;
     }
     if (!restoreCompleted) {
-      deferredSilentHooksEnable = true;
+      deferredSilentHooksSync = true;
+      // 恢复核验完成前绝不补写/复活未核验 marker，仅同步策略并清理当前已禁用类别的残留 marker。
+      void store.syncAllSilentHookMarkers(policy, { removeOnly: true }).catch((error) => {
+        logger.warn(`[context-handoff] ${logLabel}:`, error);
+      });
       return;
     }
-    deferredSilentHooksEnable = false;
-    void store.syncAllSilentHookMarkers(true).catch((error) => {
+    deferredSilentHooksSync = false;
+    void store.syncAllSilentHookMarkers(policy).catch((error) => {
       logger.warn(`[context-handoff] ${logLabel}:`, error);
     });
   };
-
-  // 固定当前插件实例与 handoff-engine 共享的同一 env 对象引用，使保存后原位更新对当前 Daemon 立即生效；业务背景：AC-4/TC-CHTS-14 同引用热生效；影响范围：engineDeps 与 RPC handlers。
-  const effectiveEnv: NodeJS.ProcessEnv = overrides?.env ?? process.env;
   // 维护进程内串行互斥队列，确保并发 saveThresholdGroup 按 FIFO 顺序执行且单次异常后队尾自动恢复；业务背景：DEC-05/TC-CHTS-27；影响范围：saveThresholdGroupRpc handler。
   let envSyncQueue: Promise<void> = Promise.resolve();
   // 将任意异步写入任务压入进程内串行队列，无论成功或抛错均恢复队尾防止后续请求死锁；业务背景：03-tech-spec §4.3 队列自愈契约；影响范围：enqueueEnvSync。
@@ -267,17 +302,24 @@ export default function contribute(
       midTurnCleanup = startMidTurnProtection(engineDeps, paseo);
     }
     if (!restorePromise) {
-      deferredSilentHooksEnable = false;
+      deferredSilentHooksSync = false;
       restorePromise = restorePendingArchives(engineDeps, paseo)
         .then(async () => {
           restoreCompleted = true;
-          if (deferredSilentHooksEnable && cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings)) {
-            deferredSilentHooksEnable = false;
-            await store.syncAllSilentHookMarkers(true).catch((error) => {
+          if (deferredSilentHooksSync) {
+            deferredSilentHooksSync = false;
+            const latestPolicy = computeMarkerSyncPolicy(cachedSettings);
+            lastSyncedPolicy = { ...latestPolicy };
+            await store.syncAllSilentHookMarkers(latestPolicy).catch((error) => {
               logger.warn("[context-handoff] 恢复完成后补同步静默交接 Hook marker 失败:", error);
             });
           } else {
-            deferredSilentHooksEnable = false;
+            const coldConfig = resolveColdHandoffConfig(effectiveEnv, overrides?.thresholdEnvFile);
+            lastSyncedPolicy = {
+              ...store.getSilentHookMarkerPolicy(),
+              coldThresholdTokens: coldConfig.thresholdTokens,
+              coldGapSeconds: coldConfig.gapSeconds,
+            };
           }
         })
         .catch((error) => {
@@ -299,9 +341,9 @@ export default function contribute(
     .read()
     .then((state) => {
       cachedSettings = extractSettings(state);
-      // 禁用/auto 时立即清理残留 marker；启用时仅在 restorePendingArchives 完成核验后补写，避免重载复活过期 marker。
+      // 禁用时立即清理全部残留 marker；启用态在 restorePendingArchives 完成核验前仅清理禁用类别、绝不复活过期 marker。
       syncSilentHookMarkersIfAllowed(
-        cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings),
+        computeMarkerSyncPolicy(cachedSettings),
         "启动同步静默交接 Hook marker 失败",
       );
       // 启动预读完成后检测当前是否生效 AGENT_CTX_* 环境变量覆盖并打印白名单摘要；业务背景：便于确认插件重载后已接管统一阈值配置；影响范围：启动日志。
@@ -322,17 +364,38 @@ export default function contribute(
     });
 
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
-    const prevSilentHooksActive = cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings);
+    const prevPolicy = lastSyncedPolicy;
     const prevAllowsSilent = allowsSilentMainHandoff(cachedSettings);
     cachedSettings = extractSettings(state);
-    const nextSilentHooksActive = cachedSettings.enabled && allowsSilentMainHandoff(cachedSettings);
-    if (nextSilentHooksActive !== prevSilentHooksActive) {
+    const nextPolicy = computeMarkerSyncPolicy(cachedSettings);
+    const coldConfigChanged =
+      !prevPolicy ||
+      prevPolicy.cold !== nextPolicy.cold ||
+      prevPolicy.coldThresholdTokens !== nextPolicy.coldThresholdTokens ||
+      prevPolicy.coldGapSeconds !== nextPolicy.coldGapSeconds;
+    const policyChanged =
+      coldConfigChanged || prevPolicy.regular !== nextPolicy.regular;
+    if (policyChanged) {
+      if (restoreCompleted && nextPolicy.cold && coldConfigChanged) {
+        // 先于 syncAllSilentHookMarkers 在同 FIFO 队列内清理低于新阈值的冷 pending 并更新 coldMinIdleSeconds，确保后续 marker 重写为新值。
+        void store
+          .syncColdPendingConfigs({
+            thresholdTokens: nextPolicy.coldThresholdTokens,
+            gapSeconds: nextPolicy.coldGapSeconds,
+          })
+          .then((changed) => {
+            if (changed) broadcastSilentHandoffState();
+          })
+          .catch((error) => {
+            logger.warn("[context-handoff] 设置变更同步冷缓存 pending 配置失败:", error);
+          });
+      }
       syncSilentHookMarkersIfAllowed(
-        nextSilentHooksActive,
+        nextPolicy,
         "设置变更同步静默交接 Hook marker 失败",
       );
     }
-    if (allowsSilentMainHandoff(cachedSettings) !== prevAllowsSilent || nextSilentHooksActive !== prevSilentHooksActive) {
+    if (allowsSilentMainHandoff(cachedSettings) !== prevAllowsSilent || policyChanged) {
       broadcastSilentHandoffState();
     }
   });
