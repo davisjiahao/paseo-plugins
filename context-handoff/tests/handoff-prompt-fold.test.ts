@@ -244,6 +244,12 @@ function createComponentSandbox() {
         values: { ...DEFAULT_SETTINGS, autoHandoffPromptDisplay: mode },
       };
     },
+    setSettings: (patch: Partial<ContextHandoffSettings>) => {
+      currentSettingsState = {
+        status: "ready",
+        values: { ...currentSettingsState.values, ...patch },
+      };
+    },
     setSettingsLoading: () => {
       currentSettingsState = { status: "loading", values: { ...DEFAULT_SETTINGS } };
     },
@@ -1088,7 +1094,7 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
       assert.ok(prevReusedB.texts.some((t) => t.startsWith("展开完整回复")));
       assert.equal(prevReusedB.texts.includes("收起回复 ▴"), false);
 
-      // 3) MessageHandoffActionRow：移动端轻视觉无 minHeight:44 与厚边框，靠 hitSlop 保留 >=44px 热区；桌面端无框微标签
+      // 3) MessageHandoffActionRow：默认关闭时返回 null；显式开启后移动端轻视觉无 minHeight:44 与厚边框，靠 hitSlop 保留 >=44px 热区；桌面端无框微标签
       sb.resetHooks();
       sb.setTimelineRefetchEntries([
         {
@@ -1116,6 +1122,9 @@ describe("HandoffPromptFoldRow & timeline cards real component rendering", () =>
           data: { sourceAgentId: "main-1", upToSeq: 10, turnId: "t-10" },
         },
       };
+      assert.equal(sb.render(sb.noticeMod.MessageHandoffActionRow, msgActionProps), null);
+      sb.setSettings({ showMessageHandoffAction: true });
+      sb.resetHooks();
       // 首轮触发 observeMessageHandoffActionRow 的 refetch，等微任务后再次渲染
       sb.render(sb.noticeMod.MessageHandoffActionRow, msgActionProps);
       await Promise.resolve();

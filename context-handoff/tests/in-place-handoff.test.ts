@@ -510,7 +510,7 @@ it("暂停队列不压缩，重载时已有用户排队消息不注入旧任务"
 });
 
 it("仅原会话失败后下一轮仍提供手动 Fork 入口", async t => {
-  const f = await fixture(t, { mainHandoffStrategy: "in-place" });
+  const f = await fixture(t, { mainHandoffStrategy: "in-place", showMessageHandoffAction: true });
   f.commands.length = 0;
   await f.turn();
   f.add({ type: "user_message", text: "继续" }, "next");

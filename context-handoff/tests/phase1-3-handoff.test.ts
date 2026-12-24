@@ -539,8 +539,9 @@ describe("Phase 2: manual handoff RPCs, settings count helper & message-level ac
       workspaces: { ref: () => ({ agents: { create: async () => ({ id: "unexpected" }) } }) },
     };
 
+    assert.equal(DEFAULT_SETTINGS.showMessageHandoffAction, false);
     await handleAgentTurnAfter(
-      { store, getSettings: () => DEFAULT_SETTINGS },
+      { store, getSettings: () => ({ ...DEFAULT_SETTINGS, showMessageHandoffAction: true }) },
       {
         agent: {
           id: "agent-msg-act",

@@ -58,8 +58,8 @@ export const contextHandoffSettingsSchema = z.object({
   /** 旧会话延迟归档分钟数（默认 30；0=接力成功后立即归档；-1=永不自动归档）。仅在对应 archiveOld* 为 true 时生效；业务背景：避免立即归档导致用户无法对照旧会话上下文；影响范围：settings schema、设置页与延迟归档调度。 */
   archiveDelayMinutes: z.number().int().min(-1).default(30),
 
-  /** 是否在最近 N 条已完成助手回复下方显示消息级「从此节点 Handoff」按钮（默认开启）；影响范围：消息级时间线变换与渲染。 */
-  showMessageHandoffAction: z.boolean().default(true),
+  /** 是否在最近 N 条已完成助手回复下方显示消息级「从此节点 Handoff」按钮（默认关闭；右上角顶栏与命令面板仍保留手动 Fork 入口）；影响范围：消息级时间线变换与渲染。 */
+  showMessageHandoffAction: z.boolean().default(false),
   /** 允许展示消息级「从此节点 Handoff」按钮的最近助手回复条数（默认 5，范围 1-20）；影响范围：消息级动作卡可见性。 */
   messageHandoffActionCount: z.number().int().min(1).max(20).default(5),
   /** 自动交接 / Context Route 注入 Prompt 在时间线中的展示方式（默认 collapsed）；仅影响时间线展示，不影响模型接收完整上下文，且对历史会话即时生效。 */
