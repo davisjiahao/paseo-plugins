@@ -1294,10 +1294,17 @@ test("P3-ADAPTER-01 · Paseo 动态读取启用目录（无 group/normal 硬编�
     assert.equal(takeover.status, "committed");
 
     const paseoDoc = JSON.parse(await fs.readFile(sandbox.paths.paseoConfigPath(), "utf8")) as {
-      agents: { metadataGeneration: { providers: Array<{ provider: string; model: string }>; pccGateway: { baseUrl: string; port: number; tokenEpoch: number } } };
+      agents: { metadataGeneration: { providers: Array<{ provider: string; model: string }>; pccGateway?: unknown } };
     };
     assert.equal(paseoDoc.agents.metadataGeneration.providers[0]?.model, "pcc/group/custom-fast", "应动态选取启用路由组而非硬编码 pcc/group/normal");
-    assert.equal(paseoDoc.agents.metadataGeneration.pccGateway.port, activePort);
+    assert.equal("pccGateway" in paseoDoc.agents.metadataGeneration, false, "不得将私有字段 pccGateway 写入 ~/.paseo/config.json（会触发 Paseo strict schema 启动失败）");
+    const paseoGwState = JSON.parse(await fs.readFile(sandbox.paths.paseoGatewayStatePath(), "utf8")) as {
+      baseUrl: string;
+      port: number;
+      tokenEpoch: number;
+    };
+    assert.equal(paseoGwState.port, activePort);
+    assert.equal(paseoGwState.baseUrl, `http://127.0.0.1:${activePort}/v1`);
 
     const paseoAdapter = runtime.ctx.adapters.get("paseo")!;
     // 1) 正常态 inspect 为 TakenOver 且 resolveEffectiveProbes 返回有效 token
@@ -1319,6 +1326,61 @@ test("P3-ADAPTER-01 · Paseo 动态读取启用目录（无 group/normal 硬编�
     // 3) Token 纪元漂移检测（epoch + 1）
     const epochDriftInspect = await paseoAdapter.inspect(activePort, runtime.ctx.secrets.getGatewayToken().epoch + 1, gwToken);
     assert.equal(epochDriftInspect.status, "Drifted", "Token 纪元变更必须检出 Paseo Drifted");
+
+    // 4) 历史残留 pccGateway 检出 Drifted 并在重新接管时自动剥离
+    const pollutedDoc = JSON.parse(await fs.readFile(sandbox.paths.paseoConfigPath(), "utf8")) as {
+      agents: { metadataGeneration: Record<string, unknown> };
+    };
+    pollutedDoc.agents.metadataGeneration.pccGateway = {
+      baseUrl: `http://127.0.0.1:${activePort}/v1`,
+      port: activePort,
+      tokenEpoch: runtime.ctx.secrets.getGatewayToken().epoch,
+    };
+    await fs.writeFile(sandbox.paths.paseoConfigPath(), `${JSON.stringify(pollutedDoc, null, 2)}\n`, "utf8");
+    const pollutedInspect = await paseoAdapter.inspect(activePort, runtime.ctx.secrets.getGatewayToken().epoch, gwToken);
+    assert.equal(pollutedInspect.status, "Drifted", "config.json 残留 pccGateway 必须检出 Drifted");
+    const cleanPreview = await sandbox.host.invokeRpc<unknown, PreviewTakeoverResult>("pcc.cli.preview_takeover", {
+      targetId: "paseo",
+      dimensions: ["providers"],
+    });
+    assert.equal(cleanPreview.allowed, true);
+    if (!cleanPreview.allowed) throw new Error("unexpected");
+    const cleanTakeover = await sandbox.host.invokeRpc<unknown, TakeoverOutput>("pcc.cli.takeover", {
+      opId: "op-p3-paseo-clean-legacy",
+      targetId: "paseo",
+      dimensions: ["providers"],
+      expectedFiles: cleanPreview.expectedFiles,
+    });
+    assert.equal(cleanTakeover.status, "committed");
+    const cleanedDoc = JSON.parse(await fs.readFile(sandbox.paths.paseoConfigPath(), "utf8")) as {
+      agents: { metadataGeneration: Record<string, unknown> };
+    };
+    assert.equal("pccGateway" in cleanedDoc.agents.metadataGeneration, false, "重新接管后必须自动剥离残留 pccGateway");
+
+    // 5) strict schema 预校验门禁：除已剥离的 pccGateway 外，其他未知键必须在写盘前拦截并保持原文件字节不变
+    const unknownKeyDoc = JSON.parse(await fs.readFile(sandbox.paths.paseoConfigPath(), "utf8")) as {
+      agents: { metadataGeneration: Record<string, unknown> };
+    };
+    unknownKeyDoc.agents.metadataGeneration.unexpectedFutureKey = { bad: true };
+    const beforeRejectText = `${JSON.stringify(unknownKeyDoc, null, 2)}\n`;
+    await fs.writeFile(sandbox.paths.paseoConfigPath(), beforeRejectText, "utf8");
+    await assert.rejects(
+      () =>
+        paseoAdapter.applyTakeover(["providers"], {
+          opId: "op-p3-paseo-strict-reject",
+          activePort,
+          gatewayTokenEpoch: runtime.ctx.secrets.getGatewayToken().epoch,
+          gatewayToken: gwToken,
+          redactor: runtime.ctx.redactor,
+          fsOptions: {},
+        } as never),
+      /STRICT_SCHEMA_ERROR.*unexpectedFutureKey/,
+    );
+    assert.equal(
+      await fs.readFile(sandbox.paths.paseoConfigPath(), "utf8"),
+      beforeRejectText,
+      "strict schema 拦截时严禁修改 ~/.paseo/config.json",
+    );
   } finally {
     await upstream.close();
     await sandbox.cleanup();

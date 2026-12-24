@@ -61,6 +61,10 @@ export class PathResolver { // 统一管理 Control Center 与 6 受管目标全
     return path.join(this.controlCenterDir(), "mcp-cache.json");
   }
 
+  paseoGatewayStatePath(): string { // Paseo 宿主接管网关状态路径（存于插件自有目录，避免污染 ~/.paseo/config.json strict schema）
+    return path.join(this.controlCenterDir(), "paseo-gateway-state.json");
+  }
+
   snapshotsDir(): string { // Takeover Snapshot 根目录 snapshots/（0700）
     return path.join(this.controlCenterDir(), "snapshots");
   }
