@@ -1,0 +1,21 @@
+paseo-multi-repo/client/sidebar/MultiRepoSidebar.tsx
+  s_4a572a85930631::t_46559ea2cdd171 111,7138-7141
+paseo-multi-repo/tests/dchat-twin-sidebar.test.ts
+  s_4a572a85930631::t_2d066bde98cee2 2519-2535
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "e8eeae57dbe1d49735217608a95b6504ba1e2a54",
+  "prompts": {},
+  "sessions": {
+    "s_4a572a85930631": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a65e-e51b-7081-8d0f-0bb82d9103fd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
