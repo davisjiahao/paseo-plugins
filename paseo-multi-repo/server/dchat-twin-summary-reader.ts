@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { DchatTwinSidebarSummaryInputSchema } from "../shared/rpc";
 import {
+  SAFE_DCHAT_ITEM_ID_RE,
   sanitizeTaskFlowText,
   type DchatTwinSidebarSummary,
   type DchatTwinSummaryUrgentItem,
@@ -29,7 +30,6 @@ export const DEFAULT_DCHAT_TWIN_SUMMARY_TTL_MS = 30 * 60 * 1000;
 
 const O_NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK_FLAG = fsConstants.O_NONBLOCK ?? 0;
-const SAFE_ITEM_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_ISSUE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 
 export interface ReadDchatTwinSummaryOptions {
@@ -132,8 +132,9 @@ function normalizeUrgentItem(
     readonly updatedAt: string;
   },
 ): DchatTwinSummaryUrgentItem | null {
-  const id = raw.id.trim();
-  if (!SAFE_ITEM_ID_RE.test(id)) return null;
+  // 不对 raw.id 做 trim 归一化：空串、纯空白、首尾带空格/\t/\n 或超长/非法字符仅丢弃当前坏项
+  if (!SAFE_DCHAT_ITEM_ID_RE.test(raw.id)) return null;
+  const id = raw.id;
   const itemTs = Date.parse(raw.updatedAt);
   if (!Number.isFinite(itemTs)) return null;
 

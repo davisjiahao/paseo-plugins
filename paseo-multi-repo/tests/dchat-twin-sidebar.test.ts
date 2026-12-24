@@ -13,10 +13,16 @@ import {
 } from "../server/dchat-twin-summary-reader";
 import { DchatTwinSidebarSummaryOutputSchema } from "../shared/rpc";
 import {
+  DCHAT_TWIN_NAV_EVENT_NAME,
+  DCHAT_TWIN_PENDING_NAV_KEY,
   buildDchatTwinScreenParams,
   buildDchatTwinSurfaceUrl,
   buildTaskFlowModel,
+  clearPendingDchatTwinNav,
+  dispatchDchatTwinNavEvent,
+  extractDchatUrgentDisplayRef,
   filterDchatTwinUrgentItems,
+  writePendingDchatTwinNav,
   type DchatTwinSidebarSummary,
   type TaskFlowModel,
 } from "../shared/sidebar-task-flow";
@@ -363,12 +369,16 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
   await writeStub(
     "rn.mjs",
     `
+    export const Platform = { get OS() { return globalThis.__PASEO_TEST_PLATFORM_OS__ ?? "web"; } };
+    export const Linking = { async openURL(url) { globalThis.__PASEO_TEST_OPENED_URLS__?.push(url); } };
     export const View = "View";
     export const Text = "Text";
     export const Pressable = "Pressable";
     export const ScrollView = "ScrollView";
     export const TextInput = "TextInput";
     export const StyleSheet = { create: (s) => s, hairlineWidth: 1 };
+    export const Animated = { Value: class { constructor(v) { this.v = v; } interpolate() { return 0; } }, View: "AnimatedView", loop: () => ({ start() {}, stop() {} }), timing: () => ({}) };
+    export const Easing = { linear: () => 0 };
   `,
   );
   await writeStub(
@@ -784,7 +794,7 @@ test("7. P1-3 回归：index.client.tsx 原生路径透传 onOpenDchatTwin 并�
   assert.equal(webNode.props.onOpenDchatTwin, undefined);
 });
 
-test("6. 服务端与客户端关键接线静态守卫（零 HTML DOM + fail-open）", async () => {
+test("6. 服务端与客户端关键接线静态守卫（零 HTML DOM + fail-open + 跨插件握手）", async () => {
   const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const serverSrc = await fs.readFile(path.join(pluginRoot, "index.server.ts"), "utf8");
   const sidebarSrc = await fs.readFile(
@@ -799,9 +809,565 @@ test("6. 服务端与客户端关键接线静态守卫（零 HTML DOM + fail-ope
   assert.match(serverSrc, /handleRpc\(\s*getDchatTwinSidebarSummaryRpc/);
   assert.match(readerSrc, /lstatSync\(/);
   assert.match(readerSrc, /O_NOFOLLOW/);
+  assert.match(readerSrc, /SAFE_DCHAT_ITEM_ID_RE/);
   assert.match(sidebarSrc, /useRpc\(\s*getDchatTwinSidebarSummaryRpc\s*\)/);
   assert.match(sidebarSrc, /enabled:\s*uiState\.sidebarViewMode === "tasks"/);
   assert.match(sidebarSrc, /staleTime:\s*30_000/);
   assert.match(sidebarSrc, /refetchInterval:\s*uiState\.sidebarViewMode === "tasks"\s*\?\s*30_000\s*:\s*false/);
   assert.match(sidebarSrc, /dchatTwinSummary=\{dchatTwinSummaryQuery\.data \?\? null\}/);
+  assert.match(sidebarSrc, /writePendingDchatTwinNav\(g,\s*dchatItemId\)/);
+  assert.match(sidebarSrc, /handleSelectExternalNavItem\(workHubNavItem\)/);
+  assert.match(sidebarSrc, /dispatchDchatTwinNavEvent\(g\)/);
+  assert.match(sidebarSrc, /clearPendingDchatTwinNav\(g\)/);
+});
+
+test("8. BUG-2 回归：5 平台真实审批 ID 全链路放行，注入字符与超长 ID 严格拦截", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "dchat-twin-bug2-ids-"));
+  t.after(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const validIds = [
+    "approver:rds:base.xiaojukeji.com:ddl:1557500",
+    "approver:rds:base.intra.didiglobal.com:ddl:1016620",
+    "approver:apollo:/conf/5/5687/6925/824026?regionId=30980:msg:AAABophZfO8AAAABAAHs7AACh4gAAAAAAAAI5A==",
+    "approver:apollo:/conf/1/23929/33219/1635335/publish/41509",
+    "approver:apollo:/conf/1/23929/33219/1635337/publish/41509",
+    "approver:apollo:/conf/1/23929/33219/1637635/publish/41509",
+    "approver:oe_cr:55501",
+    "approver:odin_approve:1001?env=pre&x=a+b%20c",
+    "approver:odin_dc:2002",
+  ];
+  const invalidIds = [
+    "bad id with space",
+    "bad\nid",
+    "bad\x00id",
+    'bad"quote',
+    "bad'quote",
+    "bad<tag>",
+    "bad\\slash",
+    `approver:apollo:/${"a".repeat(250)}`,
+  ];
+
+  // 输入长度超过 schema max(256) 的条目单独验证整体/单项拒绝；其余非法字符单项丢弃不影响合法项
+  const summaryFile = path.join(dir, "all-platforms.json");
+  const mixedItems = [
+    ...validIds.map((id, idx) => ({
+      id,
+      title: `审批项 ${idx}`,
+      senderName: `${1000 + idx}`,
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      linkedIssueIdentifier: null,
+      updatedAt: NOW_ISO,
+    })),
+    ...invalidIds.slice(0, -1).map((id) => ({
+      id,
+      title: "非法注入项",
+      senderName: "bad",
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      linkedIssueIdentifier: null,
+      updatedAt: NOW_ISO,
+    })),
+  ];
+  await fs.writeFile(
+    summaryFile,
+    JSON.stringify(makeValidPayload({ pendingCount: validIds.length, urgentItems: mixedItems })),
+    "utf8",
+  );
+  const parsed = readDchatTwinSidebarSummary({ filePath: summaryFile, nowMs: NOW_MS });
+  assert.ok(parsed);
+  assert.deepEqual(
+    parsed.urgentItems.map((i) => i.id),
+    validIds,
+  );
+  assert.equal(DchatTwinSidebarSummaryOutputSchema.safeParse(parsed).success, true);
+
+  // [P1-B1] 单条超 256 字符 ID 不拖垮整份摘要，仅丢弃该坏项（输出仍符合 OutputSchema）
+  const overLenFile = path.join(dir, "over-len.json");
+  await fs.writeFile(
+    overLenFile,
+    JSON.stringify(
+      makeValidPayload({
+        urgentItems: [
+          {
+            id: invalidIds[invalidIds.length - 1],
+            title: "超长 ID",
+            senderName: "bad",
+            channelType: "dm",
+            kind: "approval",
+            level: "L2",
+            updatedAt: NOW_ISO,
+          },
+        ],
+      }),
+    ),
+    "utf8",
+  );
+  const overLenParsed = readDchatTwinSidebarSummary({ filePath: overLenFile, nowMs: NOW_MS });
+  assert.ok(overLenParsed);
+  assert.deepEqual(overLenParsed.urgentItems, []);
+  assert.equal(DchatTwinSidebarSummaryOutputSchema.safeParse(overLenParsed).success, true);
+
+  // [P1-B1 + P2-B3] 混合样本：合法项 A + 257 字符超长 ID + 纯空白 ID + 首尾带 \n/\t ID → 不返回 null，精准保留 A、丢弃 3 类坏项
+  const validItemAId = "approver:rds:base.xiaojukeji.com:ddl:1557500";
+  const mixedBadIdFile = path.join(dir, "mixed-bad-ids.json");
+  await fs.writeFile(
+    mixedBadIdFile,
+    JSON.stringify(
+      makeValidPayload({
+        pendingCount: 1,
+        urgentItems: [
+          {
+            id: validItemAId,
+            title: "合法项 A",
+            senderName: "747282",
+            channelType: "dm",
+            kind: "approval",
+            level: "L2",
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: "x".repeat(257),
+            title: "257 字符超长坏项",
+            senderName: "bad1",
+            channelType: "dm",
+            kind: "approval",
+            level: "L2",
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: "   \t\n  ",
+            title: "纯空白坏项",
+            senderName: "bad2",
+            channelType: "dm",
+            kind: "approval",
+            level: "L2",
+            updatedAt: NOW_ISO,
+          },
+          {
+            id: `\n${validItemAId}\t`,
+            title: "首尾带换行与制表符坏项",
+            senderName: "bad3",
+            channelType: "dm",
+            kind: "approval",
+            level: "L2",
+            updatedAt: NOW_ISO,
+          },
+        ],
+      }),
+    ),
+    "utf8",
+  );
+  const mixedBadParsed = readDchatTwinSidebarSummary({ filePath: mixedBadIdFile, nowMs: NOW_MS });
+  assert.ok(mixedBadParsed);
+  assert.deepEqual(
+    mixedBadParsed.urgentItems.map((i) => i.id),
+    [validItemAId],
+  );
+  assert.equal(DchatTwinSidebarSummaryOutputSchema.safeParse(mixedBadParsed).success, true);
+
+  // buildDchatTwinScreenParams 与 buildDchatTwinSurfaceUrl 透传与编解码核验
+  const apolloId = validIds[2]!;
+  assert.deepEqual(buildDchatTwinScreenParams(apolloId), {
+    tab: "tasks",
+    track: "dchat",
+    dchatItemId: apolloId,
+  });
+  const encodedUrl = buildDchatTwinSurfaceUrl("/h/srv_1/workspaces/ws_1", apolloId);
+  assert.ok(encodedUrl);
+  const parsedUrl = new URL(encodedUrl, "http://local.test");
+  assert.equal(parsedUrl.searchParams.get("tab"), "tasks");
+  assert.equal(parsedUrl.searchParams.get("track"), "dchat");
+  assert.equal(parsedUrl.searchParams.get("dchatItemId"), apolloId);
+
+  // 非法 ID 不得进入 screenParams / URL
+  assert.deepEqual(buildDchatTwinScreenParams("bad<script>id"), {
+    tab: "tasks",
+    track: "dchat",
+  });
+});
+
+test("9. BUG-1/BUG-3 回归：跨插件一次性意图握手与侧栏卡片单号/发件人去重渲染", async (t) => {
+  // 9a. 跨插件意图写入、事件派发、非法 ID 净化与清除
+  const fakeGlobal: Record<string, unknown> = {};
+  const dispatched: string[] = [];
+  class FakeEvent {
+    readonly type: string;
+    constructor(type: string) {
+      this.type = type;
+    }
+  }
+  fakeGlobal.Event = FakeEvent;
+  fakeGlobal.dispatchEvent = (ev: unknown) => {
+    dispatched.push((ev as FakeEvent).type);
+    return true;
+  };
+  const apolloId =
+    "approver:apollo:/conf/5/5687/6925/824026?regionId=30980:msg:AAABophZfO8AAAABAAHs7AACh4gAAAAAAAAI5A==";
+  writePendingDchatTwinNav(fakeGlobal, apolloId, NOW_MS);
+  assert.deepEqual(fakeGlobal[DCHAT_TWIN_PENDING_NAV_KEY], {
+    track: "dchat",
+    dchatItemId: apolloId,
+    createdAt: NOW_MS,
+  });
+  dispatchDchatTwinNavEvent(fakeGlobal as { dispatchEvent: (ev: unknown) => boolean; Event: new (type: string) => unknown });
+  assert.deepEqual(dispatched, [DCHAT_TWIN_NAV_EVENT_NAME]);
+  clearPendingDchatTwinNav(fakeGlobal);
+  assert.equal(fakeGlobal[DCHAT_TWIN_PENDING_NAV_KEY], undefined);
+
+  // 无 dchatItemId 或非法 dchatItemId 仅写 track=dchat
+  writePendingDchatTwinNav(fakeGlobal, "bad\nid", NOW_MS);
+  assert.deepEqual(fakeGlobal[DCHAT_TWIN_PENDING_NAV_KEY], {
+    track: "dchat",
+    createdAt: NOW_MS,
+  });
+
+  // 9b. 单号提取：Apollo 取 configId（区分同 publishId 41509 的 3 条审批）
+  const realUrgentItems = [
+    {
+      id: "approver:rds:base.xiaojukeji.com:ddl:1557500",
+      title: "RDS 数据库审核 · 需人工拍板",
+      senderName: "747282",
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      updatedAt: NOW_ISO,
+    },
+    {
+      id: "approver:apollo:/conf/5/5687/6925/824026?regionId=30980:msg:AAABophZfO8AAAABAAHs7AACh4gAAAAAAAAI5A==",
+      title: "Apollo 配置审批 · 需人工拍板",
+      senderName: "165768",
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      updatedAt: NOW_ISO,
+    },
+    {
+      id: "approver:apollo:/conf/1/23929/33219/1635335/publish/41509",
+      title: "Apollo 配置审批 · 需人工拍板",
+      senderName: "30275",
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      updatedAt: NOW_ISO,
+    },
+    {
+      id: "approver:apollo:/conf/1/23929/33219/1635337/publish/41509",
+      title: "Apollo 配置审批 · 需人工拍板",
+      senderName: "30275",
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      updatedAt: NOW_ISO,
+    },
+    {
+      id: "approver:apollo:/conf/1/23929/33219/1637635/publish/41509",
+      title: "Apollo 配置审批 · 需人工拍板",
+      senderName: "30275",
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      updatedAt: NOW_ISO,
+    },
+    {
+      id: "approver:rds:base.intra.didiglobal.com:ddl:1016620",
+      title: "RDS 数据库审核 · 需人工拍板",
+      senderName: "503601",
+      channelType: "dm" as const,
+      kind: "approval",
+      level: "L2" as const,
+      updatedAt: NOW_ISO,
+    },
+    {
+      id: "dc:vc1:msg1",
+      title: "无工单无单号普通消息",
+      senderName: "赵工",
+      channelType: "dm" as const,
+      kind: "message",
+      level: "L2" as const,
+      updatedAt: NOW_ISO,
+    },
+  ];
+  assert.deepEqual(
+    realUrgentItems.map((it) => extractDchatUrgentDisplayRef(it)),
+    ["#1557500", "#824026", "#1635335", "#1635337", "#1637635", "#1016620", null],
+  );
+  assert.deepEqual(
+    filterDchatTwinUrgentItems(realUrgentItems, "824026").map((i) => i.id),
+    [realUrgentItems[1]!.id],
+  );
+
+  // 9c. TaskFlowSidebar 渲染断言：每张卡仅 1 次 L2，且展示发件人与单号区分
+  const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "dchat-twin-bug3-stubs-"));
+  const writeStub = async (name: string, body: string) => {
+    await fs.writeFile(path.join(stubDir, name), body, "utf8");
+  };
+  await writeStub(
+    "react.mjs",
+    `
+    export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];
+    export const useMemo = (fn) => fn();
+    export const useCallback = (fn) => fn;
+    export const useEffect = () => {};
+    export const useRef = (v) => ({ current: v });
+    export const Fragment = Symbol.for("react.fragment");
+    export default { useState, useMemo, useCallback, useEffect, useRef, Fragment };
+  `,
+  );
+  await writeStub(
+    "jsx.mjs",
+    `
+    export const Fragment = Symbol.for("react.fragment");
+    export const jsx = (type, props) => ({ type, props: props ?? {} });
+    export const jsxs = jsx;
+    export const jsxDEV = jsx;
+  `,
+  );
+  await writeStub(
+    "rn.mjs",
+    `
+    export const Platform = { get OS() { return globalThis.__PASEO_TEST_PLATFORM_OS__ ?? "web"; } };
+    export const Linking = { async openURL(url) { globalThis.__PASEO_TEST_OPENED_URLS__?.push(url); } };
+    export const View = "View";
+    export const Text = "Text";
+    export const Pressable = "Pressable";
+    export const ScrollView = "ScrollView";
+    export const TextInput = "TextInput";
+    export const StyleSheet = { create: (s) => s, hairlineWidth: 1 };
+    export const Animated = { Value: class { constructor(v) { this.v = v; } interpolate() { return 0; } }, View: "AnimatedView", loop: () => ({ start() {}, stop() {} }), timing: () => ({}) };
+    export const Easing = { linear: () => 0 };
+  `,
+  );
+  await writeStub("ui.mjs", `export const Icon = "Icon"; export const TextInput = "TextInput";`);
+  const hooks = module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react") return { url: `file://${stubDir}/react.mjs`, shortCircuit: true };
+      if (specifier === "react/jsx-runtime" || specifier === "react/jsx-dev-runtime") {
+        return { url: `file://${stubDir}/jsx.mjs`, shortCircuit: true };
+      }
+      if (specifier === "react-native") return { url: `file://${stubDir}/rn.mjs`, shortCircuit: true };
+      if (specifier === "@getpaseo/plugin/client/ui") {
+        return { url: `file://${stubDir}/ui.mjs`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(async () => {
+    hooks.deregister();
+    await fs.rm(stubDir, { recursive: true, force: true });
+  });
+
+  const { TaskFlowSidebar } = await import("../client/sidebar/TaskFlowSidebar");
+  const { createAtriumPalette } = await import("../client/sidebar/atrium-primitives");
+  const palette = createAtriumPalette({
+    surface0: "#ffffff",
+    surface1: "#f9fafb",
+    surface2: "#f3f4f6",
+    border: "#e5e7eb",
+    foreground: "#111827",
+    foregroundMuted: "#6b7280",
+    accent: "#2563eb",
+    accentForeground: "#ffffff",
+    statusSuccess: "#16a34a",
+    statusWarning: "#d97706",
+    statusDanger: "#dc2626",
+  });
+  const emptyModel: TaskFlowModel = buildTaskFlowModel({
+    workspaces: [],
+    agentsByWorkspaceKey: new Map(),
+    multiRepoByWorkspaceKey: new Map(),
+    nowMs: NOW_MS,
+  });
+  const tree = TaskFlowSidebar({
+    model: emptyModel,
+    activeWorkspaceKey: null,
+    palette,
+    onSubmitNewRequirement: async () => true,
+    onOpenCard: () => {},
+    onSwitchToRepos: () => {},
+    dchatTwinSummary: makeSummary({ pendingCount: realUrgentItems.length, urgentItems: realUrgentItems }),
+    onOpenDchatTwin: () => {},
+  });
+
+  const expectedLabels: Array<[string, string | null, string]> = [
+    [realUrgentItems[0]!.id, "#1557500", "747282"],
+    [realUrgentItems[1]!.id, "#824026", "165768"],
+    [realUrgentItems[2]!.id, "#1635335", "30275"],
+    [realUrgentItems[3]!.id, "#1635337", "30275"],
+    [realUrgentItems[4]!.id, "#1637635", "30275"],
+    [realUrgentItems[5]!.id, "#1016620", "503601"],
+    [realUrgentItems[6]!.id, null, "赵工"],
+  ];
+  for (const [id, ref, sender] of expectedLabels) {
+    const cardNode = walkVTree(tree, (n) => n.props.testID === `task-flow-dchat-urgent-${id}`)[0];
+    assert.ok(cardNode, `missing card ${id}`);
+    const text = extractText(cardNode);
+    const l2Matches = text.match(/L2/g) ?? [];
+    assert.equal(l2Matches.length, 1, `expected single L2 on ${id}, got: ${text}`);
+    assert.ok(text.includes(sender), `missing sender ${sender} on ${id}: ${text}`);
+    if (ref) {
+      assert.ok(text.includes(ref), `missing ref ${ref} on ${id}: ${text}`);
+    }
+  }
+});
+
+test("10. [P2-S2] 普通点击外部入口主动清理残留意图槽，直达分支保留意图并传递失败信号", async (t) => {
+  const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), "dchat-twin-s2-stubs-"));
+  const writeStub = async (name: string, body: string) => {
+    await fs.writeFile(path.join(stubDir, name), body, "utf8");
+  };
+  await writeStub(
+    "react.mjs",
+    `
+    export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];
+    export const useMemo = (fn) => fn();
+    export const useCallback = (fn) => fn;
+    export const useEffect = () => {};
+    export const useLayoutEffect = () => {};
+    export const useRef = (v) => ({ current: v });
+    export const useId = () => "stub-id";
+    export const memo = (c) => c;
+    export const forwardRef = (c) => c;
+    export const createContext = (v) => ({ Provider: ({ children }) => children, Consumer: () => null, _v: v });
+    export const useContext = (ctx) => ctx?._v;
+    export const Fragment = Symbol.for("react.fragment");
+    export default { useState, useMemo, useCallback, useEffect, useLayoutEffect, useRef, useId, memo, forwardRef, createContext, useContext, Fragment };
+  `,
+  );
+  await writeStub(
+    "jsx.mjs",
+    `
+    export const Fragment = Symbol.for("react.fragment");
+    export const jsx = (type, props) => ({ type, props: props ?? {} });
+    export const jsxs = jsx;
+    export const jsxDEV = jsx;
+  `,
+  );
+  await writeStub(
+    "rq.mjs",
+    `
+    export const useQuery = () => ({ data: undefined, isLoading: false, refetch: async () => ({}) });
+    export const useQueryClient = () => ({ invalidateQueries: async () => {} });
+    export const useMutation = () => ({ mutateAsync: async () => ({}), isPending: false });
+  `,
+  );
+  await writeStub(
+    "client.mjs",
+    `
+    export const usePaseo = () => ({});
+    export const useRpc = () => async () => ({});
+    export const useSubscription = () => {};
+    export const useSafeHosts = () => [];
+    export const useHosts = () => [];
+    export const useWorkspaces = () => [];
+    export const useAgents = () => [];
+  `,
+  );
+  await writeStub(
+    "ui.mjs",
+    `
+    export const Icon = "Icon";
+    export const Modal = Object.assign(() => null, { Content: () => null });
+    export const ScrollView = "ScrollView";
+    export const TextInput = "TextInput";
+    export const useToast = () => ({ show: () => {}, error: () => {}, success: () => {} });
+  `,
+  );
+  await writeStub(
+    "rn.mjs",
+    `
+    export const Platform = { get OS() { return globalThis.__PASEO_TEST_PLATFORM_OS__ ?? "web"; } };
+    export const Linking = { async openURL(url) { globalThis.__PASEO_TEST_OPENED_URLS__?.push(url); } };
+    export const View = "View";
+    export const Text = "Text";
+    export const Pressable = "Pressable";
+    export const ScrollView = "ScrollView";
+    export const TextInput = "TextInput";
+    export const StyleSheet = { create: (s) => s, hairlineWidth: 1 };
+    export const Animated = { Value: class { constructor(v) { this.v = v; } interpolate() { return 0; } }, View: "AnimatedView", loop: () => ({ start() {}, stop() {} }), timing: () => ({}) };
+    export const Easing = { linear: () => 0 };
+  `,
+  );
+  const hooks = module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "react") return { url: `file://${stubDir}/react.mjs`, shortCircuit: true };
+      if (specifier === "react/jsx-runtime" || specifier === "react/jsx-dev-runtime") {
+        return { url: `file://${stubDir}/jsx.mjs`, shortCircuit: true };
+      }
+      if (specifier === "react-native") return { url: `file://${stubDir}/rn.mjs`, shortCircuit: true };
+      if (specifier === "@tanstack/react-query") {
+        return { url: `file://${stubDir}/rq.mjs`, shortCircuit: true };
+      }
+      if (specifier === "@getpaseo/plugin/client") {
+        return { url: `file://${stubDir}/client.mjs`, shortCircuit: true };
+      }
+      if (specifier === "@getpaseo/plugin/client/ui") {
+        return { url: `file://${stubDir}/ui.mjs`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  t.after(async () => {
+    hooks.deregister();
+    await fs.rm(stubDir, { recursive: true, force: true });
+  });
+
+  const { runExternalNavSelection } = await import("../client/sidebar/MultiRepoSidebar");
+
+  // 1) 普通点击外部入口：触发点击前必须清掉残留的 __paseoDchatTwinPendingNav
+  const fakeGlobal: Record<string, unknown> = {};
+  writePendingDchatTwinNav(fakeGlobal, "dc-stale-1", NOW_MS);
+  const order: string[] = [];
+  const okOrdinary = runExternalNavSelection(
+    {
+      id: "work-hub",
+      triggerClick: () => {
+        order.push(
+          fakeGlobal[DCHAT_TWIN_PENDING_NAV_KEY] === undefined ? "clicked-after-clear" : "stale-present",
+        );
+      },
+    },
+    {
+      preservePendingDchatNav: false,
+      hostGlobal: fakeGlobal,
+      onActivate: () => order.push("activate"),
+      onRescan: () => order.push("rescan"),
+    },
+  );
+  assert.equal(okOrdinary, true);
+  assert.equal(fakeGlobal[DCHAT_TWIN_PENDING_NAV_KEY], undefined);
+  assert.deepEqual(order, ["activate", "clicked-after-clear", "rescan"]);
+
+  // 2) 直达分支：preservePendingDchatNav=true 保留意图；triggerClick 返回 false 时向上暴露失败
+  writePendingDchatTwinNav(fakeGlobal, "dc-direct-2", NOW_MS);
+  const okDirectFail = runExternalNavSelection(
+    {
+      id: "work-hub",
+      triggerClick: (() => false) as unknown as () => void,
+    },
+    {
+      preservePendingDchatNav: true,
+      hostGlobal: fakeGlobal,
+      onActivate: () => {},
+    },
+  );
+  assert.equal(okDirectFail, false);
+  assert.deepEqual(fakeGlobal[DCHAT_TWIN_PENDING_NAV_KEY], {
+    track: "dchat",
+    dchatItemId: "dc-direct-2",
+    createdAt: NOW_MS,
+  });
+
+  // 3) 静态接线守卫：handleOpenDchatTwin 内使用 preserve=true 并在 hasWebDomAccess 兜底失败后不再裸重试
+  const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const sidebarSrc = await fs.readFile(
+    path.join(pluginRoot, "client", "sidebar", "MultiRepoSidebar.tsx"),
+    "utf8",
+  );
+  assert.match(sidebarSrc, /selectExternalNavItem\(workHubNavItem,\s*true\)/);
+  assert.match(sidebarSrc, /if \(!hasWebDomAccess && workHubNavItem\)/);
 });

@@ -481,7 +481,8 @@ export const getRepoPrFeedbackRpc = defineRpc({
  * Zod 默认 strip 模式自动剥离任意未知敏感字段）。
  */
 export const DchatTwinSummaryUrgentItemInputSchema = z.object({
-  id: z.string().trim().min(1).max(128),
+  // 输入层放宽为 z.string()，防止单条超长/纯空白/带首尾空白 ID 拖垮整份摘要；逐项严格校验在 normalizeUrgentItem 完成
+  id: z.string(),
   title: z.string().max(240),
   senderName: z.string().max(120),
   channelType: z.enum(["dm", "group"]),
@@ -506,6 +507,7 @@ export const DchatTwinSidebarSummaryInputSchema = z.object({
 /** 经服务端脱敏与归一化后返回给侧栏的单条高优摘要 Schema（已将 `null` 归一化为缺省）。 */
 export const DchatTwinSummaryUrgentItemOutputSchema =
   DchatTwinSummaryUrgentItemInputSchema.extend({
+    id: z.string().min(1).max(256),
     linkedIssueIdentifier: z.string().trim().max(64).optional(),
   });
 

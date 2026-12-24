@@ -102,8 +102,11 @@ import {
   TASK_TRACK_META_KEY,
   buildDchatTwinSurfaceUrl,
   buildTaskFlowModel,
+  clearPendingDchatTwinNav,
+  dispatchDchatTwinNavEvent,
   isManagedBotPathHint,
   mergeTaskFlowWorkspaces,
+  writePendingDchatTwinNav,
   type DailyCategory,
   type TaskFlowCard,
   type TaskTrack,
@@ -258,6 +261,28 @@ export function navigateAndDismiss( // 导出供单测与 MultiRepoSidebar 共�
     } // 结束 dismiss 异常隔离
   } // 结束移动/紧凑收起判定
 } // 结束 navigateAndDismiss
+
+/**
+ * 改动原因：CR P2-S2 普通点击侧栏外部入口前主动清理残留未送达的 D-Chat 直达意图，
+ * 避免宿主按钮重渲染吞掉点击后 10s 内普通点击 Work Hub 误消费旧意图；直达分支显式传 preservePendingDchatNav=true 保留。
+ */
+export function runExternalNavSelection(
+  item: Pick<GlobalNavRailItem, "id" | "triggerClick">,
+  options: {
+    readonly preservePendingDchatNav: boolean;
+    readonly hostGlobal: Record<string, unknown>;
+    readonly onActivate: (itemId: string) => void;
+    readonly onRescan?: () => void;
+  },
+): boolean {
+  if (!options.preservePendingDchatNav) {
+    clearPendingDchatTwinNav(options.hostGlobal);
+  }
+  options.onActivate(item.id);
+  const clickResult: unknown = item.triggerClick();
+  options.onRescan?.();
+  return clickResult !== false;
+}
 
 /**
  * 改动原因：MOB001-T02 抽离 #6/#7 弹窗创建会话编排器（DEC-MOB001-multi-repo-02）；
@@ -4751,14 +4776,30 @@ export function MultiRepoSidebar({
     hostNavRailController.current?.sync({ hideHostNav, shellMode: sidebarShellMode });
   }, [hideHostNav, sidebarShellMode]);
 
-  const handleSelectExternalNavItem = useCallback((item: GlobalNavRailItem) => {
-    setClickedExternalId(item.id);
-    setExternalPluginActive(true);
-    item.triggerClick();
-    // 导航路由生效后补扫一次，保持激活态与真实 DOM / pathname 同步
-    queueMicrotask(() => hostNavRailController.current?.rescan());
-    setTimeout(() => hostNavRailController.current?.rescan(), 120);
-  }, []);
+  const selectExternalNavItem = useCallback(
+    (item: GlobalNavRailItem, preservePendingDchatNav: boolean): boolean =>
+      runExternalNavSelection(item, {
+        preservePendingDchatNav: preservePendingDchatNav || !hasWebDomAccess,
+        hostGlobal: globalThis as Record<string, unknown>,
+        onActivate: (itemId) => {
+          setClickedExternalId(itemId);
+          setExternalPluginActive(true);
+        },
+        // 导航路由生效后补扫一次，保持激活态与真实 DOM / pathname 同步
+        onRescan: () => {
+          queueMicrotask(() => hostNavRailController.current?.rescan());
+          setTimeout(() => hostNavRailController.current?.rescan(), 120);
+        },
+      }),
+    [hasWebDomAccess],
+  );
+
+  const handleSelectExternalNavItem = useCallback(
+    (item: GlobalNavRailItem) => {
+      selectExternalNavItem(item, false);
+    },
+    [selectExternalNavItem],
+  );
 
   const quickCreateLockUntilRef = useRef<Map<string, number>>(new Map()); // 改动原因：MOB001-T02/Spec P1-2 新增 #8 快捷创建 3000ms 同 key 防重送锁；业务背景：仅后置 openAgent 抛错时 3 秒内禁重发创建 RPC；影响范围：handleCreateRepoSession 与 handleCreateWorkspaceSession
   const inFlightQuickCreateRef = useRef<{ readonly key: string; readonly token: number } | null>(null); // 改动原因：Standards P1-1 同步快捷创建所有权锁；业务背景：独立于弹窗 creatingRepoKey，防同渲染双击且不被弹窗取消误杀；影响范围：#8 双快捷入口
@@ -6733,7 +6774,28 @@ export function MultiRepoSidebar({
           readonly dispatchEvent?: (event: unknown) => boolean;
           readonly PopStateEvent?: new (type: string) => unknown;
           readonly Event?: new (type: string) => unknown;
+          [key: string]: unknown;
         };
+        // 写入短时效跨插件一次性意图（10s TTL，melos-board 挂载或收到事件后立即清除），
+        // 解决 Electron 桌面端非 /h/<hostId> pathname 及宿主侧栏按钮无 params 直落默认看板的问题
+        writePendingDchatTwinNav(g, dchatItemId);
+        if (workHubNavItem) {
+          try {
+            navigateAndDismiss(
+              () => {
+                if (!selectExternalNavItem(workHubNavItem, true)) {
+                  throw new Error("work hub nav click returned false");
+                }
+                dispatchDchatTwinNavEvent(g);
+              },
+              dismiss,
+              layout,
+            );
+            return;
+          } catch {
+            // 侧栏主入口点击异常或明确失败时继续降级至 URL 跳转
+          }
+        }
         const targetUrl = buildDchatTwinSurfaceUrl(g.location?.pathname, dchatItemId);
         if (targetUrl && typeof g.history?.pushState === "function" && typeof g.dispatchEvent === "function") {
           try {
@@ -6749,23 +6811,23 @@ export function MultiRepoSidebar({
                 if (event) {
                   g.dispatchEvent!(event);
                 }
+                dispatchDchatTwinNavEvent(g);
               },
               dismiss,
               layout,
             );
             setExternalPluginActive(true);
-            if (workHubNavItem) {
-              setClickedExternalId(workHubNavItem.id);
-            }
             queueMicrotask(() => hostNavRailController.current?.rescan());
             setTimeout(() => hostNavRailController.current?.rescan(), 120);
             return;
           } catch {
-            // URL 导航失败时继续降级至 Work Hub 侧栏主入口
+            // URL 导航失败时继续降级至提示
           }
         }
+        // 未能触发任何导航路径时立即清理未送达意图，防止后续手动点击 Work Hub 误跳
+        clearPendingDchatTwinNav(g);
       }
-      if (workHubNavItem) {
+      if (!hasWebDomAccess && workHubNavItem) {
         navigateAndDismiss(() => handleSelectExternalNavItem(workHubNavItem), dismiss, layout);
         return;
       }
@@ -6778,6 +6840,7 @@ export function MultiRepoSidebar({
       hasWebDomAccess,
       layout,
       onOpenDchatTwin,
+      selectExternalNavItem,
       toast,
     ],
   );

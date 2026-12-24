@@ -3,6 +3,7 @@ import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { BotEntry } from "../../shared/bots-teams";
 import {
+  extractDchatUrgentDisplayRef,
   filterDchatTwinUrgentItems,
   filterTaskFlowModel,
   isPerSessionTaskFlowCard,
@@ -235,9 +236,14 @@ export function TaskFlowSidebar({
         : item.level === "L1"
           ? palette.warning
           : palette.accent;
-    const rightTag = item.linkedIssueIdentifier || item.level;
+    const refTag = extractDchatUrgentDisplayRef(item);
+    const rightTag = item.linkedIssueIdentifier || refTag;
     const kindLabel = item.kind === "approval" ? "审批" : "消息";
-    const metaLabel = isStale ? `${kindLabel} · 待刷新` : kindLabel;
+    const senderPart = item.senderName.trim();
+    const metaLabel = [kindLabel, senderPart, isStale ? "待刷新" : ""]
+      .filter(Boolean)
+      .join(" · ");
+    const a11ySuffix = [rightTag, senderPart].filter(Boolean).join(" ");
     return (
       <View
         key={`dchat-${item.id}`}
@@ -255,7 +261,7 @@ export function TaskFlowSidebar({
           <Pressable
             testID={`task-flow-dchat-urgent-${item.id}`}
             accessibilityRole="button"
-            accessibilityLabel={`DChat ${item.level} ${item.title}`}
+            accessibilityLabel={`DChat ${item.level} ${item.title}${a11ySuffix ? ` ${a11ySuffix}` : ""}`}
             onPress={() => onOpenDchatTwin?.(item.id)}
             style={({ pressed }) => [
               styles.dchatCardPress,
@@ -270,15 +276,17 @@ export function TaskFlowSidebar({
               >
                 {item.title}
               </Text>
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.cardRightTag,
-                  { color: item.linkedIssueIdentifier ? palette.accent : toneColor },
-                ]}
-              >
-                {rightTag}
-              </Text>
+              {rightTag ? (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.cardRightTag,
+                    { color: item.linkedIssueIdentifier ? palette.accent : palette.muted },
+                  ]}
+                >
+                  {rightTag}
+                </Text>
+              ) : null}
             </View>
             <View style={styles.dchatMetaRow}>
               <View

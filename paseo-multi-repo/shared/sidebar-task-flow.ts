@@ -1656,6 +1656,40 @@ export interface DchatTwinSidebarSummary {
   readonly urgentItems: readonly DchatTwinSummaryUrgentItem[];
 }
 
+/** D-Chat 数字分身条目 ID 最大长度与安全字符集（兼容 5 平台真实 ID，拦截控制字符/空白/引号/</>/\）。 */
+export const MAX_DCHAT_ITEM_ID_LENGTH = 256;
+export const SAFE_DCHAT_ITEM_ID_RE = /^[A-Za-z0-9._:/?=&+%@,-]{1,256}$/;
+
+/** 跨插件同 renderer 窗口直达 D-Chat 分身收件箱的一次性意图槽与事件名（10s TTL，消费即删）。 */
+export const DCHAT_TWIN_PENDING_NAV_KEY = "__paseoDchatTwinPendingNav" as const;
+export const DCHAT_TWIN_NAV_EVENT_NAME = "paseo:dchat-twin-nav" as const;
+export const DCHAT_TWIN_PENDING_NAV_TTL_MS = 10_000;
+
+export interface PendingDchatTwinNavIntent {
+  readonly track: "dchat";
+  readonly dchatItemId?: string;
+  readonly createdAt: number;
+}
+
+/**
+ * 从审批条目 ID 中安全提取用于卡片区分的单号/标识（绝不暴露原始路径、token 或 query）。
+ * 针对 Apollo `/conf/<a/b/c>/<configId>/publish/<publishId>` 优先取 configId，避免多条同 publishId 撞号。
+ */
+export function extractDchatUrgentDisplayRef(
+  item: Pick<DchatTwinSummaryUrgentItem, "id">,
+): string | null {
+  const id = item.id.trim();
+  if (!id.startsWith("approver:")) return null;
+  const apolloMatch = /^approver:apollo:\/conf\/\d+\/\d+\/\d+\/(\d+)(?:[/?:]|$)/.exec(id);
+  if (apolloMatch?.[1]) return `#${apolloMatch[1]}`;
+  const rdsMatch = /^approver:rds:[^:]+:[^:]+:(\d+)(?:[/?:]|$)/.exec(id);
+  if (rdsMatch?.[1]) return `#${rdsMatch[1]}`;
+  const platformNumMatch = /^approver:(?:oe_cr|odin_approve|odin_dc):(\d+)(?:[/?:]|$)/.exec(id);
+  if (platformNumMatch?.[1]) return `#${platformNumMatch[1]}`;
+  const tailNumMatch = /:(\d{3,12})$/.exec(id);
+  return tailNumMatch?.[1] ? `#${tailNumMatch[1]}` : null;
+}
+
 /**
  * 按任务流搜索关键词过滤 D-Chat 高优待拍板条目（空查询原样返回）。
  */
@@ -1671,6 +1705,7 @@ export function filterDchatTwinUrgentItems(
         item.title,
         item.senderName,
         item.linkedIssueIdentifier,
+        extractDchatUrgentDisplayRef(item) ?? undefined,
         item.level,
         item.kind,
         "dchat",
@@ -1681,7 +1716,7 @@ export function filterDchatTwinUrgentItems(
 }
 
 /**
- * 构造打开 Work Hub D-Chat 分身收件箱的标准屏幕参数。
+ * 构造打开 Work Hub D-Chat 分身收件箱的标准屏幕参数（严格校验 ID 安全字符集与长度）。
  */
 export function buildDchatTwinScreenParams(dchatItemId?: string): Record<string, string> {
   const params: Record<string, string> = {
@@ -1689,10 +1724,48 @@ export function buildDchatTwinScreenParams(dchatItemId?: string): Record<string,
     track: "dchat",
   };
   const cleanId = dchatItemId?.trim();
-  if (cleanId) {
+  if (cleanId && SAFE_DCHAT_ITEM_ID_RE.test(cleanId)) {
     params.dchatItemId = cleanId;
   }
   return params;
+}
+
+/**
+ * 写入跨插件一次性 D-Chat 跳转意图（仅限同 renderer 窗口的 globalThis 属性，消费即删）。
+ */
+export function writePendingDchatTwinNav(
+  hostGlobal: Record<string, unknown>,
+  dchatItemId?: string,
+  nowMs = Date.now(),
+): void {
+  const cleanId = dchatItemId?.trim();
+  const safeId = cleanId && SAFE_DCHAT_ITEM_ID_RE.test(cleanId) ? cleanId : undefined;
+  const intent: PendingDchatTwinNavIntent = {
+    track: "dchat",
+    ...(safeId ? { dchatItemId: safeId } : {}),
+    createdAt: nowMs,
+  };
+  hostGlobal[DCHAT_TWIN_PENDING_NAV_KEY] = intent;
+}
+
+/**
+ * 清除未送达的跨插件 D-Chat 跳转意图，防止后续手动打开 Work Hub 时误跳。
+ */
+export function clearPendingDchatTwinNav(hostGlobal: Record<string, unknown>): void {
+  delete hostGlobal[DCHAT_TWIN_PENDING_NAV_KEY];
+}
+
+/**
+ * 向同 renderer 窗口派发 D-Chat 直达意图事件（已挂载的 `melos-board` 可即时消费切轨）。
+ */
+export function dispatchDchatTwinNavEvent(hostGlobal: {
+  readonly dispatchEvent?: (event: unknown) => boolean;
+  readonly Event?: new (type: string) => unknown;
+}): void {
+  if (typeof hostGlobal.dispatchEvent !== "function" || typeof hostGlobal.Event !== "function") {
+    return;
+  }
+  hostGlobal.dispatchEvent(new hostGlobal.Event(DCHAT_TWIN_NAV_EVENT_NAME));
 }
 
 /**
