@@ -278,8 +278,15 @@ function openCodeFields(config: ConfigRecord): ProviderFields { // OpenCode 与 
         const m = rawModel as ConfigRecord;
         const limit = record(m.limit);
         const mods = record(m.modalities);
-        const caps: Record<string, unknown> = {}; // 仅采纳明确布尔与模态列表，绝不映射 attachment
+        const caps: Record<string, unknown> = {}; // 仅采纳明确布尔、实际变体与模态列表，绝不映射 attachment
         if (typeof m.reasoning === "boolean") caps.reasoning = m.reasoning;
+        const variants = record(m.variants);
+        if (Object.keys(variants).length > 0) { // Magpie/OpenCode variants 是 reasoningEffort 的来源；空 variants 不可推断为不支持推理
+          caps.reasoningEfforts = Object.entries(variants).flatMap(([level, config]) => {
+            const effort = record(config).reasoningEffort;
+            return typeof effort === "string" && effort === level ? [level] : [];
+          });
+        }
         if (typeof m.tool_call === "boolean") caps.toolCalling = m.tool_call;
         if (Array.isArray(mods.input)) caps.inputModalities = mods.input;
         if (Array.isArray(mods.output)) caps.outputModalities = mods.output;
@@ -354,8 +361,15 @@ export const piProviderReader = textReader("pi", "Pi", "models.json", (ctx) => [
           const m = item as ConfigRecord;
           const modelId = str(m.id);
           if (!modelId) return [];
-          const caps: Record<string, unknown> = {}; // Pi 仅显式声明 reasoning 与 input 模态
+          const caps: Record<string, unknown> = {}; // Pi 显式声明 reasoning、实际档位映射与 input 模态
           if (typeof m.reasoning === "boolean") caps.reasoning = m.reasoning;
+          const levels = record(m.thinkingLevelMap);
+          if (Object.keys(levels).length > 0) {
+            caps.reasoningEfforts = Object.entries(levels).flatMap(([level, effort]) => {
+              if (level === "off") return effort === "none" ? ["none"] : [];
+              return typeof effort === "string" && effort === level ? [level] : [];
+            });
+          }
           if (Array.isArray(m.input)) caps.inputModalities = m.input;
           return [{
             id: modelId,

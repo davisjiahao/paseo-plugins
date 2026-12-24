@@ -266,7 +266,7 @@ test("TC-PCC-pcc-002 · 六目标全维度接管读回、阶段序与 6/6 按源
     assert.equal(piModels.providers.pcc.baseUrl, "http://127.0.0.1:3461/v1");
     assert.equal(piModels.providers.pcc.authHeader, true);
     assert.equal(piSettings.defaultProvider, "pcc");
-    assert.equal(piSettings.defaultModel, "pcc/group/normal");
+    assert.equal(piSettings.defaultModel, "group/normal"); // Pi 的 defaultModel 为裸 ID，defaultProvider=pcc 提供命名空间
     assert.deepEqual(piSettings.fallback, ["pcc/group/complex", "openai/gpt-5"]);
     assert.equal(piMcp.mcpServers.pcc.url, "http://127.0.0.1:3461/mcp/pi");
     assert.equal(piMcp.mcpServers.magpie, undefined);

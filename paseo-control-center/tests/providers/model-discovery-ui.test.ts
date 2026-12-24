@@ -199,6 +199,7 @@ describe("PQS-02 · Providers 前端模型发现、元数据保存与旧回包�
       maxOutputTokensText: "16384",
       imageInput: undefined,
       reasoning: undefined,
+      reasoningEffortsText: "",
       toolCalling: undefined,
     };
     const invalidRes = applyManualModelMetadataToDraft(draft, invalidInput);
@@ -224,6 +225,7 @@ describe("PQS-02 · Providers 前端模型发现、元数据保存与旧回包�
         maxInputTokensText: "100000",
         maxOutputTokensText: "16384",
         reasoning: true,
+        reasoningEffortsText: "low, high, xhigh",
         toolCalling: false,
       },
     );
@@ -245,7 +247,7 @@ describe("PQS-02 · Providers 前端模型发现、元数据保存与旧回包�
             contextWindow: 128000,
             maxInputTokens: 100000,
             maxOutputTokens: 16384,
-            capabilities: { reasoning: true, toolCalling: false },
+            capabilities: { reasoning: true, reasoningEfforts: ["low", "high", "xhigh"], toolCalling: false },
           },
         ]);
       }

@@ -80,7 +80,8 @@ export class FileConfigStore implements ConfigStore { // 基于本地 config.jso
   private readonly paths: PathResolver; // 路径解析器
   private readonly fsOptions: AtomicFsOptions; // 原子写与沙箱接缝选项
   private doc: ConfigDocument; // 内存热缓存文档
-  private writeQueue: Promise<void> = Promise.resolve(); // 写操作串行队列防竞态覆写
+  private loaded = false; // 标记是否已完成首次磁盘加载，防止未加载前 update() 用空默认文档覆写已有 config.json
+  private writeQueue: Promise<void> = Promise.resolve(); // 读写串行队列防 load/update 竞态覆写
 
   constructor(options: FileConfigStoreOptions) { // 初始化内存默认态（不触发任何磁盘写入）
     this.paths = options.paths; // 保存路径解析器
@@ -96,16 +97,17 @@ export class FileConfigStore implements ConfigStore { // 基于本地 config.jso
     }; // 初始化内存默认配置
   }
 
-  async load(): Promise<void> { // 启动只读加载 config.json（不存在时保留默认内存态，绝不静默写盘）
+  private async loadFromDisk(): Promise<void> { // 内部只读加载实现（需在 writeQueue 串行区内调用）
     const configPath = this.paths.configPath(); // 获取 config.json 路径
     let raw: string; // 暂存磁盘文本
     try {
       raw = await fs.readFile(configPath, "utf8"); // 读取磁盘配置
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") { // 首次启动无配置文件属正常态
+        this.loaded = true; // 确认磁盘无旧配置，允许后续 update() 基于默认态落盘
         return; // 保持默认内存态且零写入
       }
-      throw err; // 其余读取错误上抛
+      throw err; // 其余读取错误上抛（保持 loaded=false，禁止覆盖不可读文件）
     }
     const parsed = JSON.parse(raw) as Partial<ConfigDocument>; // 解析持久化 JSON
     const defaults = createDefaultSections(); // 准备缺失分区兜底
@@ -123,6 +125,16 @@ export class FileConfigStore implements ConfigStore { // 基于本地 config.jso
         runtime: parsed.sections?.runtime ?? defaults.runtime,
       },
     }; // 合并恢复各分区热缓存
+    this.loaded = true; // 标记已完成首次磁盘水合
+  }
+
+  async load(): Promise<void> { // 启动只读加载 config.json（不存在时保留默认内存态，绝不静默写盘）
+    const promise = this.writeQueue.then(() => this.loadFromDisk(), () => this.loadFromDisk()); // 与写队列串行，避免 load/update 竞态
+    this.writeQueue = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return promise;
   }
 
   read<T>(section: ConfigSection): T { // 从内存热缓存读取分区快照（0 磁盘 I/O）
@@ -131,6 +143,9 @@ export class FileConfigStore implements ConfigStore { // 基于本地 config.jso
 
   async update<T>(section: ConfigSection, mutator: (prev: T) => T, companion?: CompanionConfigUpdate): Promise<{ configVersion: number; value: T }> { // 串行更新分区并原子落盘
     const run = async (): Promise<{ configVersion: number; value: T }> => {
+      if (!this.loaded) { // 防御底线：任何模块在 load() 前触发写盘时，必先水合磁盘既有 config.json，杜绝空壳覆写
+        await this.loadFromDisk();
+      }
       const prevCopy = structuredClone(this.doc.sections[section]) as T; // 复制当前分区作为输入
       const nextValue = mutator(prevCopy); // 执行业务更新函数
       const companionSection = companion && { // 在原子提交前从最新配置计算配套分区

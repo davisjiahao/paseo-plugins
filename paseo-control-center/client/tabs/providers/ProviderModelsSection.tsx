@@ -490,6 +490,23 @@ export function ProviderModelsSection({
             </View>
           </View>
 
+          <Text style={[styles.hintTag, { color: theme.colors.foregroundMuted }]}>实际推理档位（可选，逗号分隔）</Text>
+          <TextInput
+            testID="pcc-manual-reasoning-efforts-input"
+            value={manualDraft.reasoningEffortsText}
+            onChangeText={(text) => onChangeManualDraft({ ...manualDraft, reasoningEffortsText: text })}
+            placeholder="未知；例如 low, medium, high, xhigh"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.compactInput,
+              {
+                borderColor: derived.borderSubtle,
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface0,
+              },
+            ]}
+          />
+
           <View style={styles.actionRow}>
             <Pressable
               testID="pcc-manual-cap-imageInput"

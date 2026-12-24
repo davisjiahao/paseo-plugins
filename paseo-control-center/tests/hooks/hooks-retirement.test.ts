@@ -775,7 +775,7 @@ test("TC-PCC-pcc-024 · Magpie 退场 5 条件、4 阻断反例、M2→M4 动态
     const piSettingsOrig = await fs.readFile(sandbox.paths.piSettingsPath(), "utf8");
     await fs.writeFile(
       sandbox.paths.piSettingsPath(),
-      JSON.stringify({ defaultProvider: "pcc", defaultModel: "pcc/group/normal", fallback: ["magpie/group/complex"] }),
+      JSON.stringify({ defaultProvider: "pcc", defaultModel: "group/normal", fallback: ["magpie/group/complex"] }),
       "utf8",
     );
     const afterPiFallback = await sandbox.host.invokeRpc<Record<string, never>, RetirementStatusOutput>(

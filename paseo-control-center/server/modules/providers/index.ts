@@ -2,6 +2,7 @@ import type { ModuleContext, ServerModuleRegistrar } from "../../core/module-con
 import { OAuthService, ProvidersStore } from "./oauth/service"; // 引入热缓存存储与三厂商 OAuth 服务
 import { ProviderQuotaService } from "./quota"; // 引入脱敏剩余额度与余额查询服务
 import { ProvidersGateway } from "./router/gateway"; // 引入四协议 Canonical IR 网关
+import { MagpieModelSync } from "./magpie-model-sync"; // 监听 Magpie 本地目录并同步真实模型能力与档位
 import { registerProvidersRpcHandlers } from "./rpc"; // 引入 11 条管理面 RPC 注册器
 import type { ProvidersModuleOptions } from "./types"; // 引入可选测试接缝配置
 
@@ -32,6 +33,7 @@ export function createProvidersModuleRegistrar( // 构造带可控测试接缝�
     const gateway = new ProvidersGateway(ctx, store, oauth, options); // 初始化四协议网关
     gateway.registerRoutes(); // 挂载 /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/embeddings, /v1beta/models, /v1/models
     registerProvidersRpcHandlers(ctx, store, oauth, options, gateway, quota); // 注册全部 pcc.providers.* 与 pcc.oauth.* RPC（含 get_quotas 与 gateway_events）
+    new MagpieModelSync(ctx, store).start(); // 后台只读监听 Magpie 状态；失败保留 PCC 最后有效元数据
     onReady?.({ store, oauth, gateway, quota }); // 回传测试观测句柄
   };
 }

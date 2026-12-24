@@ -1,6 +1,7 @@
 import crypto from "node:crypto"; // 引入常量时间 Token 校验所需哈希与 timingSafeEqual
 import fs from "node:fs/promises"; // 引入只读文件读取 API
 import { isMagpieUrl } from "../../../shared/magpie-detect"; // 引入本机 Magpie 3425 端点判定
+import type { ProviderModelMetadata } from "../../../shared/rpc"; // 引入逐模型元数据契约类型，用于目录快照透传上下文/推理能力
 import type {
   DimensionStatus,
   FileVersionAnchor,
@@ -38,6 +39,7 @@ export interface ProvidersCatalogGroupEntry { // 改动原因：定义供适配�
   groupId: string; // 路由组 ID
   name: string; // 路由组名称
   modelAlias: string; // 对外统一模型别名
+  members?: Array<{ accountId: string; upstreamModel: string }>; // 组成员用于推导跨账号能力交集；旧快照缺省视为未知而非空组
 }
 
 export interface ProvidersCatalogAccountEntry { // 改动原因：定义供适配器与计划指纹共用的启用账号模型只读摘要；影响范围：adapters/types.ts
@@ -45,6 +47,7 @@ export interface ProvidersCatalogAccountEntry { // 改动原因：定义供适�
   label: string; // 账号名称
   protocol: string; // 上游协议
   models: string[]; // 声明支持的模型 ID 列表
+  modelMetadata?: ProviderModelMetadata[]; // 可选逐模型元数据（上下文窗口、最大输出、推理/图像能力）
 }
 
 export interface ProvidersCatalogSnapshot { // 改动原因：定义接管与预览共享的只读 PCC 启用目录快照；影响范围：adapters/types.ts、takeover-tx.ts
@@ -68,29 +71,90 @@ export interface TakeoverWriteContext { // 预览与落盘接管共享的上下�
 export interface CatalogModelEntry { // 改动原因：统一输出至客户端可选列表的 PCC 启用模型条目；影响范围：adapters/types.ts、claude.ts、pi.ts
   id: string; // 模型 ID 或路由组别名
   name: string; // 展示名称
+  modelMetadata?: ProviderModelMetadata; // 跨启用账号合并后的模型元数据（字段均取首个非空值）
 }
 
 export interface CatalogMappingIndex { // 改动原因：收口目录查询索引，消除 claude/pi/opencode 间重复目录匹配逻辑；影响范围：adapters/types.ts
   hasCatalog: boolean; // 是否已注入真实启用目录（false 仅限未注入的离线测试）
   validTargets: Set<string>; // 允许直接映射为 pcc/<target> 的目标集合
   models: CatalogModelEntry[]; // 供 pcc.models 与 modelPicker 同步的去重启用模型清单
+  orphanedMetadataModelIds: string[]; // 元数据未匹配账号声明模型的 ID，供预览告警而非静默串用同名模型能力
+}
+
+// 过滤对象中 undefined 字段，避免展开时覆盖先前账号已提供的有效元数据值
+function definedFields<T extends object>(obj: T): Partial<T> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
 }
 
 export function buildCatalogMappingIndex(ctx?: Pick<TakeoverWriteContext, "getProvidersCatalog">): CatalogMappingIndex { // 改动原因：从冻结目录快照提取唯一去重映射集与展示模型清单；影响范围：adapters/types.ts
   if (!ctx?.getProvidersCatalog) {
-    return { hasCatalog: false, validTargets: new Set<string>(), models: [] }; // 未注入目录时标记为受控无目录回退模式
+    return { hasCatalog: false, validTargets: new Set<string>(), models: [], orphanedMetadataModelIds: [] }; // 未注入目录时标记为受控无目录回退模式
   }
   const catalog = ctx.getProvidersCatalog(); // 读取当前冻结的只读 PCC 启用目录
   const validTargets = new Set<string>(); // 记录全部合法目标标识（路由组 alias/name + 启用账号声明模型）
   const models: CatalogModelEntry[] = []; // 收集去重后的可选模型条目
   const seenModelIds = new Set<string>(); // 保证输出模型 ID 唯一
+  // 预聚合全部启用账号的 modelMetadata：同一模型在多个账号出现时字段级互补（首个非空值优先）
+  const metadataByModelId = new Map<string, ProviderModelMetadata>();
+  const accountById = new Map(catalog.accounts.map((account) => [account.accountId, account]));
+  const orphanedMetadataModelIds: string[] = [];
+  for (const account of catalog.accounts) { // 遍历启用账号收集逐模型元数据
+    const declaredModels = new Set(account.models);
+    for (const meta of account.modelMetadata ?? []) { // 仅处理有明确模型 ID 的元数据项
+      if (!meta || typeof meta.id !== "string" || !meta.id) continue; // 跳过非法空 ID
+      if (!declaredModels.has(meta.id)) { // 元数据必须与同账号已启用模型匹配，禁止借用其他账号同名模型能力
+        orphanedMetadataModelIds.push(meta.id);
+        continue;
+      }
+      const prev = metadataByModelId.get(meta.id);
+      const merged: ProviderModelMetadata = { ...definedFields(meta), ...prev, id: meta.id }; // 首个已提供非空字段优先，后续账号仅补缺
+      const prevCaps = prev?.capabilities;
+      if (prevCaps || meta.capabilities) { // capabilities 子字段也需跨账号互补合并（同样首个非空优先）
+        merged.capabilities = { ...definedFields(meta.capabilities ?? {}), ...prevCaps };
+      }
+      metadataByModelId.set(meta.id, merged); // 写回合并结果
+    }
+  }
+  const pushModel = (id: string, name: string): void => {
+    const meta = metadataByModelId.get(id); // 查找合并后的元数据
+    models.push(meta ? { id, name, modelMetadata: meta } : { id, name }); // 同步到客户端模型列表
+  };
 
   for (const group of catalog.groups) { // 优先登记启用路由组
     if (group.modelAlias) {
       validTargets.add(group.modelAlias); // 路由组别名可直接路由
       if (!seenModelIds.has(group.modelAlias)) {
         seenModelIds.add(group.modelAlias);
-        models.push({ id: group.modelAlias, name: group.name || group.modelAlias }); // 同步到客户端模型列表
+        // 路由组按全部成员求能力交集；任一成员显式不支持推理/图像/工具时不得开放给组
+        const memberMetas = group.members?.map((member) => {
+          const account = accountById.get(member.accountId);
+          return account?.models.includes(member.upstreamModel)
+            ? account.modelMetadata?.find((meta) => meta.id === member.upstreamModel)
+            : undefined;
+        });
+        if (!memberMetas || memberMetas.length === 0) { // 旧快照无成员信息时全部能力未知，不能由空数组 every() 推出 true
+          pushModel(group.modelAlias, group.name || group.modelAlias);
+          continue;
+        }
+        const groupMeta: ProviderModelMetadata = { id: group.modelAlias };
+        const caps: NonNullable<ProviderModelMetadata["capabilities"]> = {};
+        const contextValues = memberMetas.map((meta) => meta?.contextWindow ?? meta?.maxInputTokens).filter(isPositiveInt);
+        const outputValues = memberMetas.map((meta) => meta?.maxOutputTokens).filter(isPositiveInt);
+        if (contextValues.length > 0) groupMeta.contextWindow = Math.min(...contextValues);
+        if (outputValues.length > 0) groupMeta.maxOutputTokens = Math.min(...outputValues);
+        for (const key of ["imageInput", "reasoning", "toolCalling"] as const) {
+          const values = memberMetas.map((meta) => meta?.capabilities?.[key]);
+          if (values.some((value) => value === false)) caps[key] = false;
+          else if (values.every((value) => value === true)) caps[key] = true;
+        }
+        const knownEfforts = memberMetas.map((meta) => meta?.capabilities?.reasoningEfforts).filter((value) => value !== undefined);
+        if (knownEfforts.length > 0) {
+          const efforts = [...new Set(knownEfforts.flat())].filter((effort) => knownEfforts.every((levels) => levels.includes(effort)));
+          caps.reasoningEfforts = efforts;
+          if (caps.reasoning !== false && efforts.length === 0) caps.reasoning = false;
+        }
+        if (Object.keys(caps).length > 0) groupMeta.capabilities = caps;
+        models.push(Object.keys(groupMeta).length > 1 || groupMeta.capabilities ? { id: group.modelAlias, name: group.name || group.modelAlias, modelMetadata: groupMeta } : { id: group.modelAlias, name: group.name || group.modelAlias });
       }
     }
     if (group.name) {
@@ -104,12 +168,209 @@ export function buildCatalogMappingIndex(ctx?: Pick<TakeoverWriteContext, "getPr
       validTargets.add(modelId); // 账号声明模型可直接路由
       if (!seenModelIds.has(modelId)) {
         seenModelIds.add(modelId);
-        models.push({ id: modelId, name: modelId }); // 同步到客户端模型列表
+        pushModel(modelId, modelId);
       }
     }
   }
 
-  return { hasCatalog: true, validTargets, models }; // 返回完整只读目录索引
+  return { hasCatalog: true, validTargets, models, orphanedMetadataModelIds: [...new Set(orphanedMetadataModelIds)] }; // 返回完整只读目录索引
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function indexPrevModelsById(prevModels: unknown): Map<string, Record<string, unknown>> {
+  const map = new Map<string, Record<string, unknown>>(); // 按模型 ID 索引旧配置，仅在缺少新元数据时继承已有数值
+  if (!Array.isArray(prevModels)) return map; // 非数组直接返回空索引
+  for (const item of prevModels) { // 仅接受含非空字符串 id 的对象项
+    if (item && typeof item === "object" && !Array.isArray(item) && typeof (item as Record<string, unknown>).id === "string") {
+      map.set((item as Record<string, unknown>).id as string, item as Record<string, unknown>);
+    }
+  }
+  return map;
+}
+
+function resolveCatalogReasoning(
+  meta: ProviderModelMetadata | undefined,
+  prevReasoning: unknown,
+): boolean {
+  // 推理开关与实际档位分开：未知不能默认开启，OpenCode 缺 variants 时还会自动派生 low/medium/high。
+  if (meta?.capabilities?.reasoning === false) return false; // 用户在 PCC 手动关闭推理
+  if (meta?.capabilities?.reasoningEfforts && meta.capabilities.reasoningEfforts.length === 0) return false; // 明确无可选档位时不可伪造变体
+  if (meta?.capabilities?.reasoning === true) return true; // 用户在 PCC 显式开启推理
+  if (meta?.capabilities?.reasoningEfforts && meta.capabilities.reasoningEfforts.length > 0) return true; // 有实际档位即为推理模型
+  if (typeof prevReasoning === "boolean") return prevReasoning; // 无显式声明时沿用已有配置中的布尔值
+  return false; // 未声明能力时保持关闭，不能凭协议猜测模型支持推理
+}
+
+function resolveCatalogInputModalities(
+  meta: ProviderModelMetadata | undefined,
+  fallback?: unknown,
+): string[] | undefined {
+  const raw = meta?.capabilities?.inputModalities; // PCC 声明的输入模态列表
+  if (Array.isArray(raw)) {
+    if (raw.includes("image")) return ["text", "image"];
+    if (raw.includes("text")) return ["text"];
+    return undefined; // 仅音频/视频/PDF 不可伪造为文本或图像聊天模型
+  }
+  if (meta?.capabilities?.imageInput === true) return ["text", "image"]; // 显式支持图片输入
+  if (meta?.capabilities?.imageInput === false) return ["text"]; // 显式不支持图片输入
+  if (Array.isArray(fallback) && fallback.every((m) => m === "text" || m === "image") && fallback.includes("text")) {
+    return [...fallback]; // 沿用旧配置合法模态
+  }
+  return undefined; // 未声明时不伪造模态字段
+}
+
+const CATALOG_EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const PI_EFFORT_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function resolveCatalogEfforts(meta: ProviderModelMetadata | undefined, prev: Record<string, unknown> | undefined): string[] {
+  if (meta?.capabilities?.reasoningEfforts) {
+    return CATALOG_EFFORT_ORDER.filter((level) => meta.capabilities?.reasoningEfforts?.includes(level)); // 统一由弱到强，不能沿用乱序上游数组
+  }
+  const prevVariants = prev?.variants;
+  if (prevVariants && typeof prevVariants === "object" && !Array.isArray(prevVariants)) {
+    return CATALOG_EFFORT_ORDER.filter((level) => {
+      const variant = (prevVariants as Record<string, unknown>)[level];
+      return Boolean(variant) && typeof variant === "object" && !Array.isArray(variant)
+        && (variant as Record<string, unknown>).reasoningEffort === level;
+    });
+  }
+  const prevLevels = prev?.thinkingLevelMap;
+  if (prevLevels && typeof prevLevels === "object" && !Array.isArray(prevLevels)) {
+    return CATALOG_EFFORT_ORDER.filter((level) => {
+      const piLevel = level === "none" ? "off" : level;
+      return (prevLevels as Record<string, unknown>)[piLevel] === level;
+    });
+  }
+  return [];
+}
+
+function capOutputToContext(context: number | undefined, output: number | undefined): number | undefined {
+  return context !== undefined && output !== undefined ? Math.min(context, output) : output; // 与 Magpie OutputWithin 一致，非法 output>window 不能原样下发
+}
+
+export function buildPiCatalogModels( // 改动原因：将 PCC 目录元数据映射为 Pi models.json 字段（reasoning/contextWindow/maxTokens/thinkingLevelMap），替代原先只写 id/name 的实现
+  models: CatalogModelEntry[],
+  prevModels: unknown,
+): Array<Record<string, unknown>> {
+  const prevById = indexPrevModelsById(prevModels); // 旧模型索引，用于继承已有上下文/输出上限与名称
+  return models.map((m) => {
+    const meta = m.modelMetadata; // 合并后的模型元数据
+    const prev = prevById.get(m.id); // 同名旧模型条目
+    const ctx = isPositiveInt(meta?.contextWindow)
+      ? meta.contextWindow
+      : isPositiveInt(meta?.maxInputTokens)
+        ? meta.maxInputTokens
+        : isPositiveInt(prev?.contextWindow)
+          ? prev.contextWindow
+          : undefined;
+    const out = isPositiveInt(meta?.maxOutputTokens)
+      ? meta.maxOutputTokens
+      : isPositiveInt(prev?.maxTokens)
+        ? prev.maxTokens
+        : undefined;
+    const reasoning = resolveCatalogReasoning(meta, prev?.reasoning); // 解析推理能力布尔值
+    const input = resolveCatalogInputModalities(meta, prev?.input); // 解析文本/图像输入模态
+    const efforts = resolveCatalogEfforts(meta, prev);
+    const thinkingLevelMap = reasoning && efforts.length > 0
+      ? Object.fromEntries(PI_EFFORT_ORDER.map((level) => {
+          const effort = level === "off" ? "none" : level;
+          return [level, efforts.includes(effort) ? effort : null]; // 缺档必须显式 null，Pi 对省略档位会默认开放
+        }))
+      : undefined;
+    const prevCompat =
+      prev?.compat && typeof prev.compat === "object" && !Array.isArray(prev.compat)
+        ? (prev.compat as Record<string, unknown>)
+        : undefined;
+    return {
+      ...prev, // 保留用户在同一 PCC 模型条目上自定义的 api/baseUrl/cost/promptCache/headers 等字段
+      ...(ctx !== undefined ? { contextWindow: ctx } : {}), // 仅在有真实/既有值时写出，避免伪造错误窗口
+      ...(capOutputToContext(ctx, out) !== undefined ? { maxTokens: capOutputToContext(ctx, out) } : {}),
+      id: m.id,
+      name: meta?.displayName || (typeof prev?.name === "string" && prev.name ? prev.name : m.name),
+      input, // undefined 在 JSON 序列化时移除旧伪造模态；有真实声明时覆盖为最新能力
+      reasoning,
+      thinkingLevelMap, // 未知或无档位时清理旧映射，不能留下先前同步产生的非法 xhigh
+      compat: { ...prevCompat, supportsReasoningEffort: reasoning && efforts.length > 0 },
+    };
+  });
+}
+
+export function reseatStalePccModelRef(
+  value: unknown,
+  mapping: CatalogMappingIndex,
+  warnings: string[],
+  redactor: Redactor,
+): unknown {
+  if (typeof value !== "string" || !value.startsWith("pcc/")) return value;
+  const match = /^(pcc\/[^:]+)(?::(?:off|minimal|low|medium|high|xhigh|max))?$/.exec(value);
+  if (!match || !mapping.hasCatalog || mapping.validTargets.has(match[1]!.slice(4))) return value;
+  const replacement = mapping.validTargets.has("group/normal") ? "group/normal" : mapping.models[0]?.id;
+  if (!replacement) {
+    warnings.push(`已下线模型 ${redactor.redactString(value)} 暂无可用替代，请重新选择模型`);
+    return value; // 空目录不猜测替代目标，显式告警由用户处理
+  }
+  const suffix = value.slice(match[1]!.length);
+  warnings.push(`已将下线模型 ${redactor.redactString(value)} 重绑到 pcc/${replacement}${suffix}`);
+  return `pcc/${replacement}${suffix}`;
+}
+
+export function buildOpenCodeCatalogModels( // 改动原因：同步 PCC 启用目录到 OpenCode provider.pcc.models，写出 limit/context/output、reasoning 与显式 variants
+  models: CatalogModelEntry[],
+  prevModels: unknown,
+): Record<string, Record<string, unknown>> {
+  const prevMap: Record<string, Record<string, unknown>> =
+    prevModels && typeof prevModels === "object" && !Array.isArray(prevModels)
+      ? (prevModels as Record<string, Record<string, unknown>>)
+      : {};
+  const next: Record<string, Record<string, unknown>> = {}; // 目标 models map（仅保留当前 PCC 启用模型）
+  for (const m of models) {
+    const meta = m.modelMetadata; // 合并后的模型元数据
+    const prev = prevMap[m.id]; // 同名旧模型配置（兼容继承手写值）
+    const prevLimit =
+      prev?.limit && typeof prev.limit === "object" && !Array.isArray(prev.limit)
+        ? (prev.limit as Record<string, unknown>)
+        : {};
+    const ctx = isPositiveInt(meta?.contextWindow)
+      ? meta.contextWindow
+      : isPositiveInt(meta?.maxInputTokens)
+        ? meta.maxInputTokens
+        : isPositiveInt(prevLimit.context)
+          ? prevLimit.context
+          : undefined;
+    const out = isPositiveInt(meta?.maxOutputTokens)
+      ? meta.maxOutputTokens
+      : isPositiveInt(prevLimit.output)
+        ? prevLimit.output
+        : undefined;
+    const reasoning = resolveCatalogReasoning(meta, prev?.reasoning); // 解析推理能力
+    const prevModalities = prev?.modalities && typeof prev.modalities === "object" && !Array.isArray(prev.modalities)
+      ? prev.modalities as Record<string, unknown>
+      : undefined;
+    const modalitiesInput = resolveCatalogInputModalities(meta, prevModalities?.input);
+    const modalitiesOutput = meta?.capabilities?.outputModalities ?? (Array.isArray(prevModalities?.output) ? prevModalities.output : undefined);
+    const limit: Record<string, number> = {
+      ...(ctx !== undefined ? { context: ctx } : {}),
+      ...(capOutputToContext(ctx, out) !== undefined ? { output: capOutputToContext(ctx, out) } : {}),
+    };
+    const efforts = resolveCatalogEfforts(meta, prev);
+    const hasImageInput = modalitiesInput?.includes("image") === true;
+    next[m.id] = {
+      ...prev, // 保留同一 PCC 模型的用户自定义选项，不被目录同步静默重置
+      ...(Object.keys(limit).length > 0 ? { limit } : {}),
+      name: meta?.displayName || (typeof prev?.name === "string" && prev.name ? prev.name : m.name),
+      reasoning, // 保留 reasoning 布尔兼容字段
+      variants: Object.fromEntries(efforts.map((effort) => [effort, { reasoningEffort: effort }])), // 实际档位弱到强；{} 防止 OpenCode 2 自动补档
+      tool_call: meta?.capabilities?.toolCalling ?? (typeof prev?.tool_call === "boolean" ? prev.tool_call : true),
+      modalities: modalitiesInput || modalitiesOutput
+        ? { input: modalitiesInput, output: modalitiesOutput }
+        : undefined, // 无可靠声明时移除先前同步伪造的 modalities
+      attachment: hasImageInput ? true : undefined,
+    };
+  }
+  return next;
 }
 
 export function rewriteMagpieRefWithCatalog( // 改动原因：统一按启用目录改写 magpie/* 引用并在无映射/停用时原样保留并产生告警（含可选脱敏）；影响范围：adapters/types.ts、pi.ts、opencode.ts

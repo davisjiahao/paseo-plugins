@@ -757,6 +757,7 @@ export function ProvidersTab({
         maxOutputTokensText: existing?.maxOutputTokens !== undefined ? String(existing.maxOutputTokens) : "",
         imageInput: existing?.capabilities?.imageInput,
         reasoning: existing?.capabilities?.reasoning,
+        reasoningEffortsText: existing?.capabilities?.reasoningEfforts?.join(", ") ?? "",
         toolCalling: existing?.capabilities?.toolCalling,
         inputModalities: existing?.capabilities?.inputModalities,
         outputModalities: existing?.capabilities?.outputModalities,

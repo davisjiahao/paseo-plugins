@@ -10,7 +10,8 @@ import type { PathResolver } from "../paths"; // 引入可注入路径解析器
 import {
   aggregateTargetStatus,
   anchorsFromPreloaded,
-  buildCatalogMappingIndex, // 改动原因：接入同源启用目录索引以按真实映射迁移或保留（T02b-1）；业务背景：OpenCode 适配器增强；影响范围：opencode.ts
+  buildCatalogMappingIndex,
+  buildOpenCodeCatalogModels, // 改动原因：接入同源启用目录索引以按真实映射迁移或保留（T02b-1）；业务背景：OpenCode 适配器增强；影响范围：opencode.ts
   buildPreviewFileDiff, // 改动原因：接入有界结构化预览 Diff 构建器（T02b-1）；业务背景：满足 TC-006.3；影响范围：opencode.ts
   clonePlainObject,
   collectAnchors,
@@ -21,6 +22,7 @@ import {
   readJsonObjectSafe,
   resolveTokenFromConfigValue,
   rewriteMagpieRefWithCatalog, // 改动原因：按启用目录改写或保留 magpie/* 引用并收集告警（T02b-1）；业务背景：OpenCode 适配器增强；影响范围：opencode.ts
+  reseatStalePccModelRef, // 目录更新后重绑已下线的 pcc/* 顶层与 Agent 模型引用
   verifyGatewayBearerToken,
   writeManagedTargetFile,
   type ClientAdapter,
@@ -30,10 +32,13 @@ import {
 
 // 改动原因：实现 OpenCode (1.19.6) 单文件双维度适配器（~/.config/opencode/opencode.json）；业务背景：按 03 §2.5 写入 provider.pcc.options + 顶层/agents.*.model 与 mcp.pcc，优先使用 {env:PASEO_CC_GATEWAY_TOKEN} 语法（TC-001..002）；影响范围：server/core/adapters/
 
-function collectOpenCodeModelMagpieRefs(data: Record<string, unknown>, filePath: string): MagpieReference[] { // 扫描顶层 model 与 agents.*.model（兼容 agent.*）中的 magpie/* 引用
+function collectOpenCodeModelMagpieRefs(data: Record<string, unknown>, filePath: string): MagpieReference[] { // 扫描顶层 model/small_model 与 agents.*.model（兼容 agent.*）中的 magpie/* 引用
   const refs: MagpieReference[] = [];
-  if (typeof data.model === "string" && isMagpieModelRef(data.model)) {
-    refs.push({ dimension: "providers", filePath, location: "model", value: data.model });
+  for (const key of ["model", "small_model"] as const) {
+    const value = data[key];
+    if (typeof value === "string" && isMagpieModelRef(value)) {
+      refs.push({ dimension: "providers", filePath, location: key, value });
+    }
   }
   for (const containerKey of ["agents", "agent"] as const) { // 同时兼容 agents 与 agent 键名
     const container = data[containerKey];
@@ -82,7 +87,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
   ): { nextConfig: Record<string, unknown>; warnings: string[] } { // 仅修改选中维度，确保单维接管不改动另一维度
     const next = clonePlainObject(existing);
     const mapping = buildCatalogMappingIndex(ctx); // 读取与计划指纹同源的 PCC 启用目录索引
-    const warnings: string[] = []; // 收集因无映射或组停用而原样保留旧引用的告警
+    const warnings: string[] = mapping.orphanedMetadataModelIds.map((id) => `已忽略未在所属账号启用模型中的元数据: ${ctx.redactor.redactString(id)}`);
     let hasUnmigratedMagpie = false; // 标记是否仍存在未迁移的 magpie/* 引用
 
     if (dims.includes("providers")) { // 1) 接管 providers：provider.pcc.options + 顶层 model + agents.*.model
@@ -95,6 +100,7 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
         providerMap.pcc && typeof providerMap.pcc === "object" && !Array.isArray(providerMap.pcc)
           ? { ...(providerMap.pcc as Record<string, unknown>) }
           : {};
+      const prevModels = prevPcc.models;
       const prevOptions =
         prevPcc.options && typeof prevPcc.options === "object" && !Array.isArray(prevPcc.options)
           ? { ...(prevPcc.options as Record<string, unknown>) }
@@ -107,6 +113,12 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
           baseURL: `http://127.0.0.1:${ctx.activePort}/v1`,
           apiKey: ctx.useEnvRef ? `{env:${ctx.envVarName}}` : ctx.gatewayToken,
         },
+        // 同源同步启用目录到 provider.pcc.models（空目录输出 {}，清理由 PCC 下线的旧模型）；未注入目录时保留原 models 表
+        ...(mapping.hasCatalog
+          ? { models: buildOpenCodeCatalogModels(mapping.models, prevModels) }
+          : prevModels !== undefined
+            ? { models: prevModels }
+            : {}),
       };
 
       // 仅改写 magpie/* 顶层活动 model；非 magpie 用户自定义模型原样保留，空目录不伪造 group/normal
@@ -121,6 +133,14 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
       } else if (mapping.models.length > 0) { // 目录非空时绑定首个可用启用模型
         next.model = `pcc/${mapping.models[0]!.id}`; // 绑定首个启用模型
       }
+      next.model = reseatStalePccModelRef(next.model, mapping, warnings, ctx.redactor); // 当前默认模型已下线时跟随目录重绑
+
+      if (typeof next.small_model === "string") { // OpenCode 小模型是独立生效指针，迁移与下线处理不得遗漏
+        next.small_model = isMagpieModelRef(next.small_model)
+          ? rewriteMagpieRefWithCatalog(next.small_model, mapping, warnings, ctx.redactor).value
+          : reseatStalePccModelRef(next.small_model, mapping, warnings, ctx.redactor);
+      }
+      hasUnmigratedMagpie = typeof next.small_model === "string" && isMagpieModelRef(next.small_model) || hasUnmigratedMagpie;
 
       // 将 agents.*.model 与 agent.*.model 中有效 magpie/* 切换为 pcc/*，停用/无映射保留并告警，非 magpie 保留
       for (const containerKey of ["agents", "agent"] as const) {
@@ -130,10 +150,14 @@ export class OpenCodeClientAdapter implements ClientAdapter { // OpenCode CLI �
         for (const [agentName, entry] of Object.entries(clonedContainer)) {
           if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
           const rec = { ...(entry as Record<string, unknown>) };
-          if (typeof rec.model === "string" && isMagpieModelRef(rec.model)) { // 仅迁移 magpie/* 引用
-            const rw = rewriteMagpieRefWithCatalog(rec.model, mapping, warnings, ctx.redactor); // 按启用目录改写或保留（告警脱敏）
-            rec.model = rw.value; // 写回结果
-            if (rw.hasUnmigratedMagpie) hasUnmigratedMagpie = true; // 标记仍有未迁移 Magpie 引用
+          if (typeof rec.model === "string") {
+            if (isMagpieModelRef(rec.model)) { // 仅迁移 magpie/* 引用
+              const rw = rewriteMagpieRefWithCatalog(rec.model, mapping, warnings, ctx.redactor); // 按启用目录改写或保留（告警脱敏）
+              rec.model = rw.value; // 写回结果
+              if (rw.hasUnmigratedMagpie) hasUnmigratedMagpie = true; // 标记仍有未迁移 Magpie 引用
+            } else {
+              rec.model = reseatStalePccModelRef(rec.model, mapping, warnings, ctx.redactor); // 下线 pcc/* 不留死链，其他自定义模型不动
+            }
           }
           clonedContainer[agentName] = rec;
         }

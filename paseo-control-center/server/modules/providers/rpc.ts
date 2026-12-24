@@ -43,6 +43,7 @@ import {
   resolveEffectivePathMode,
   validateAccountModes,
 } from "./helpers/upstream-request"; // 复用与网关一致的 URL/鉴权/目标绑定规则
+import { rememberPaseoApi, syncTakenOverAgents } from "./agent-sync"; // 账号与路由组目录变更后同步已接管 Agent 并刷新 Paseo 全工作区目录
 import type { OAuthService, ProvidersStore } from "./oauth/service"; // 引入状态存储与 OAuth 服务
 import type { ProviderQuotaService } from "./quota"; // 引入脱敏剩余额度查询服务
 import { type ProvidersGateway, resolveRoutingGroupPlan } from "./router/gateway"; // 改动原因：复用网关共享路由计划解析纯函数与网关流水句柄；影响范围：providers/rpc.ts
@@ -426,7 +427,8 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     };
   });
 
-  server.handle(providersUpsertAccountRpc, async (input) => { // 2. 新增或更新 API Key/中转账号（版本化 Vault 引用原子提交，改目标禁复用旧 Key）
+  server.handle(providersUpsertAccountRpc, async (input, handlerCtx) => { // 2. 新增或更新 API Key/中转账号（版本化 Vault 引用原子提交，改目标禁复用旧 Key）
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     const accountId = input.accountId ?? `acct_${crypto.randomBytes(5).toString("hex")}`;
     const trimmedBaseUrl = input.baseUrl.trim();
 
@@ -718,12 +720,14 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         }
       }
 
+      await syncTakenOverAgents(ctx);
       ctx.emitEvent("providers_changed", `account_upserted:${accountId}`);
       return { ok: true as const, account: store.toAccountView(saved) };
     });
   });
 
-  server.handle(providersDeleteAccountRpc, async (input) => { // 3. 删除账号并清理 SecretsVault 凭据
+  server.handle(providersDeleteAccountRpc, async (input, handlerCtx) => { // 3. 删除账号并清理 SecretsVault 凭据
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     return store.mutex.run(input.accountId, async () => {
       const existing = store.getAccountSnapshot(input.accountId);
       if (!existing) {
@@ -754,12 +758,14 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         }));
         return section;
       });
+      await syncTakenOverAgents(ctx);
       ctx.emitEvent("providers_changed", `account_deleted:${input.accountId}`);
       return { ok: true as const, accountId: input.accountId };
     });
   });
 
-  server.handle(providersToggleAccountRpc, async (input) => { // 4. 在 AccountCommitMutex 内启停账号
+  server.handle(providersToggleAccountRpc, async (input, handlerCtx) => { // 4. 在 AccountCommitMutex 内启停账号
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     return store.mutex.run(input.accountId, async () => {
       const existing = store.getAccountSnapshot(input.accountId);
       if (!existing) {
@@ -780,6 +786,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         section.accounts[idx] = updated;
         return section;
       });
+      await syncTakenOverAgents(ctx);
       ctx.emitEvent("providers_changed", `account_toggled:${input.accountId}:disabled=${input.disabled}`);
       return { ok: true as const, account: store.toAccountView(updated) };
     });
@@ -865,7 +872,8 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     };
   });
 
-  server.handle(providersUpsertGroupRpc, async (input) => { // 6. 新增或更新路由组（升序账号锁 + store.mutate 内原子校验，拒绝时零写盘）
+  server.handle(providersUpsertGroupRpc, async (input, handlerCtx) => { // 6. 新增或更新路由组（升序账号锁 + store.mutate 内原子校验，拒绝时零写盘）
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     const groupId = input.groupId ?? `grp_${crypto.randomBytes(5).toString("hex")}`;
     const lockIds = [...new Set(input.members.map((m) => m.accountId))].sort(); // 升序去重成员 ID 确保与 delete_account/save_account 共享同一互斥边界且无死锁
     try {
@@ -962,6 +970,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
         });
         return toRoutingGroupView(committed);
       });
+      await syncTakenOverAgents(ctx);
       ctx.emitEvent("providers_changed", `group_upserted:${groupId}`);
       return { ok: true as const, group: saved };
     } catch (err) {
@@ -972,7 +981,8 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
     }
   });
 
-  server.handle(providersDeleteGroupRpc, async (input) => { // 7. 删除路由组
+  server.handle(providersDeleteGroupRpc, async (input, handlerCtx) => { // 7. 删除路由组
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     const current = store.getHotSection();
     if (!current.groups.some((g) => g.groupId === input.groupId)) {
       return { ok: false as const, code: "GROUP_NOT_FOUND", message: `未找到路由组: ${input.groupId}` };
@@ -981,11 +991,13 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       section.groups = section.groups.filter((g) => g.groupId !== input.groupId);
       return section;
     });
+    await syncTakenOverAgents(ctx);
     ctx.emitEvent("providers_changed", `group_deleted:${input.groupId}`);
     return { ok: true as const, groupId: input.groupId };
   });
 
-  server.handle(providersToggleGroupRpc, async (input) => { // 7b. 轻量启停路由组（写锁内仅改 disabled 与 updatedAt，跳过成员有效性全量校验）
+  server.handle(providersToggleGroupRpc, async (input, handlerCtx) => { // 7b. 轻量启停路由组（写锁内仅改 disabled 与 updatedAt，跳过成员有效性全量校验）
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     let targetGroupId = "";
     let targetName = "";
     await store.mutate((section) => {
@@ -1003,6 +1015,7 @@ export function registerProvidersRpcHandlers( // 向 Paseo 宿主注册全部 Pr
       };
       return section;
     });
+    await syncTakenOverAgents(ctx);
     ctx.emitEvent("providers_changed", `group_toggled:${targetGroupId}:disabled=${input.disabled}`);
     return { ok: true as const, name: targetName, disabled: input.disabled };
   });

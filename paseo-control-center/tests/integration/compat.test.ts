@@ -186,7 +186,7 @@ test("TC-PCC-pcc-027: 6 目标与 Magpie 3425 并存兼容基线 Expand -> Migra
     assert.equal(claudeJsonMigrated.mcpServers?.pcc?.url, `http://127.0.0.1:${pccPort}/mcp/claude`, "Claude MCP 必须指向 PCC");
 
     const piSettingsMigrated = JSON.parse(await fs.readFile(sandbox.paths.piSettingsPath(), "utf8")) as Record<string, any>;
-    assert.equal(piSettingsMigrated.defaultModel, "pcc/group/normal", "Pi defaultModel 必须切至 pcc/group/normal");
+    assert.equal(piSettingsMigrated.defaultModel, "group/normal", "Pi defaultModel 必须为裸模型 ID，provider 由 defaultProvider=pcc 提供");
     assert.equal(piSettingsMigrated.fallback?.[0], "pcc/group/complex", "Pi fallback 必须由 magpie/* 迁移至 pcc/*");
 
     const ocMigrated = JSON.parse(await fs.readFile(sandbox.paths.opencodeConfigPath(), "utf8")) as Record<string, any>;

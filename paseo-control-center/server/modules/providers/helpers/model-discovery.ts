@@ -69,6 +69,11 @@ function sanitizeCapabilities(raw: unknown): ProviderModelCapabilities | undefin
   const caps: ProviderModelCapabilities = {};
   if (typeof raw.imageInput === "boolean") caps.imageInput = raw.imageInput;
   if (typeof raw.reasoning === "boolean") caps.reasoning = raw.reasoning;
+  if (Array.isArray(raw.reasoningEfforts)) { // 显式数组保留为空：已知仅思考开关与未知档位语义不同
+    caps.reasoningEfforts = [...new Set(raw.reasoningEfforts.filter((level): level is NonNullable<ProviderModelCapabilities["reasoningEfforts"]>[number] =>
+      typeof level === "string" && ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level),
+    ))];
+  }
   if (typeof raw.toolCalling === "boolean") caps.toolCalling = raw.toolCalling;
   const inputModalities = normalizeModalities(raw.inputModalities);
   if (inputModalities) caps.inputModalities = inputModalities;

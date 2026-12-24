@@ -85,6 +85,7 @@ export interface ManualModelMetadataInput { // 手填模型与逐模型限制表
   maxOutputTokensText: string;
   imageInput?: boolean;
   reasoning?: boolean;
+  reasoningEffortsText: string;
   toolCalling?: boolean;
   inputModalities?: ProviderModelModality[];
   outputModalities?: ProviderModelModality[];
@@ -143,6 +144,7 @@ export function createEmptyManualModelDraft(): ManualModelMetadataInput { // 生
     maxOutputTokensText: "",
     imageInput: undefined,
     reasoning: undefined,
+    reasoningEffortsText: "",
     toolCalling: undefined,
   };
 }
@@ -189,6 +191,7 @@ export function hasPendingManualModelDraft( // 判断手填模型区是否有未
         manualDraft.maxOutputTokensText.trim() ||
         manualDraft.imageInput !== undefined ||
         manualDraft.reasoning !== undefined ||
+        manualDraft.reasoningEffortsText.trim() ||
         manualDraft.toolCalling !== undefined ||
         (manualDraft.inputModalities && manualDraft.inputModalities.length > 0) ||
         (manualDraft.outputModalities && manualDraft.outputModalities.length > 0),
@@ -502,6 +505,8 @@ function mergeCapabilities( // 合并能力标记，保留已有显式 true/fals
   if (imageInput !== undefined) merged.imageInput = imageInput;
   const reasoning = existing?.reasoning !== undefined ? existing.reasoning : incoming?.reasoning;
   if (reasoning !== undefined) merged.reasoning = reasoning;
+  const reasoningEfforts = existing?.reasoningEfforts ?? incoming?.reasoningEfforts;
+  if (reasoningEfforts !== undefined) merged.reasoningEfforts = [...reasoningEfforts];
   const toolCalling = existing?.toolCalling !== undefined ? existing.toolCalling : incoming?.toolCalling;
   if (toolCalling !== undefined) merged.toolCalling = toolCalling;
   const inputModalities =
@@ -611,6 +616,14 @@ export function applyManualModelMetadataToDraft( // 校验并写入单个手填�
   const caps: ProviderModelCapabilities = {};
   if (input.imageInput !== undefined) caps.imageInput = input.imageInput;
   if (input.reasoning !== undefined) caps.reasoning = input.reasoning;
+  if (input.reasoningEffortsText.trim()) {
+    const allowed = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    const efforts = [...new Set(input.reasoningEffortsText.split(/[\s,，]+/).map((v) => v.trim()).filter(Boolean))];
+    if (efforts.some((level) => !allowed.has(level))) {
+      return { ok: false, message: "推理档位仅支持 none/minimal/low/medium/high/xhigh/max，以逗号分隔。" };
+    }
+    caps.reasoningEfforts = efforts as ProviderModelCapabilities["reasoningEfforts"];
+  }
   if (input.toolCalling !== undefined) caps.toolCalling = input.toolCalling;
   if (input.inputModalities && input.inputModalities.length > 0) {
     caps.inputModalities = [...input.inputModalities];
@@ -835,6 +848,7 @@ export function formatModelCapabilities(cap?: ProviderModelCapabilities): string
   else if (cap.imageInput === false) parts.push("图像: 否");
   if (cap.reasoning === true) parts.push("推理");
   else if (cap.reasoning === false) parts.push("推理: 否");
+  if (cap.reasoningEfforts !== undefined) parts.push(`推理档位: ${cap.reasoningEfforts.join("/") || "无"}`);
   if (cap.toolCalling === true) parts.push("工具调用");
   else if (cap.toolCalling === false) parts.push("工具: 否");
   if (cap.inputModalities && cap.inputModalities.length > 0) {

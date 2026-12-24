@@ -301,6 +301,7 @@ export const PositiveSafeIntSchema = z.number().refine( // PQS-02：Token 限制
 export const ProviderModelCapabilitiesSchema = z.object({ // PQS-02：明确可映射的逐模型能力标记（缺省与 false 各自保留）
   imageInput: z.boolean().optional(),
   reasoning: z.boolean().optional(),
+  reasoningEfforts: z.array(z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])).optional(), // 模型实际支持的推理强度；缺省为未知，[] 为无可选档位
   toolCalling: z.boolean().optional(),
   inputModalities: z.array(ProviderModelModalitySchema).optional(),
   outputModalities: z.array(ProviderModelModalitySchema).optional(),

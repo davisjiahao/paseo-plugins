@@ -175,7 +175,7 @@ export async function seedData001SixStates(paths: PathResolver, activePort: numb
     JSON.stringify(
       {
         defaultProvider: "pcc",
-        defaultModel: "pcc/group/normal",
+        defaultModel: "group/normal",
         fallback: ["magpie/group/complex"],
       },
       null,
@@ -530,7 +530,7 @@ export async function seedData011RetireReady( // 供 M4/T0 共享复用：支持
     paths.piModelsPath(),
     JSON.stringify({ providers: { pcc: { baseUrl: `http://127.0.0.1:${activePort}/v1`, api: "openai-completions", authHeader: true, apiKey: "${PASEO_CC_GATEWAY_TOKEN}", models: [{ id: "group/normal" }] } } }),
   );
-  await writeSeedFile(paths.piSettingsPath(), JSON.stringify({ defaultProvider: "pcc", defaultModel: "pcc/group/normal", fallback: ["pcc/group/complex"] }));
+  await writeSeedFile(paths.piSettingsPath(), JSON.stringify({ defaultProvider: "pcc", defaultModel: "group/normal", fallback: ["pcc/group/complex"] }));
   await writeSeedFile(
     paths.piMcpPath(),
     JSON.stringify({ mcpServers: { pcc: { url: `http://127.0.0.1:${activePort}/mcp/pi`, headers: { Authorization: "Bearer ${PASEO_CC_GATEWAY_TOKEN}" } } } }),

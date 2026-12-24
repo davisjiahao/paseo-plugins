@@ -1,6 +1,7 @@
 import { importApplyRpc, importPreviewRpc } from "../../../shared/rpc"; // 引入快速导入共享 RPC 契约
 import type { ModuleContext, ServerModuleRegistrar } from "../../core/module-context"; // 引入 T0 模块上下文与注册器签名
 import { getMcpModuleController } from "../mcp"; // 引入 MCP 模块控制器以便通知活跃会话刷新工具列表
+import { rememberPaseoApi, syncTakenOverAgents } from "../providers/agent-sync"; // 快速导入 Provider 与普通保存共用同一 Agent 目录同步链路
 import { DEFAULT_MCP_SOURCE_READERS } from "./mcp-readers"; // 引入 6 源 MCP 只读读取器列表
 import { DEFAULT_PROVIDER_SOURCE_READERS } from "./provider-readers"; // 接入批准的七个 Provider 来源
 import { QuickImportService } from "./service"; // 引入快速导入核心服务
@@ -24,12 +25,14 @@ export function createImportsModuleRegistrar(
       return service.preview(input);
     });
 
-    ctx.server.handle(importApplyRpc, async (input) => {
+    ctx.server.handle(importApplyRpc, async (input, handlerCtx) => {
+      rememberPaseoApi(ctx, handlerCtx?.paseo);
       const result = await service.apply(input);
       if (
         result.ok &&
         result.results.some((item) => (item.kind === "provider" || item.kind === "routing_group") && item.outcome === "imported")
       ) { // 改动原因：Provider 或路由组导入成功均通知 Providers 刷新（T01b）；影响范围：imports/index.ts
+        await syncTakenOverAgents(ctx); // 先同步已接管 Pi/OpenCode，再广播目录已更新
         ctx.emitEvent("providers_changed", "quick_import"); // 沿用 Providers 刷新事件，不包含上游数据
       } // 混合批次可同时触发两类事件
       if (result.ok && result.importedServerIds.length > 0) {

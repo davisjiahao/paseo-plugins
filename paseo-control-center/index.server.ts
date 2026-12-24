@@ -40,6 +40,7 @@ import { registerHooksModule } from "./server/modules/hooks"; // 引入 M4 Hooks
 import { registerImportsModule } from "./server/modules/imports"; // 引入 QI-01 跨工具快速导入模块
 import { registerMcpModule } from "./server/modules/mcp"; // 引入 M2 MCP 空壳槽
 import { registerProvidersModule } from "./server/modules/providers"; // 引入 M1 Providers 空壳槽
+import { rememberPaseoApi, schedulePaseoProviderRefresh } from "./server/modules/providers/agent-sync"; // 接管/还原 Pi 与 OpenCode 后异步刷新 Paseo 全工作区模型目录
 import { accountHasUsableCredential } from "./server/modules/providers/helpers/upstream-request"; // 改动原因：复用账号可用凭据判定过滤未就绪账号；影响范围：index.server.ts
 import type { ProvidersConfigSection } from "./server/modules/providers/types"; // 改动原因：读取 ConfigStore providers 分区构造启用目录快照；影响范围：index.server.ts
 import { registerSkillsModule } from "./server/modules/skills"; // 引入 M3 Skills 空壳槽
@@ -198,6 +199,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
         groupId: g.groupId,
         name: g.name,
         modelAlias: g.modelAlias,
+        members: g.members.map((member) => ({ accountId: member.accountId, upstreamModel: member.upstreamModel })),
       }));
     const accounts = (section.accounts ?? [])
       .filter((a) => !a.disabled && accountHasUsableCredential(a, secrets)) // 过滤人工禁用或缺失可用凭据的账号
@@ -206,6 +208,14 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
         label: a.label,
         protocol: a.protocol,
         models: [...a.models],
+        ...(a.modelMetadata
+          ? {
+              modelMetadata: a.modelMetadata.map((m) => ({
+                ...m,
+                ...(m.capabilities ? { capabilities: { ...m.capabilities } } : {}),
+              })),
+            }
+          : {}), // 透传深拷贝的逐模型元数据（含 capabilities），供 Pi/OpenCode 适配器写出上下文与推理能力
       }));
     return { groups, accounts }; // 返回冻结目录视图
   };
@@ -235,7 +245,12 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     ...fsOptions,
   });
 
-  let readyPromise: Promise<void> = Promise.resolve(); // 提前声明启动引导屏障引用，供 ctx.waitForReady() 与同步注册的 addHook 共享（修复 S13）
+  let resolveReady!: () => void; // 提前构造真实引导屏障，避免模块注册同步阶段调 ctx.waitForReady() 拿到假 Promise.resolve()
+  let rejectReady!: (err: unknown) => void;
+  const readyPromise = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
   const ctx: ModuleContext = { // 组装冻结给 M1–M4 的只读 ModuleContext
     server,
     paths,
@@ -343,7 +358,8 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
 
   // ==================== 注册 T0 9 条核心管理面 RPC 与 1 条实时事件订阅 ====================
 
-  server.handle(cliScanRpc, async (input) => { // 1. 只读扫描 6 目标状态（零写入）
+  server.handle(cliScanRpc, async (input, handlerCtx) => { // 1. 只读扫描 6 目标状态（零写入）
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     return scanTargets(input.targetId); // 返回六态探测结果
   });
 
@@ -370,20 +386,29 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     return res;
   });
 
-  server.handle(cliTakeoverRpc, async (input) => { // 3. 显式确认接管目标配置
+  server.handle(cliTakeoverRpc, async (input, handlerCtx) => { // 3. 显式确认接管目标配置
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     await readyPromise; // 等待启动引导完成
     const result = await tx.takeover(input); // 执行带预览锚点复核与回滚的接管事务
     if (result.status === "committed") { // 接管提交后广播目标变更事件
       emitEvent("target_changed", `takeover_committed:${input.targetId}`); // 推送脱敏通知
+      if ((input.targetId === "pi" || input.targetId === "opencode") && input.dimensions.includes("providers")) {
+        schedulePaseoProviderRefresh(ctx, input.targetId, { paseo: handlerCtx?.paseo }); // 异步刷新 Paseo 全局与全工作区模型目录缓存
+      }
     }
     return result; // 返回判别联合结果
   });
 
-  server.handle(cliRestoreRpc, async (input) => { // 4. 按源快照执行双前像一键还原
+  server.handle(cliRestoreRpc, async (input, handlerCtx) => { // 4. 按源快照执行双前像一键还原
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     await readyPromise; // 等待启动引导完成
     const result = await tx.restore(input); // 执行带 preRestoreImage 保护的还原事务
     if (result.status === "restored") { // 还原成功后广播目标变更事件
       emitEvent("target_changed", `restore_committed:${input.snapshotId}`); // 推送脱敏通知
+      const txInfo = await tx.getTx(input.opId);
+      if (txInfo.tx?.targetId === "pi" || txInfo.tx?.targetId === "opencode") {
+        schedulePaseoProviderRefresh(ctx, txInfo.tx.targetId, { paseo: handlerCtx?.paseo }); // 还原后异步刷新 Paseo 模型目录缓存
+      }
     }
     return result; // 返回判别联合结果
   });
@@ -399,7 +424,8 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     return tx.getTx(input.opId); // 返回 found + activeInProcess + tx
   });
 
-  server.handle(runtimeStatusRpc, async () => { // 7. 查询本地数据面运行态与脱敏 Token 纪元
+  server.handle(runtimeStatusRpc, async (_input, handlerCtx) => { // 7. 查询本地数据面运行态与脱敏 Token 纪元
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     await readyPromise; // 等待启动引导完成
     return getStatus(); // 返回运行态视图
   });
@@ -415,7 +441,8 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     return { ok: true as const, epoch: rotated.epoch, masked: rotated.masked }; // 仅返回纪元与脱敏掩码
   });
 
-  server.handle(eventsStreamSubscription, (_input, { push, signal }) => { // 10. 注册统一实时事件流订阅
+  server.handle(eventsStreamSubscription, (_input, { push, signal, paseo }) => { // 10. 注册统一实时事件流订阅
+    rememberPaseoApi(ctx, paseo);
     const listener = (event: EventPayload): void => { // 封装单订阅者异步推送回调
       if (signal.aborted) return; // 已中止订阅不再推送
       void push(event).catch(() => { // 忽略客户端断连引起的推送拒绝
@@ -449,28 +476,33 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
   }
 
   // ==================== 启动阶段只读引导（严格 0 磁盘写入） ====================
-  readyPromise = (async () => { // 启动时只读加载配置与凭据，按需拉起回环数据面（绑定到前置声明供 addHook 等待，修复 S13）
-    await Promise.all(modulePromises); // 等待全部模块完成路由与 RPC 挂载
-    await config.load(); // 只读加载 config.json（文件不存在零写盘）
-    const vaultRes = await secrets.reload(); // 只读加载 secrets.json（仅已存在且权限过宽时收紧）
-    if (!vaultRes.ok) { // 记录凭据库损坏或权限拒绝错误
-      errorCode = vaultRes.code; // 暴露结构化错误码
-      errorMessage = redactor.redactString(vaultRes.message); // 暴露脱敏错误信息
-    }
-    try { // 启动阶段无条件只读加载完整 Host Settings（确保 maxGatewayBodyBytes 等非端口字段生效），仅端口赋值受 initialPort 门控
-      const state = await settingsHandle.read(); // 读取 Host Settings
-      cachedSettings = extractSettings(state); // 解析并缓存完整设置
-      if (overrides.initialPort === undefined) { // 未强制覆盖端口时同步期望端口
-        configuredPort = cachedSettings.port;
+  void (async () => { // 启动时只读加载配置与凭据，按需拉起回环数据面（绑定到前置声明供 addHook 与后台同步任务等待，修复 S13）
+    try {
+      await Promise.all(modulePromises); // 等待全部模块完成路由与 RPC 挂载
+      await config.load(); // 只读加载 config.json（文件不存在零写盘）
+      const vaultRes = await secrets.reload(); // 只读加载 secrets.json（仅已存在且权限过宽时收紧）
+      if (!vaultRes.ok) { // 记录凭据库损坏或权限拒绝错误
+        errorCode = vaultRes.code; // 暴露结构化错误码
+        errorMessage = redactor.redactString(vaultRes.message); // 暴露脱敏错误信息
       }
-      notifySettingsChange(cachedSettings); // 将启动水合的设置同步给各订阅模块
-    } catch {
-      if (overrides.initialPort === undefined) {
-        configuredPort = DEFAULT_GATEWAY_PORT; // 读取失败退回 3460
+      try { // 启动阶段无条件只读加载完整 Host Settings（确保 maxGatewayBodyBytes 等非端口字段生效），仅端口赋值受 initialPort 门控
+        const state = await settingsHandle.read(); // 读取 Host Settings
+        cachedSettings = extractSettings(state); // 解析并缓存完整设置
+        if (overrides.initialPort === undefined) { // 未强制覆盖端口时同步期望端口
+          configuredPort = cachedSettings.port;
+        }
+        notifySettingsChange(cachedSettings); // 将启动水合的设置同步给各订阅模块
+      } catch {
+        if (overrides.initialPort === undefined) {
+          configuredPort = DEFAULT_GATEWAY_PORT; // 读取失败退回 3460
+        }
       }
-    }
-    if (overrides.autoStartHttp !== false && vaultRes.ok) { // 默认拉起本地 127.0.0.1 数据面
-      await startHttpOnPort(configuredPort); // 尝试监听（冲突 <2s fail-fast）
+      if (overrides.autoStartHttp !== false && vaultRes.ok) { // 默认拉起本地 127.0.0.1 数据面
+        await startHttpOnPort(configuredPort); // 尝试监听（冲突 <2s fail-fast）
+      }
+      resolveReady(); // 全部只读加载与端口监听完成后再放行等待方
+    } catch (err) {
+      rejectReady(err); // 透传启动失败原因
     }
   })();
 
