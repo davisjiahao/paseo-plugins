@@ -12,6 +12,7 @@ import { DchatTwinSidebarSummaryInputSchema } from "../shared/rpc";
 import {
   SAFE_DCHAT_ITEM_ID_RE,
   sanitizeTaskFlowText,
+  type DchatTwinAiDraftStatus,
   type DchatTwinSidebarSummary,
   type DchatTwinSummaryUrgentItem,
 } from "../shared/sidebar-task-flow";
@@ -129,6 +130,9 @@ function normalizeUrgentItem(
     readonly kind: string;
     readonly level: "L0" | "L1" | "L2";
     readonly linkedIssueIdentifier?: string | null;
+    readonly displayRef?: string | null;
+    readonly aiDraftStatus?: DchatTwinAiDraftStatus | null;
+    readonly aiSummary?: string | null;
     readonly updatedAt: string;
   },
 ): DchatTwinSummaryUrgentItem | null {
@@ -149,6 +153,11 @@ function normalizeUrgentItem(
     candidateIssue && SAFE_ISSUE_IDENTIFIER_RE.test(candidateIssue)
       ? candidateIssue
       : undefined;
+  const displayRef =
+    typeof raw.displayRef === "string" ? sanitizeSummaryText(raw.displayRef, 32) : "";
+  const aiDraftStatus = raw.aiDraftStatus ?? undefined;
+  const aiSummary =
+    typeof raw.aiSummary === "string" ? sanitizeSummaryText(raw.aiSummary, 120) : "";
 
   return {
     id,
@@ -158,6 +167,9 @@ function normalizeUrgentItem(
     kind,
     level: raw.level,
     ...(linkedIssueIdentifier ? { linkedIssueIdentifier } : {}),
+    ...(displayRef ? { displayRef } : {}),
+    ...(aiDraftStatus ? { aiDraftStatus } : {}),
+    ...(aiSummary ? { aiSummary } : {}),
     updatedAt: new Date(itemTs).toISOString(),
   };
 }
@@ -208,6 +220,17 @@ export function readDchatTwinSidebarSummary(
       }
     }
 
+    const botBoundLabel =
+      typeof data.botBoundLabel === "string"
+        ? sanitizeSummaryText(data.botBoundLabel, 64)
+        : "";
+    const archivedCount =
+      typeof data.archivedCount === "number" ? data.archivedCount : undefined;
+    const windowDays =
+      typeof data.windowDays === "number" ? data.windowDays : undefined;
+    const aiAutoDraftEnabled =
+      typeof data.aiAutoDraftEnabled === "boolean" ? data.aiAutoDraftEnabled : undefined;
+
     return {
       version: 1,
       updatedAt: new Date(updatedAtMs).toISOString(),
@@ -218,6 +241,10 @@ export function readDchatTwinSidebarSummary(
       pendingCount: data.pendingCount,
       urgentApprovalCount: data.urgentApprovalCount,
       autoHandledTodayCount: data.autoHandledTodayCount,
+      ...(archivedCount !== undefined ? { archivedCount } : {}),
+      ...(windowDays !== undefined ? { windowDays } : {}),
+      ...(botBoundLabel ? { botBoundLabel } : {}),
+      ...(aiAutoDraftEnabled !== undefined ? { aiAutoDraftEnabled } : {}),
       urgentItems,
     };
   } catch {

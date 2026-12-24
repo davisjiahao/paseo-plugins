@@ -6,6 +6,7 @@ import {
   extractDchatUrgentDisplayRef,
   filterDchatTwinUrgentItems,
   filterTaskFlowModel,
+  formatDchatRelativeTime,
   isPerSessionTaskFlowCard,
   isTaskFlowCardSelected,
   stripLeadingIssueIdentifier,
@@ -45,6 +46,16 @@ export interface TaskFlowSidebarProps {
 }
 
 export const DEFAULT_DAILY_VISIBLE_COUNT = 3;
+export const DEFAULT_DCHAT_PREVIEW_COUNT = 3;
+
+function resolveDchatTwinSubtitle(summary: DchatTwinSidebarSummary): string {
+  const parts: string[] = [];
+  if (summary.botBoundLabel) parts.push(summary.botBoundLabel);
+  if (summary.windowDays) parts.push(`近${summary.windowDays}天窗`);
+  if (summary.aiAutoDraftEnabled) parts.push("AI自动预起草");
+  if (parts.length > 0) return parts.join(" · ");
+  return summary.dmEnabled ? "私聊值守 · 只读摘要" : "跨插件值守 · 只读摘要";
+}
 
 const GROUP_ICON_BY_KEY: Readonly<Record<TaskFlowGroup["key"], string>> = {
   needs_me: "AlertCircle",
@@ -190,15 +201,15 @@ export function TaskFlowSidebar({
   const visibleDchatUrgentItems = dchatSummary
     ? filterDchatTwinUrgentItems(dchatSummary.urgentItems, searchQuery)
     : [];
-  const showDchatTwinEntry = Boolean(
-    dchatSummary && (dchatSummary.listening || dchatSummary.pendingCount > 0),
+  const previewDchatUrgentItems = visibleDchatUrgentItems.slice(0, DEFAULT_DCHAT_PREVIEW_COUNT);
+  const showDchatTwinCard = Boolean(
+    dchatSummary &&
+      (dchatSummary.listening ||
+        dchatSummary.pendingCount > 0 ||
+        visibleDchatUrgentItems.length > 0),
   );
-  // 独立 D-Chat「等我处理」组仅在无研发任务时渲染；有研发任务时统一由 rdGroups 循环内 needs_me 承载，防止重复渲染
-  const showStandaloneDchatNeedsMeGroup =
-    visibleDchatUrgentItems.length > 0 && visibleModel.totalTasks === 0;
-  // 已有独立 D-Chat 待拍板组时不再叠加“暂无进行中的研发任务”空态
-  const showEmptyRdState =
-    visibleModel.totalTasks === 0 && !showStandaloneDchatNeedsMeGroup;
+  // 研发任务流与「等我处理」分组严格只统计研发任务，不再混入 D-Chat 分身条目
+  const showEmptyRdState = visibleModel.totalTasks === 0;
 
   const isDailyExpanded = hasSearchQuery || !dailyCollapsed;
   const visibleDailyItems =
@@ -241,85 +252,114 @@ export function TaskFlowSidebar({
         : item.level === "L1"
           ? palette.warning
           : palette.accent;
-    const refTag = extractDchatUrgentDisplayRef(item);
-    const rightTag = item.linkedIssueIdentifier || refTag;
-    const kindLabel = item.kind === "approval" ? "审批" : "消息";
+    const riskLabel =
+      item.level === "L2" ? "L2 红线" : item.level === "L1" ? "L1 复核" : "L0";
+    const rawRef =
+      item.displayRef ||
+      extractDchatUrgentDisplayRef(item) ||
+      item.linkedIssueIdentifier ||
+      null;
+    const refToken = rawRef ? rawRef.replace(/^#/, "") : "";
+    const titleHasRef = Boolean(
+      rawRef &&
+        (item.title.includes(rawRef) || (refToken.length >= 3 && item.title.includes(refToken))),
+    );
+    const rightRefTag = rawRef && !titleHasRef ? rawRef : null;
     const senderPart = item.senderName.trim();
-    const metaLabel = [kindLabel, senderPart, isStale ? "待刷新" : ""]
+    const relativeTime = formatDchatRelativeTime(item.updatedAt);
+    const metaLabel = [senderPart, relativeTime, isStale ? "待刷新" : ""]
       .filter(Boolean)
       .join(" · ");
-    const a11ySuffix = [rightTag, senderPart].filter(Boolean).join(" ");
+    // 仅展示真实 AI 研判/起草状态；idle 或缺省时严禁伪造 AI 标识
+    const aiStatusBadge =
+      item.aiDraftStatus === "ready"
+        ? { label: "✦ AI已研判", color: isStale ? palette.muted : palette.accent }
+        : item.aiDraftStatus === "generating"
+          ? { label: "⏳ AI起草中", color: isStale ? palette.muted : palette.warning }
+          : item.aiDraftStatus === "failed"
+            ? { label: "⚠ 待重试", color: isStale ? palette.muted : palette.danger }
+            : null;
+    const a11ySuffix = [rightRefTag, senderPart, aiStatusBadge?.label].filter(Boolean).join(" ");
     return (
       <View
         key={`dchat-${item.id}`}
         style={[
-          styles.cardShell,
+          styles.dchatPreviewCard,
           isStale ? styles.cardDimmed : null,
           {
             borderColor: palette.guide,
-            backgroundColor: palette.hover,
+            backgroundColor: palette.background,
           },
         ]}
       >
         <View style={[styles.cardAccentBar, { backgroundColor: toneColor }]} />
-        <View style={styles.cardInner}>
-          <Pressable
-            testID={`task-flow-dchat-urgent-${item.id}`}
-            accessibilityRole="button"
-            accessibilityLabel={`DChat ${item.level} ${item.title}${a11ySuffix ? ` ${a11ySuffix}` : ""}`}
-            onPress={() => onOpenDchatTwin?.(item.id)}
-            style={({ pressed }) => [
-              styles.dchatCardPress,
-              pressed ? { backgroundColor: palette.pressed } : null,
-            ]}
-          >
-            <View style={styles.cardTopRow}>
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={[styles.cardTitle, { color: palette.foreground }]}
-              >
-                {item.title}
-              </Text>
-              {rightTag ? (
+        <Pressable
+          testID={`task-flow-dchat-urgent-${item.id}`}
+          accessibilityRole="button"
+          accessibilityLabel={`DChat ${riskLabel} ${item.title}${a11ySuffix ? ` ${a11ySuffix}` : ""}`}
+          onPress={() => onOpenDchatTwin?.(item.id)}
+          style={({ pressed }) => [
+            styles.dchatCardPress,
+            pressed ? { backgroundColor: palette.pressed } : null,
+          ]}
+        >
+          <View style={styles.cardTopRow}>
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[styles.cardTitle, { color: palette.foreground }]}
+            >
+              {item.title}
+            </Text>
+            <View style={styles.dchatTopRight}>
+              {rightRefTag ? (
                 <Text
+                  testID={`task-flow-dchat-urgent-ref-${item.id}`}
                   numberOfLines={1}
                   style={[
-                    styles.cardRightTag,
-                    { color: item.linkedIssueIdentifier ? palette.accent : palette.muted },
+                    styles.dchatRefTag,
+                    {
+                      color:
+                        item.linkedIssueIdentifier && !item.displayRef
+                          ? palette.accent
+                          : palette.muted,
+                    },
                   ]}
                 >
-                  {rightTag}
+                  {rightRefTag}
                 </Text>
               ) : null}
+              <View
+                style={[
+                  styles.dchatRiskChip,
+                  { borderColor: toneColor, backgroundColor: palette.hover },
+                ]}
+              >
+                <Text numberOfLines={1} style={[styles.dchatRiskChipText, { color: toneColor }]}>
+                  {riskLabel}
+                </Text>
+              </View>
             </View>
-            <View style={styles.dchatMetaRow}>
-              <View
-                style={[
-                  styles.dchatChip,
-                  { borderColor: palette.guide, backgroundColor: palette.background },
-                ]}
-              >
-                <Text style={[styles.dchatChipText, { color: palette.accent }]}>DChat</Text>
-              </View>
-              <View
-                style={[
-                  styles.dchatChip,
-                  { borderColor: toneColor, backgroundColor: palette.background },
-                ]}
-              >
-                <Text style={[styles.dchatChipText, { color: toneColor }]}>{item.level}</Text>
-              </View>
+          </View>
+          <View style={styles.dchatMetaRow}>
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[styles.dchatMetaText, { color: palette.muted }]}
+            >
+              {metaLabel}
+            </Text>
+            {aiStatusBadge ? (
               <Text
+                testID={`task-flow-dchat-urgent-ai-${item.id}`}
                 numberOfLines={1}
-                ellipsizeMode="tail"
-                style={[styles.dchatMetaText, { color: palette.muted }]}
+                style={[styles.dchatAiStatusText, { color: aiStatusBadge.color }]}
               >
-                {metaLabel}
+                {aiStatusBadge.label}
               </Text>
-            </View>
-          </Pressable>
-        </View>
+            ) : null}
+          </View>
+        </Pressable>
       </View>
     );
   };
@@ -982,34 +1022,80 @@ export function TaskFlowSidebar({
             </View>
           ) : null}
 
-          {showDchatTwinEntry && dchatSummary ? (
+        </View>
+
+        {/* 独立「个人数字分身」微卡片（从 Bots 卡片剥离，位于 Bots 与研发任务流之间） */}
+        {showDchatTwinCard && dchatSummary ? (
+          <View
+            testID="task-flow-dchat-twin-card"
+            style={[
+              styles.dchatTwinCard,
+              dchatSummary.stale ? styles.cardDimmed : null,
+              {
+                borderColor: palette.guide,
+                backgroundColor: palette.hover,
+              },
+            ]}
+          >
             <Pressable
               testID="task-flow-dchat-twin-entry"
               accessibilityRole="button"
-              accessibilityLabel={`个人数字分身，${dchatSummary.stale ? "待刷新" : dchatSummary.listening ? "值守中" : "待拍板"}，待拍板 ${dchatSummary.pendingCount} 项`}
+              accessibilityLabel={`个人数字分身，${dchatSummary.stale ? "待刷新" : dchatSummary.listening ? "值守中" : "待拍板"}，未处理 ${dchatSummary.pendingCount} 项`}
               onPress={() => onOpenDchatTwin?.()}
               style={({ pressed }) => [
-                styles.dchatEntryRow,
-                {
-                  borderTopColor: palette.guide,
-                  backgroundColor: pressed ? palette.pressed : palette.hover,
-                },
+                styles.dchatTwinHeader,
+                pressed ? { backgroundColor: palette.pressed } : null,
               ]}
             >
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
+              <View
                 style={[
-                  styles.dchatEntryTitle,
-                  { color: dchatSummary.stale ? palette.muted : palette.foreground },
+                  styles.dchatPulseRing,
+                  {
+                    borderColor: dchatSummary.stale
+                      ? palette.guide
+                      : dchatSummary.listening
+                        ? palette.success
+                        : palette.warning,
+                  },
                 ]}
               >
-                {dchatSummary.stale
-                  ? "✦ 个人数字分身 · 待刷新"
-                  : dchatSummary.listening
-                    ? "✦ 个人数字分身 · 值守中"
-                    : "✦ 个人数字分身 · 待拍板"}
-              </Text>
+                <View
+                  style={[
+                    styles.dchatPulseDot,
+                    {
+                      backgroundColor: dchatSummary.stale
+                        ? palette.muted
+                        : dchatSummary.listening
+                          ? palette.success
+                          : palette.warning,
+                    },
+                  ]}
+                />
+              </View>
+              <View style={styles.dchatTwinHeaderText}>
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={[
+                    styles.dchatTwinTitle,
+                    { color: dchatSummary.stale ? palette.muted : palette.foreground },
+                  ]}
+                >
+                  {dchatSummary.stale
+                    ? "✦ 个人数字分身 · 待刷新"
+                    : dchatSummary.listening
+                      ? "✦ 个人数字分身 · 值守中"
+                      : "✦ 个人数字分身 · 待拍板"}
+                </Text>
+                <Text
+                  testID="task-flow-dchat-twin-subtitle"
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={[styles.dchatTwinSubtitle, { color: palette.muted }]}
+                >
+                  {resolveDchatTwinSubtitle(dchatSummary)}
+                </Text>
+              </View>
               {dchatSummary.pendingCount > 0 ? (
                 <View
                   testID="task-flow-dchat-twin-badge"
@@ -1018,9 +1104,7 @@ export function TaskFlowSidebar({
                     {
                       backgroundColor: dchatSummary.stale
                         ? palette.muted
-                        : dchatSummary.urgentApprovalCount > 0
-                          ? palette.danger
-                          : palette.accent,
+                        : palette.danger,
                     },
                   ]}
                 >
@@ -1033,16 +1117,56 @@ export function TaskFlowSidebar({
               ) : null}
               <Icon name="ChevronRight" size={12} color={palette.muted} />
             </Pressable>
-          ) : null}
-        </View>
 
-        {/* 研发任务流 4 组 */}
+            {previewDchatUrgentItems.length > 0 ? (
+              <View testID="task-flow-dchat-twin-preview-list" style={styles.dchatPreviewList}>
+                {previewDchatUrgentItems.map((item) => renderDchatUrgentCard(item))}
+              </View>
+            ) : null}
+
+            <Pressable
+              testID="task-flow-dchat-twin-footer"
+              accessibilityRole="button"
+              accessibilityLabel={`进入数字分身工作台，直达全部 ${dchatSummary.pendingCount} 项`}
+              onPress={() => onOpenDchatTwin?.()}
+              style={({ pressed }) => [
+                styles.dchatTwinFooter,
+                {
+                  borderTopColor: palette.guide,
+                  backgroundColor: pressed ? palette.pressed : palette.background,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[styles.dchatTwinFooterLink, { color: palette.accent }]}
+              >
+                {dchatSummary.pendingCount > 0
+                  ? `进入数字分身工作台（直达全部 ${dchatSummary.pendingCount} 项）›`
+                  : "进入数字分身工作台 ›"}
+              </Text>
+              {typeof dchatSummary.archivedCount === "number" && dchatSummary.archivedCount > 0 ? (
+                <Text
+                  testID="task-flow-dchat-twin-archived"
+                  numberOfLines={1}
+                  style={[styles.dchatTwinArchived, { color: palette.muted }]}
+                >
+                  {`已归档 ${dchatSummary.archivedCount}`}
+                </Text>
+              ) : null}
+            </Pressable>
+          </View>
+        ) : null}
+
+        {/* 研发任务流 4 组（严格仅统计研发任务） */}
         <View style={styles.rdHeaderRow}>
           <Icon name="Layers" size={11} color={palette.muted} />
           <Text numberOfLines={1} style={[styles.rdHeaderTitle, { color: palette.muted }]}>
             研发任务流
           </Text>
           <View
+            testID="task-flow-rd-count-badge"
             style={[
               styles.countBadge,
               { backgroundColor: palette.hover, borderColor: palette.guide },
@@ -1053,59 +1177,6 @@ export function TaskFlowSidebar({
             </Text>
           </View>
         </View>
-
-        {showStandaloneDchatNeedsMeGroup ? (
-          <View testID="task-flow-group-needs_me" style={styles.groupSection}>
-            <Pressable
-              testID="task-flow-group-toggle-needs_me"
-              accessibilityRole="button"
-              accessibilityLabel={`${hasSearchQuery || !collapsedGroups.needs_me ? "收起" : "展开"}等我处理分组`}
-              disabled={hasSearchQuery}
-              onPress={() => toggleGroupCollapsed("needs_me")}
-              style={({ pressed }) => [
-                styles.groupHeader,
-                pressed ? { backgroundColor: palette.pressed } : null,
-              ]}
-            >
-              <View style={styles.groupHeaderLeft}>
-                <Icon
-                  name={hasSearchQuery || !collapsedGroups.needs_me ? "ChevronDown" : "ChevronRight"}
-                  size={11}
-                  color={palette.muted}
-                />
-                <Icon name="AlertCircle" size={12} color={palette.danger} />
-                <Text
-                  numberOfLines={1}
-                  style={[styles.groupTitle, { color: palette.foreground }]}
-                >
-                  等我处理
-                </Text>
-                <View
-                  style={[
-                    styles.countBadge,
-                    { backgroundColor: palette.hover, borderColor: palette.guide },
-                  ]}
-                >
-                  <Text style={[styles.countBadgeText, { color: palette.danger }]}>
-                    {visibleDchatUrgentItems.length}
-                  </Text>
-                </View>
-              </View>
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={[styles.groupHint, { color: palette.muted }]}
-              >
-                按紧急度排序
-              </Text>
-            </Pressable>
-            {hasSearchQuery || !collapsedGroups.needs_me ? (
-              <View style={styles.cardsWrap}>
-                {visibleDchatUrgentItems.map((item) => renderDchatUrgentCard(item))}
-              </View>
-            ) : null}
-          </View>
-        ) : null}
 
         {showEmptyRdState ? (
           <View
@@ -1125,12 +1196,9 @@ export function TaskFlowSidebar({
                 : "点击上方「新研发任务」直接开聊，AI 自动选仓规划。"}
             </Text>
           </View>
-        ) : visibleModel.totalTasks > 0 ? (
+        ) : (
           visibleModel.rdGroups.map((group) => {
-            const dchatUrgentInGroup =
-              group.key === "needs_me" ? visibleDchatUrgentItems : [];
-            const totalInGroup =
-              group.items.length + group.cooledCount + dchatUrgentInGroup.length;
+            const totalInGroup = group.items.length + group.cooledCount;
             if (totalInGroup === 0) return null;
             const toneColor = resolveToneColor(group.tone, palette);
             const iconName = GROUP_ICON_BY_KEY[group.key];
@@ -1189,7 +1257,6 @@ export function TaskFlowSidebar({
 
                 {isGroupExpanded ? (
                   <View style={styles.cardsWrap}>
-                    {dchatUrgentInGroup.map((item) => renderDchatUrgentCard(item))}
                     {group.items.map((card) => renderRdCard(card, false))}
 
                     {group.key === "delivered" && group.cooledCount > 0 ? (
@@ -1235,7 +1302,7 @@ export function TaskFlowSidebar({
               </View>
             );
           })
-        ) : null}
+        )}
         </ScrollView>
       </View>
 
@@ -1807,21 +1874,46 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "600",
   },
-  dchatEntryRow: {
+  dchatTwinCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    overflow: "hidden",
+    minWidth: 0,
+  },
+  dchatTwinHeader: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    minHeight: 32,
-    borderTopWidth: 1,
+    minHeight: 40,
     paddingHorizontal: 8,
-    paddingVertical: 5,
+    paddingVertical: 6,
     minWidth: 0,
   },
-  dchatEntryTitle: {
+  dchatPulseRing: {
+    width: 11,
+    height: 11,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  dchatPulseDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 999,
+  },
+  dchatTwinHeaderText: {
     flex: 1,
     minWidth: 0,
-    fontSize: 11,
-    fontWeight: "600",
+    gap: 1,
+  },
+  dchatTwinTitle: {
+    fontSize: 11.5,
+    fontWeight: "700",
+  },
+  dchatTwinSubtitle: {
+    fontSize: 9.5,
   },
   dchatEntryBadge: {
     minWidth: 18,
@@ -1836,33 +1928,86 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "700",
   },
+  dchatPreviewList: {
+    paddingHorizontal: 6,
+    paddingBottom: 6,
+    gap: 4,
+    minWidth: 0,
+  },
+  dchatPreviewCard: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    borderWidth: 1,
+    borderRadius: 7,
+    overflow: "hidden",
+    minWidth: 0,
+  },
   dchatCardPress: {
-    minHeight: 40,
-    paddingHorizontal: 8,
+    flex: 1,
+    minHeight: 38,
+    paddingHorizontal: 7,
     paddingVertical: 5,
     gap: 3,
     minWidth: 0,
   },
-  dchatMetaRow: {
+  dchatTopRight: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    minWidth: 0,
+    flexShrink: 0,
   },
-  dchatChip: {
+  dchatRefTag: {
+    fontSize: 9.5,
+    fontWeight: "600",
+    flexShrink: 0,
+  },
+  dchatRiskChip: {
     borderWidth: 1,
     borderRadius: 4,
     paddingHorizontal: 4,
     paddingVertical: 0.5,
     flexShrink: 0,
   },
-  dchatChipText: {
-    fontSize: 9.5,
+  dchatRiskChipText: {
+    fontSize: 9,
     fontWeight: "700",
+  },
+  dchatMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    minWidth: 0,
   },
   dchatMetaText: {
     flex: 1,
     minWidth: 0,
-    fontSize: 10.5,
+    fontSize: 10,
+  },
+  dchatAiStatusText: {
+    fontSize: 9.5,
+    fontWeight: "600",
+    flexShrink: 0,
+  },
+  dchatTwinFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    minHeight: 28,
+    borderTopWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    minWidth: 0,
+  },
+  dchatTwinFooterLink: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  dchatTwinArchived: {
+    fontSize: 9.5,
+    flexShrink: 0,
   },
 });
