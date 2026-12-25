@@ -139,7 +139,12 @@ export interface LocalSwitchClientLike {
   fetchAgent?(agentId: string): Promise<{ agent: AgentSnapshotLike } | null>;
   queued?(agentId: string, messageId: string): Promise<boolean>;
   connect(): Promise<void>;
-  switchAgentProvider(agentId: string, options: InPlaceSwitchAgentProviderParams): Promise<SwitchAgentProviderOutcome>;
+  switchAgentProvider(
+    agentId: string,
+    options: InPlaceSwitchAgentProviderParams,
+    beforeSend?: () => Promise<void>,
+    assertBeforeSendSync?: () => void,
+  ): Promise<SwitchAgentProviderOutcome>;
   close(): Promise<void>;
 }
 
@@ -604,10 +609,13 @@ export const LOCAL_CLIENT_CAPABILITIES = {
   projectless_workspaces: true,
 } as const;
 
-function defaultCreateSwitchClient(options: {
-  target: string;
-  localCredential?: () => Promise<string | undefined>;
-}): LocalSwitchClientLike {
+export function defaultCreateSwitchClient(
+  options: {
+    target: string;
+    localCredential?: () => Promise<string | undefined>;
+  },
+  hostClientFactory: typeof createHostClient = createHostClient,
+): LocalSwitchClientLike {
   let client: ReturnType<typeof createHostClient> | null = null;
   let closed = false;
 
@@ -620,7 +628,7 @@ function defaultCreateSwitchClient(options: {
     connect: async () => {
       const legacyLocalCredential = options.localCredential ? await options.localCredential() : undefined;
       if (closed) throw new Error("本地切换客户端已关闭");
-      client = createHostClient(options.target, {
+      client = hostClientFactory(options.target, {
         clientId: randomUUID(),
         clientType: "cli",
         ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
@@ -636,10 +644,14 @@ function defaultCreateSwitchClient(options: {
       const q = await requireClient().listAgentQueue(id);
       return !q.held && q.items.some(item => item.id === messageId && !item.held);
     },
-    switchAgentProvider: async (agentId, switchOptions) => {
+    switchAgentProvider: async (agentId, switchOptions, beforeSend, assertBeforeSendSync) => {
       const active = requireClient();
       const queue = await active.listAgentQueue(agentId);
       if (queue.held || queue.items.length) throw new Error("队列暂停或有未处理消息，禁止插队切换");
+      // 最终队列查询返回后、真实发出切换 RPC 前执行最后一次代次/失效/deadline 关口。
+      if (beforeSend) await beforeSend();
+      // 紧贴底层调用点执行零让权同步校验，消除最后一次 await 恢复与真实发起切换之间残留的本地失效窗口。
+      if (assertBeforeSendSync) assertBeforeSendSync();
       return active.switchAgentProvider(agentId, switchOptions);
     },
     close: async () => {
@@ -733,11 +745,17 @@ export class ModelRouter {
     return this.hasPendingRoute(agentId) || this.inFlightAgents.has(agentId);
   }
 
-  /** 复用回环连接与凭据脱敏。仅在调用切换 RPC 前的连接失败可明确排除副作用。 */
+  /** 复用回环连接与凭据脱敏。仅在调用切换 RPC 前的连接失败或发送前门禁拒绝可明确排除副作用。 */
   async executeInPlaceHandoffSwitch(
     agentId: string,
     params: InPlaceSwitchAgentProviderParams,
-    context: { fromProvider: string; sourceTurnId: string; canDispatch: () => Promise<boolean> },
+    context: {
+      fromProvider: string;
+      sourceTurnId: string;
+      canDispatch: () => Promise<boolean>;
+      canSend?: () => Promise<boolean>;
+      canSendSync?: () => boolean;
+    },
   ): Promise<InPlaceSwitchExecutionResult> {
     if (this.disposed || this.hasPendingSwitch(agentId)) {
       return { ok: false, kind: "uncertain", code: "switch_busy", error: "切换已取消或存在待办" };
@@ -745,14 +763,34 @@ export class ModelRouter {
     this.inFlightAgents.add(agentId);
     let connected = false;
     let ready = false;
+    let finalCheckRejected = false;
     try {
-      const outcome = await this.runLocalSwitch(agentId, params, async () => {
-        connected = true;
-        if (this.hasPendingRoute(agentId) || !(await context.canDispatch()) || this.disposed) {
-          throw new Error("源会话已变化，取消切换");
-        }
-        ready = true;
-      });
+      const outcome = await this.runLocalSwitch(
+        agentId,
+        params,
+        async () => {
+          connected = true;
+          if (this.hasPendingRoute(agentId) || !(await context.canDispatch()) || this.disposed) {
+            throw new Error("源会话已变化，取消切换");
+          }
+          ready = true;
+        },
+        async () => {
+          const finalGuard = context.canSend ?? context.canDispatch;
+          if (this.hasPendingRoute(agentId) || !(await finalGuard()) || this.disposed) {
+            finalCheckRejected = true;
+            throw new Error("源会话已变化，取消切换");
+          }
+        },
+        context.canSendSync
+          ? () => {
+              if (this.hasPendingRoute(agentId) || !context.canSendSync!() || this.disposed) {
+                finalCheckRejected = true;
+                throw new Error("源会话已变化，取消切换");
+              }
+            }
+          : undefined,
+      );
       if (this.disposed || (outcome.deliveryStatus !== "queued" &&
           (outcome.agent?.id !== agentId || outcome.agent.provider !== params.provider))) {
         return { ok: false, kind: "uncertain", code: "switch_unverified", error: "切换结果未确认" };
@@ -760,8 +798,10 @@ export class ModelRouter {
       // 引擎已在 RPC 前持久化待办。这里再写一份路由锁会在首轮早于回执时误锁后续请求。
       return { ok: true, deliveryStatus: outcome.deliveryStatus ?? "executed", outcome };
     } catch (err) {
-      // 队列为空、探测失败或错误字符串均不能证明请求未被接受。
-      if (connected && !ready) return { ok: false, kind: "confirmed_failure", code: "source_changed", error: safeErrorText(err) };
+      // 队列为空、探测失败或错误字符串均不能证明请求未被接受；仅明确未发送 RPC 的阶段可返回 confirmed_failure。
+      if ((connected && !ready) || finalCheckRejected) {
+        return { ok: false, kind: "confirmed_failure", code: "source_changed", error: safeErrorText(err) };
+      }
       return ready || this.disposed
         ? { ok: false, kind: "uncertain", code: "switch_uncertain", error: safeErrorText(err) }
         : { ok: false, kind: "confirmed_failure", code: "connect_or_config_failed", error: safeErrorText(err) };
@@ -853,6 +893,8 @@ export class ModelRouter {
     agentId: string,
     params: InPlaceSwitchAgentProviderParams | { checkMessage: string },
     beforeDispatch?: () => Promise<void>,
+    beforeSend?: () => Promise<void>,
+    assertBeforeSendSync?: () => void,
   ): Promise<SwitchAgentProviderOutcome> {
     return this.withLocalClient(async client => {
       if ("checkMessage" in params) {
@@ -869,9 +911,31 @@ export class ModelRouter {
           throw new Error("会话已进入其他交接流程，取消路由");
         }
       }
+      let beforeSendRejected = false;
+      const guardedBeforeSend = beforeSend
+        ? async () => {
+            try {
+              await beforeSend();
+            } catch (err) {
+              beforeSendRejected = true;
+              throw err;
+            }
+          }
+        : undefined;
+      const guardedAssertBeforeSendSync = assertBeforeSendSync
+        ? () => {
+            try {
+              assertBeforeSendSync();
+            } catch (err) {
+              beforeSendRejected = true;
+              throw err;
+            }
+          }
+        : undefined;
       try {
-        return await client.switchAgentProvider(agentId, params);
+        return await client.switchAgentProvider(agentId, params, guardedBeforeSend, guardedAssertBeforeSendSync);
       } catch (error) {
+        if (beforeSendRejected) throw error;
         // 响应丢失不代表入队失败。只核对原消息，绝不重投。
         if (await client.queued?.(agentId, params.messageId)) return { deliveryStatus: "queued" };
         throw error;

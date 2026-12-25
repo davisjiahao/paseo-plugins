@@ -830,6 +830,30 @@ export interface DeferredActiveTurnCheck {
  * 3) 默认调用 timer.unref() 且支持 dispose() 集中销毁。
  * 业务背景：支持可配置的旧会话延迟归档；影响范围：handoff-engine 与 index.server.ts 生命周期。
  */
+export type RemoveVerificationOutcome =
+  | { status: "alive"; agent: AgentSnapshotLike }
+  | { status: "invalid"; reason: string; errorCode?: string };
+
+const SAFE_ERROR_CODE_RE =
+  /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOENT|EACCES|EPERM|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EPIPE|EADDRNOTAVAIL|ABORT_ERR|ERR_IPC_DISCONNECTED)\b/;
+
+/** 仅提取固定白名单错误码，避免在 remove 核验或兜底拉取诊断日志中输出自由文本。 */
+function extractSafeErrorCode(error: unknown): string {
+  const rawCode =
+    error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code.trim()
+      : "";
+  if (rawCode && SAFE_ERROR_CODE_RE.test(rawCode)) {
+    return rawCode.match(SAFE_ERROR_CODE_RE)![1]!;
+  }
+  const match = errorText(error).match(SAFE_ERROR_CODE_RE);
+  return match ? match[1]! : "unknown";
+}
+
+const MAX_REMOVE_VERIFY_PASSES = 4;
+const MAX_INVALIDATION_DIAGNOSTIC_ENTRIES = 256;
+const MAX_AGENT_EVENT_SEQ_ENTRIES = 1024;
+
 export class ArchiveScheduler {
   // 压缩复核与切换互斥，共用同一会话的取消信号，覆盖已唤醒但仍在等待 I/O 的任务。
   private readonly switchTimers = new Map<string, unknown>();
@@ -846,7 +870,20 @@ export class ArchiveScheduler {
   // 防止高频 agent_update 空闲事件并发重入同一 agentId 的补检队列。
   private readonly idleRecheckInFlight = new Set<string>();
   private nextEpoch = 0;
+  private nextEventSeq = 0;
+  private nextInvalidationSeq = 0;
   private readonly turnCycles = new Map<string, { epoch: number; idleSeq: number; usageLimitTurns: string[] }>();
+  // 按 agentId 记录单调递增的外部事件序号（有界缓存，dispose 时释放），供复核与投递边界检测异步等待期间的新事件。
+  private readonly agentEventSeqs = new Map<string, number>();
+  // 按 agentId 记录显式失效次数（如核验失败、确认删除/关闭/归档），防止重试重置基线复活旧任务。
+  private readonly invalidationSeqs = new Map<string, number>();
+  // 记录每个会话最近一次周期失效原因（有界缓存，供脱敏诊断日志输出，不含正文或凭据）。
+  private readonly lastCycleInvalidation = new Map<string, { epoch: number; reason: string }>();
+  // 追踪未核实 remove 的在途权威核验（按 agentId 去重并按最新到达序重验，仅覆盖 verifyOnce+同步落定，绝不跨锁/复核持有）。
+  private readonly pendingRemoveStates = new Map<
+    string,
+    { seq: number; kind: "remove" | "live"; promise: Promise<RemoveVerificationOutcome | null> | null }
+  >();
 
   // 清除后同 ID 再出现会分配新代数，已启动的定时回调也不能跨代写回。
   turnCycle(id: string) {
@@ -856,6 +893,114 @@ export class ArchiveScheduler {
       if (!this.disposed) this.turnCycles.set(id, cycle);
     }
     return cycle;
+  }
+
+  getCycleEpoch(id: string): number | null {
+    return this.turnCycles.get(id)?.epoch ?? null;
+  }
+
+  noteAgentEvent(id: string): number {
+    if (this.disposed) return this.nextEventSeq;
+    const seq = ++this.nextEventSeq;
+    if (!this.agentEventSeqs.has(id) && this.agentEventSeqs.size >= MAX_AGENT_EVENT_SEQ_ENTRIES) {
+      const oldestKey = this.agentEventSeqs.keys().next().value;
+      if (oldestKey !== undefined) this.agentEventSeqs.delete(oldestKey);
+    }
+    this.agentEventSeqs.set(id, seq);
+    return seq;
+  }
+
+  getAgentEventSeq(id: string): number {
+    return this.agentEventSeqs.get(id) ?? 0;
+  }
+
+  getInvalidationSeq(id: string): number {
+    return this.invalidationSeqs.get(id) ?? 0;
+  }
+
+  getInvalidationReason(id: string, epoch: number): string | null {
+    if (this.disposed) return "scheduler_disposed";
+    const entry = this.lastCycleInvalidation.get(id);
+    return entry && entry.epoch === epoch ? entry.reason : null;
+  }
+
+  hasPendingRemove(id: string): boolean {
+    return Boolean(this.pendingRemoveStates.get(id)?.promise);
+  }
+
+  async waitForPendingRemove(id: string): Promise<void> {
+    const pending = this.pendingRemoveStates.get(id)?.promise;
+    if (pending) await pending;
+  }
+
+  supersedePendingRemoveWithLive(id: string): void {
+    const state = this.pendingRemoveStates.get(id);
+    if (state) {
+      state.seq += 1;
+      state.kind = "live";
+    }
+  }
+
+  /**
+   * 对未核实的 remove 发起按 agentId 去重的权威核验：
+   * 仅覆盖 verifyOnce 与同步状态落定（onVerified），完成后立即释放 pendingRemove 屏障再由调用方在屏障外执行持锁复核，
+   * 避免复核/等锁期间到达的新 remove 被旧 Promise 吞掉。合并入同一核验波次的后到调用仅等待收口并返回 null，防止重复唤醒。
+   */
+  verifyRemoveUpdate(
+    id: string,
+    verifyOnce: () => Promise<RemoveVerificationOutcome>,
+    onVerified: (outcome: RemoveVerificationOutcome) => void,
+  ): Promise<RemoveVerificationOutcome | null> {
+    if (this.disposed) return Promise.resolve(null);
+    const existing = this.pendingRemoveStates.get(id);
+    if (existing) {
+      existing.seq += 1;
+      existing.kind = "remove";
+      return (existing.promise ?? Promise.resolve(null)).then(() => null);
+    }
+    const state: {
+      seq: number;
+      kind: "remove" | "live";
+      promise: Promise<RemoveVerificationOutcome | null> | null;
+    } = {
+      seq: 1,
+      kind: "remove",
+      promise: null,
+    };
+    this.pendingRemoveStates.set(id, state);
+    const run = async (): Promise<RemoveVerificationOutcome | null> => {
+      let passes = 0;
+      try {
+        while (!this.disposed && this.pendingRemoveStates.get(id) === state) {
+          const targetSeq = state.seq;
+          if (state.kind !== "remove") return null;
+          passes += 1;
+          if (passes > MAX_REMOVE_VERIFY_PASSES) {
+            const stormOutcome: RemoveVerificationOutcome = {
+              status: "invalid",
+              reason: "remove_storm_fail_closed",
+            };
+            onVerified(stormOutcome);
+            return stormOutcome;
+          }
+          const outcome = await verifyOnce();
+          if (this.disposed || this.pendingRemoveStates.get(id) !== state) return null;
+          if (state.seq !== targetSeq) {
+            if ((state.kind as "remove" | "live") === "live") return null;
+            continue;
+          }
+          onVerified(outcome);
+          return outcome;
+        }
+        return null;
+      } finally {
+        if (this.pendingRemoveStates.get(id) === state) {
+          this.pendingRemoveStates.delete(id);
+        }
+      }
+    };
+    state.promise = run();
+    return state.promise;
   }
 
   isCurrentCycle(id: string, epoch: number): boolean {
@@ -1008,8 +1153,24 @@ export class ArchiveScheduler {
     this.deferredActiveTurnChecks.delete(agentId);
   }
 
-  /** 一并取消指定 agentId 的 activeTurn 复检定时器与待补检状态。 */
-  clearActiveTurnState(agentId: string): void {
+  /** 一并取消指定 agentId 的 activeTurn 复检定时器与待补检状态（不取消在途 remove 核验）。 */
+  clearActiveTurnState(agentId: string, reason?: string): void {
+    const prev = this.turnCycles.get(agentId);
+    if (reason) {
+      this.noteAgentEvent(agentId);
+      if (!this.invalidationSeqs.has(agentId) && this.invalidationSeqs.size >= MAX_AGENT_EVENT_SEQ_ENTRIES) {
+        const oldestKey = this.invalidationSeqs.keys().next().value;
+        if (oldestKey !== undefined) this.invalidationSeqs.delete(oldestKey);
+      }
+      this.invalidationSeqs.set(agentId, ++this.nextInvalidationSeq);
+    }
+    if (prev && reason) {
+      if (this.lastCycleInvalidation.size >= MAX_INVALIDATION_DIAGNOSTIC_ENTRIES) {
+        const oldestKey = this.lastCycleInvalidation.keys().next().value;
+        if (oldestKey !== undefined) this.lastCycleInvalidation.delete(oldestKey);
+      }
+      this.lastCycleInvalidation.set(agentId, { epoch: prev.epoch, reason });
+    }
     this.turnCycles.delete(agentId);
     this.cancelActiveTurnRecheck(agentId);
     this.clearDeferredActiveTurnCheck(agentId);
@@ -1093,6 +1254,10 @@ export class ArchiveScheduler {
     this.deferredActiveTurnChecks.clear();
     this.idleRecheckInFlight.clear();
     this.turnCycles.clear();
+    this.agentEventSeqs.clear();
+    this.invalidationSeqs.clear();
+    this.pendingRemoveStates.clear();
+    this.lastCycleInvalidation.clear();
   }
 }
 
@@ -1187,7 +1352,7 @@ export async function resolveAgentSnapshotWithFallback(
   } catch (err) {
     if (shouldLogFallbackSnapshot(deps.store, agentId, "fallback_error", nowMs)) {
       logger.warn(
-        `[context-handoff] ${agentId} 本地 projectless_workspaces 兜底 fetchAgent 失败（${stage}）: ${redactSecrets(errorText(err))}`,
+        `[context-handoff] ${agentId} 本地 projectless_workspaces 兜底 fetchAgent 失败（${stage}, errorCode=${extractSafeErrorCode(err)}）`,
       );
     }
     return { snapshot: null, usedFallback: true, status: "fallback_error" };
@@ -1209,7 +1374,7 @@ export async function canAppendTimeline(
       else logger.warn("[context-handoff] 追加通知前刷新失败", id, redactSecrets(errorText(err)));
       return false;
     }
-    if (!snapshot && deps) {
+    if (!snapshot && typeof deps?.fetchSwitchAgent === "function") {
       snapshot = (await resolveAgentSnapshotWithFallback(deps, id, null, logger, "canAppendTimeline")).snapshot;
     }
   }
@@ -2950,7 +3115,7 @@ async function appendInPlaceNotice(
   reason: string, postCompactTokens?: number, idSuffix?: string,
 ): Promise<void> {
   const logger = deps.logger ?? console;
-  if (!await canAppendTimeline(session, id, logger, () => !!deps.ledgerStore?.isArchived(id))) return;
+  if (!await canAppendTimeline(session, id, logger, () => !!deps.ledgerStore?.isArchived(id), deps)) return;
   const data: InPlaceHandoffNoticeData = {
     agentId: id, role: pending.role, strategy: pending.strategy, targetProviderModel: pending.resolvedProviderModel,
     handoffFilePath: pending.handoffFilePath, usedTokens: pending.preCompactTokens, mode, status, reason,
@@ -3120,63 +3285,94 @@ function sourceChanged(snap: AgentSnapshotLike, pending: PendingInPlaceCompactRe
 async function inspectSource(
   deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, pending: PendingInPlaceCompactRecord,
   phase: "compact" | "resume" | "switch" = "compact",
-): Promise<{ completed: boolean; tokens?: number | null } | null> {
+): Promise<{ completed: boolean; tokens?: number | null; verifiedEventSeq: number; invalidationSeq: number } | null> {
   const session = paseo.agents.ref(id);
   const cursor = pending.baselineCursor;
-  const settings = await deps.getSettings();
-  if (!cursor || !settings.enabled || getScheduler(deps).isDisposed() || deps.ledgerStore?.isArchived(id) ||
-      (pending.role === "main" ? settings.mainHandoffStrategy : settings.subHandoffStrategy) !== pending.strategy ||
-      await deps.store.getPendingArchive(id)) return null;
-  if (pending.parentId) {
-    const parentResolved = await resolveAgentSnapshotWithFallback(
+  const scheduler = getScheduler(deps);
+  if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+  const initialInvalidationSeq = scheduler.getInvalidationSeq(id);
+  // 若异步读取（快照/时间线/队列）期间有外部事件到达或在途 remove 核验，最多重检 1 轮最新状态；显式失效或仍变更则 fail-closed。
+  for (let pass = 0; pass < 2; pass += 1) {
+    if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+    if (scheduler.getInvalidationSeq(id) !== initialInvalidationSeq) return null;
+    if ((deps.now?.().getTime() ?? Date.now()) >= pending.deadlineAtMs) return null;
+    const settings = await deps.getSettings();
+    if (!cursor || !settings.enabled || scheduler.isDisposed() || deps.ledgerStore?.isArchived(id) ||
+        scheduler.getInvalidationSeq(id) !== initialInvalidationSeq ||
+        (pending.role === "main" ? settings.mainHandoffStrategy : settings.subHandoffStrategy) !== pending.strategy ||
+        await deps.store.getPendingArchive(id)) return null;
+    if (pending.parentId) {
+      const parentResolved = await resolveAgentSnapshotWithFallback(
+        deps,
+        pending.parentId,
+        (await paseo.agents.ref(pending.parentId).refresh())?.agent,
+        deps.logger ?? console,
+        "inspectSource:parent",
+      );
+      const parent = parentResolved.snapshot;
+      if (!parent || parent.archivedAt || parent.status === "closed") return null;
+    }
+    const refreshedAgent = (await session.refresh())?.agent;
+    if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+    if (scheduler.getInvalidationSeq(id) !== initialInvalidationSeq) return null;
+    // session.refresh() 本身可能同步触发宿主自发 agent_update（含兼容 remove）；
+    // 在刷新与核验屏障落定后再锁定事件基线序号，确保后续 timeline.refetch / queue 等待期间的任何新事件都会触发重检。
+    const postRefreshEventSeq = scheduler.getAgentEventSeq(id);
+    if ((deps.now?.().getTime() ?? Date.now()) >= pending.deadlineAtMs) return null;
+    if (scheduler.isDisposed() || deps.ledgerStore?.isArchived(id)) return null;
+    const snapResolved = await resolveAgentSnapshotWithFallback(
       deps,
-      pending.parentId,
-      (await paseo.agents.ref(pending.parentId).refresh())?.agent,
+      id,
+      refreshedAgent,
       deps.logger ?? console,
-      "inspectSource:parent",
+      "inspectSource",
     );
-    const parent = parentResolved.snapshot;
-    if (!parent || parent.archivedAt || parent.status === "closed") return null;
+    const snap = snapResolved.snapshot;
+    if (!snap || snap.id !== id || sourceChanged(snap, pending)) return null;
+    if ("sourceSessionId" in pending && await switchSessionId(deps, snap) !== pending.sourceSessionId) return null;
+    // 与 scanLatestRealTurnInTail 使用同一整回合投影，避免拿提取窗口的另一 epoch 比对。
+    const page = await session.timeline.refetch({ direction: "tail", limit: 128, wholeTurns: true });
+    const maxSeq = extractTailMaxSeq(page);
+    if (page.staleCursor || page.reset || page.epoch !== cursor.epoch || maxSeq === null ||
+        maxSeq < cursor.seq || (page.activeSegmentStartSeq ?? 0) > cursor.seq ||
+        (page.hasOlder && !page.entries.some(e => e.seqStart <= cursor.seq))) return null;
+    const rows = page.entries.filter(e => (e.seqEnd ?? e.seqStart) > cursor.seq && e.item.type !== "plugin");
+    let completed = false;
+    for (const entry of rows) {
+      const { item, turnId, seqStart } = entry;
+      if (phase !== "resume" || seqStart <= cursor.seq ||
+          isProviderSwitchEntryAfter(entry, page.epoch, { baselineCursor: cursor })) return null;
+      if (item.type === "user_message" && item.text.trim() !== COMPACT_COMMAND) return null;
+      if ((turnId && !isCompactionTurn(rows, turnId)) ||
+          (!turnId && item.type !== "compaction" && item.type !== "user_message" && item.type !== "notification")) return null;
+      if (item.type === "compaction" && item.status === "completed" &&
+          (!item.trigger || item.trigger === "manual")) completed = true;
+    }
+    // 暂停或等待中的用户消息尚未写入时间线。自动投递可能唤醒暂停的队列。
+    if (session.queue) {
+      const queue = await session.queue.list();
+      if (queue.held !== false || queue.items.length !== 0) return null;
+    } else if (phase === "switch" && await deps.switchQueueEmpty?.(id) !== true) return null;
+    if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+    if (scheduler.getInvalidationSeq(id) !== initialInvalidationSeq) return null;
+    if ((deps.now?.().getTime() ?? Date.now()) >= pending.deadlineAtMs) return null;
+    const live = session.current();
+    const intent = getSwitchIntentMap(deps).get(id);
+    if ((intent && intent.recordedAtMs >= Date.parse(pending.sentAt) - (deps.switchIntentTtlMs ?? DEFAULT_SWITCH_INTENT_TTL_MS)) ||
+        scheduler.isDisposed() || deps.ledgerStore?.isArchived(id) || session.archivedAt || session.activeTurn ||
+        hasPendingPermissions(session) || (live && sourceChanged(live, pending))) return null;
+    if (scheduler.getAgentEventSeq(id) !== postRefreshEventSeq || scheduler.hasPendingRemove(id)) {
+      if (pass === 0) continue;
+      return null;
+    }
+    return {
+      completed,
+      tokens: snap.lastUsage?.contextWindowUsedTokens,
+      verifiedEventSeq: postRefreshEventSeq,
+      invalidationSeq: initialInvalidationSeq,
+    };
   }
-  const snapResolved = await resolveAgentSnapshotWithFallback(
-    deps,
-    id,
-    (await session.refresh())?.agent,
-    deps.logger ?? console,
-    "inspectSource",
-  );
-  const snap = snapResolved.snapshot;
-  if (!snap || snap.id !== id || sourceChanged(snap, pending)) return null;
-  if ("sourceSessionId" in pending && await switchSessionId(deps, snap) !== pending.sourceSessionId) return null;
-  // 与 scanLatestRealTurnInTail 使用同一整回合投影，避免拿提取窗口的另一 epoch 比对。
-  const page = await session.timeline.refetch({ direction: "tail", limit: 128, wholeTurns: true });
-  const maxSeq = extractTailMaxSeq(page);
-  if (page.staleCursor || page.reset || page.epoch !== cursor.epoch || maxSeq === null ||
-      maxSeq < cursor.seq || (page.activeSegmentStartSeq ?? 0) > cursor.seq ||
-      (page.hasOlder && !page.entries.some(e => e.seqStart <= cursor.seq))) return null;
-  const rows = page.entries.filter(e => (e.seqEnd ?? e.seqStart) > cursor.seq && e.item.type !== "plugin");
-  let completed = false;
-  for (const entry of rows) {
-    const { item, turnId, seqStart } = entry;
-    if (phase !== "resume" || seqStart <= cursor.seq ||
-        isProviderSwitchEntryAfter(entry, page.epoch, { baselineCursor: cursor })) return null;
-    if (item.type === "user_message" && item.text.trim() !== COMPACT_COMMAND) return null;
-    if ((turnId && !isCompactionTurn(rows, turnId)) ||
-        (!turnId && item.type !== "compaction" && item.type !== "user_message" && item.type !== "notification")) return null;
-    if (item.type === "compaction" && item.status === "completed" &&
-        (!item.trigger || item.trigger === "manual")) completed = true;
-  }
-  // 暂停或等待中的用户消息尚未写入时间线。自动投递可能唤醒暂停的队列。
-  if (session.queue) {
-    const queue = await session.queue.list();
-    if (queue.held !== false || queue.items.length !== 0) return null;
-  } else if (phase === "switch" && await deps.switchQueueEmpty?.(id) !== true) return null;
-  const live = session.current();
-  const intent = getSwitchIntentMap(deps).get(id);
-  if ((intent && intent.recordedAtMs >= Date.parse(pending.sentAt) - (deps.switchIntentTtlMs ?? DEFAULT_SWITCH_INTENT_TTL_MS)) ||
-      getScheduler(deps).isDisposed() || session.archivedAt || session.activeTurn || hasPendingPermissions(session) ||
-      (live && sourceChanged(live, pending))) return null;
-  return { completed, tokens: snap.lastUsage?.contextWindowUsedTokens };
+  return null;
 }
 
 function armCompactReview(
@@ -3194,6 +3390,7 @@ async function reviewCompact(
   const { pendingInPlaceCompact: pending, pendingInitialPrompt } = await deps.store.getAgentState(id);
   if (!pending) return;
   const scheduler = getScheduler(deps);
+  const reviewStartInvalidationSeq = scheduler.getInvalidationSeq(id);
   const signal = scheduler.trackInPlace(id);
   scheduler.pauseInPlaceTimer(id);
   const expired = () => (deps.now?.().getTime() ?? Date.now()) >= pending.deadlineAtMs;
@@ -3231,7 +3428,24 @@ async function reviewCompact(
   }) : null;
   if (signal.aborted) return;
   scheduler.cancelInPlace(id);
-  if (!confirmed(latest) || expired() || deps.hasActiveModelRouteSwitch?.(id)) {
+  // 与 session.send 位于同一同步调用栈（零 await 间隔），保留已验证的事件序号、失效状态与待核验检查。
+  const liveBeforeSend = session.current();
+  if (
+    !latest ||
+    !confirmed(latest) ||
+    expired() ||
+    scheduler.isDisposed() ||
+    deps.ledgerStore?.isArchived(id) ||
+    deps.hasActiveModelRouteSwitch?.(id) ||
+    scheduler.hasPendingRemove(id) ||
+    scheduler.getAgentEventSeq(id) !== latest.verifiedEventSeq ||
+    scheduler.getInvalidationSeq(id) !== latest.invalidationSeq ||
+    scheduler.getInvalidationSeq(id) !== reviewStartInvalidationSeq ||
+    session.archivedAt ||
+    session.activeTurn ||
+    hasPendingPermissions(session) ||
+    (liveBeforeSend && sourceChanged(liveBeforeSend, pending))
+  ) {
     await appendInPlaceNotice(deps, session, id, pending, "compact_resume", "unconfirmed",
       expired() ? "压缩超时，未投递摘要。" : "源会话发生变化或存在其他待办，已取消续接。");
     return;
@@ -3367,6 +3581,7 @@ async function reviewSwitch(
   let pending = (await deps.store.getAgentState(id)).pendingInPlaceSwitch;
   if (!pending || pending.phase === "prepared") return;
   const scheduler = getScheduler(deps);
+  const reviewStartInvalidationSeq = scheduler.getInvalidationSeq(id);
   const signal = scheduler.trackInPlace(id);
   if (signal.aborted) return;
   scheduler.pauseInPlaceTimer(id);
@@ -3458,15 +3673,36 @@ async function startNativeSwitch(
     return;
   }
   const signal = scheduler.trackInPlace(id);
+  const switchCycleEpoch = scheduler.getCycleEpoch(id);
+  const switchStartInvalidationSeq = scheduler.getInvalidationSeq(id);
+  const isSwitchCycleAlive = () =>
+    !signal.aborted &&
+    !scheduler.isDisposed() &&
+    !deps.ledgerStore?.isArchived(id) &&
+    scheduler.getInvalidationSeq(id) === switchStartInvalidationSeq &&
+    (switchCycleEpoch === null || scheduler.isCurrentCycle(id, switchCycleEpoch));
   const available = async () => {
+    if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+    if (!isSwitchCycleAlive()) return false;
     const state = await deps.store.getAgentState(id);
-    return !signal.aborted && !state.pendingInitialPrompt && !state.pendingInPlaceCompact &&
+    return isSwitchCycleAlive() && !state.pendingInitialPrompt && !state.pendingInPlaceCompact &&
       state.lastInPlaceHandoffTurnId === pending.sourceTurnId &&
-      Boolean(await inspectSource(deps, paseo, id, pending, "switch")) && !signal.aborted;
+      Boolean(await inspectSource(deps, paseo, id, pending, "switch")) &&
+      isSwitchCycleAlive() && !scheduler.hasPendingRemove(id);
   };
   const failBeforeDispatch = async (reason: string, allowFallback = false, deterministic = false) => {
     if (signal.aborted) return;
-    const safeFallback = async () => !deps.hasActiveModelRouteSwitch?.(id) && await available();
+    const safeFallback = async () => {
+      if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+      return (
+        isSwitchCycleAlive() &&
+        !deps.hasActiveModelRouteSwitch?.(id) &&
+        (deps.now?.().getTime() ?? Date.now()) < pending.deadlineAtMs &&
+        await available() &&
+        isSwitchCycleAlive() &&
+        !scheduler.hasPendingRemove(id)
+      );
+    };
     if (allowFallback && pending.strategy === "auto" && await safeFallback()) {
       (deps.logger ?? console).info(`[context-handoff] ${id} ${reason}，回退新建会话`);
       await createSuccessor(safeFallback);
@@ -3530,22 +3766,85 @@ async function startNativeSwitch(
     // 先退出阻塞钩子。RPC 可能反向触发 open.before、turn.after，期间不能持有 agent 锁。
     scheduler.scheduleSwitch(id, async () => {
       let dispatched = false;
-      const canDispatch = async () => {
+      let lastVerifiedEventSeq: number | null = null;
+      const canDispatch = async (): Promise<boolean> => {
+        if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+        if (!isSwitchCycleAlive()) return false;
         const state = await deps.store.getAgentState(id);
-        return !signal.aborted && state.pendingInPlaceSwitch?.resumeMessageId === record.resumeMessageId &&
-          (deps.now?.().getTime() ?? Date.now()) < record.deadlineAtMs && await available();
+        if (!isSwitchCycleAlive() || state.pendingInPlaceSwitch?.resumeMessageId !== record.resumeMessageId) {
+          return false;
+        }
+        if ((deps.now?.().getTime() ?? Date.now()) >= record.deadlineAtMs) return false;
+        if (!(await available())) return false;
+        if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+        if (
+          !isSwitchCycleAlive() ||
+          (deps.now?.().getTime() ?? Date.now()) >= record.deadlineAtMs ||
+          scheduler.hasPendingRemove(id)
+        ) {
+          return false;
+        }
+        lastVerifiedEventSeq = scheduler.getAgentEventSeq(id);
+        return true;
+      };
+      const canSendSync = (): boolean => {
+        if (
+          lastVerifiedEventSeq === null ||
+          !isSwitchCycleAlive() ||
+          deps.hasPendingModelRoute?.(id) ||
+          (deps.now?.().getTime() ?? Date.now()) >= record.deadlineAtMs ||
+          scheduler.hasPendingRemove(id) ||
+          scheduler.getAgentEventSeq(id) !== lastVerifiedEventSeq
+        ) {
+          return false;
+        }
+        const live = session.current();
+        if (
+          session.archivedAt ||
+          session.activeTurn ||
+          hasPendingPermissions(session) ||
+          (live && sourceChanged(live, record))
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const canSend = async (): Promise<boolean> => {
+        if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
+        if (
+          !isSwitchCycleAlive() ||
+          deps.hasPendingModelRoute?.(id) ||
+          (deps.now?.().getTime() ?? Date.now()) >= record.deadlineAtMs ||
+          scheduler.hasPendingRemove(id)
+        ) {
+          return false;
+        }
+        const live = session.current();
+        if (
+          session.archivedAt ||
+          session.activeTurn ||
+          hasPendingPermissions(session) ||
+          (live && sourceChanged(live, record))
+        ) {
+          return false;
+        }
+        if (lastVerifiedEventSeq !== null && scheduler.getAgentEventSeq(id) === lastVerifiedEventSeq) {
+          return true;
+        }
+        // 最后一次队列等待期间有新事件抵达（如 compat remove / upsert），必须重新全量核验，仍变更或未决则 fail-closed。
+        return canDispatch();
       };
       try {
         if (deps.hasActiveModelRouteSwitch?.(id) || !(await canDispatch())) return;
         const state = await deps.store.updateAgentState(id, prev => prev.pendingInPlaceSwitch?.resumeMessageId === record.resumeMessageId
           ? { ...prev, pendingInPlaceSwitch: { ...record, phase: "dispatched" } } : prev);
-        if (!state.pendingInPlaceSwitch || signal.aborted) return;
+        if (!state.pendingInPlaceSwitch || !isSwitchCycleAlive()) return;
         armSwitchReview(deps, paseo, id, record);
         dispatched = true;
         const result = await execute(id, {
           provider, model, modeId, thinkingOptionId: record.targetThinkingOptionId,
           messageId: record.resumeMessageId, activeTurnBehavior: "queue", text: record.resumePrompt,
-        }, { fromProvider: record.sourceProvider, sourceTurnId: record.sourceTurnId, canDispatch });
+        }, { fromProvider: record.sourceProvider, sourceTurnId: record.sourceTurnId, canDispatch, canSend, canSendSync });
         if (signal.aborted) return;
         if (!result.ok && result.kind === "confirmed_failure") {
           await deps.store.withAgentLock(id, async () => {
@@ -4436,7 +4735,7 @@ export async function handleAgentArchiveAfter(deps: HandoffEngineDeps, agentId: 
   const scheduler = getScheduler(deps);
   scheduler.cancelInPlace(agentId);
   // 归档后立即取消任何挂起的 activeTurn 单次复检定时器与待补检状态，防止泄漏或归档后误触发。
-  scheduler.clearActiveTurnState(agentId);
+  scheduler.clearActiveTurnState(agentId, "archive_after");
   deps.midTurnTracker?.clearPending(agentId);
   await deps.store.clearPendingInPlaceCompact(agentId);
   await deps.store.finishInPlaceSwitch(agentId);
@@ -4525,6 +4824,18 @@ async function runAgentTurnAfter(
   const { agent, outcome, turnId } = event;
   const cycle = scheduler.turnCycle(agent.id);
   const valid = () => scheduler.isCurrentCycle(agent.id, cycle.epoch);
+  // 统一周期失效诊断与在途 remove 屏障：避免未核实的兼容 remove 静默截断，同时在确认失效时输出最小脱敏诊断。
+  const checkValid = async (checkpoint: string, awaitPendingRemove = false): Promise<boolean> => {
+    if (awaitPendingRemove && scheduler.hasPendingRemove(agent.id)) {
+      await scheduler.waitForPendingRemove(agent.id);
+    }
+    if (valid()) return true;
+    const reason = scheduler.getInvalidationReason(agent.id, cycle.epoch) ?? "cycle_invalidated";
+    logger.info(
+      `[context-handoff] ${agent.id} 终止回合 ${typeof turnId === "string" && turnId.trim() ? turnId.trim() : "unknown"} 检查（checkpoint=${checkpoint}, cycleEpoch=${cycle.epoch}, reason=${reason}）`,
+    );
+    return false;
+  };
   const defer = () => {
     if (!valid()) return;
     scheduler.cancelActiveTurnRecheck(agent.id);
@@ -4569,7 +4880,7 @@ async function runAgentTurnAfter(
   }
 
   const settings = await deps.getSettings();
-  if (!valid()) return;
+  if (!(await checkValid("after_get_settings"))) return;
   if (!settings.enabled) {
     // 停用期间完成新回合（或无法证明仍是源回合）时立即清理过期冷缓存 pending，防止重新启用后复活旧时钟/旧摘要（不误伤 300K pending）。
     const existingPending = (await deps.store.getAgentState(agent.id)).pendingSilentInPlace;
@@ -4612,12 +4923,34 @@ async function runAgentTurnAfter(
   } = { dispatch: null, replay: null, recordedHookNoticeTs: false };
 
   await deps.store.withAgentLock(agent.id, async () => {
-    if (!valid()) return;
+    if (!(await checkValid("after_lock"))) return;
     // 空闲补检进入锁后先核对待补检标记是否仍在，若已被并发抵达的 turn.after 消费则直接退出避免重复评估。
     if (mode === "idle_deferred" && !scheduler.hasDeferredActiveTurnCheck(agent.id)) return;
     const state = await deps.store.getAgentState(agent.id);
-    if (!valid()) return;
+    if (!(await checkValid("after_get_state"))) return;
     if (state.pendingInPlaceSwitch) {
+      const liveSession = paseo.agents.ref(agent.id);
+      const liveCurrent = liveSession.current();
+      const eventAgentMeta = agent as { status?: string; archivedAt?: string | null };
+      const isSameSourceTurnRepeat =
+        hasValidTurnId &&
+        turnId!.trim() === state.pendingInPlaceSwitch.sourceTurnId &&
+        (state.pendingInPlaceSwitch.phase === "prepared" ||
+          (state.pendingInPlaceSwitch.phase === "dispatched" && !state.pendingInPlaceSwitch.firstOutcome)) &&
+        eventAgentMeta.status !== "closed" &&
+        !eventAgentMeta.archivedAt &&
+        liveCurrent?.status !== "closed" &&
+        !liveSession.archivedAt &&
+        !liveCurrent?.archivedAt &&
+        !deps.ledgerStore?.isArchived(agent.id) &&
+        !hasPendingPermissions(agent) &&
+        !hasPendingPermissions(liveSession);
+      if (isSameSourceTurnRepeat) {
+        // 同来源回合重复 turn.after 在切换真正发出前仅做幂等清理，不清空 turnCycle 代次亦不提前干扰在途发送。
+        scheduler.cancelActiveTurnRecheck(agent.id);
+        scheduler.clearDeferredActiveTurnCheck(agent.id);
+        return;
+      }
       scheduler.clearActiveTurnState(agent.id);
       if (mode !== "idle_deferred") await reviewSwitch(deps, paseo, agent.id, event);
       return;
@@ -4643,7 +4976,7 @@ async function runAgentTurnAfter(
       deps.env,
       deps.thresholdEnvFile,
     );
-    if (!valid()) return;
+    if (!(await checkValid("after_locked_settings"))) return;
     if (!currentSettings.enabled) {
       const existingPending = state.pendingSilentInPlace;
       if (existingPending && isColdPendingSilentInPlace(existingPending)) {
@@ -4682,7 +5015,7 @@ async function runAgentTurnAfter(
       return;
     }
 
-    // 唯一 idle 可能先于旧活跃快照到达。锁内只重读一次，防止 refresh 自身触发更新而循环。
+    // 唯一 idle 可能先于旧活跃快照到达（包含空宿主兜底 fetchAgent 异步期间）。锁内最多有界重读一次，防止循环。
     let retriedAfterIdle = false;
     const refreshSource = async () => {
       const seq = cycle.idleSeq;
@@ -4694,28 +5027,53 @@ async function runAgentTurnAfter(
       }
       return result;
     };
-    let refreshed: { agent: AgentSnapshotLike } | null;
-    try {
-      refreshed = await refreshSource();
-    } catch (err) {
-      if (!valid()) return;
-      if (mode !== "normal" && isArchivedTimelineError(err)) {
-        deps.midTurnTracker?.clearPending(agent.id);
-        scheduler.clearActiveTurnState(agent.id);
-        logger.debug?.(`[context-handoff] 跳过已归档/缺失会话 ${agent.id} 的 activeTurn 复检:`, errorText(err));
-        return;
+    const idleSeqBeforeFetch = cycle.idleSeq;
+    const readRefreshedSnapshot = async (stageSuffix: string): Promise<{
+      refreshed: { agent: AgentSnapshotLike } | null;
+      snapshot: AgentSnapshotLike | null;
+      usedFallback: boolean;
+    } | null> => {
+      let currentRefreshed: { agent: AgentSnapshotLike } | null;
+      try {
+        currentRefreshed = stageSuffix ? await session.refresh() : await refreshSource();
+      } catch (err) {
+        if (!valid()) return null;
+        if (mode !== "normal" && isArchivedTimelineError(err)) {
+          deps.midTurnTracker?.clearPending(agent.id);
+          scheduler.clearActiveTurnState(agent.id);
+          logger.debug?.(`[context-handoff] 跳过已归档/缺失会话 ${agent.id} 的 activeTurn 复检:`, errorText(err));
+          return null;
+        }
+        throw err;
       }
-      throw err;
+      if (!(await checkValid(`after_refresh${stageSuffix}`, true))) return null;
+      const resolved = await resolveAgentSnapshotWithFallback(
+        deps,
+        agent.id,
+        currentRefreshed?.agent ?? session.current(),
+        logger,
+        "runAgentTurnAfter",
+      );
+      if (!(await checkValid(`after_fallback_snapshot${stageSuffix}`, true))) return null;
+      return { refreshed: currentRefreshed, ...resolved };
+    };
+
+    let resolvedSource = await readRefreshedSnapshot("");
+    if (!resolvedSource) return;
+    if (
+      !retriedAfterIdle &&
+      cycle.idleSeq !== idleSeqBeforeFetch &&
+      resolvedSource.snapshot &&
+      resolvedSource.snapshot.status !== "closed" &&
+      !(resolvedSource.snapshot.archivedAt || session.archivedAt || deps.ledgerStore?.isArchived(agent.id)) &&
+      Boolean(resolvedSource.snapshot.activeTurn || session.activeTurn)
+    ) {
+      // 在 refresh 或空快照兜底读取期间已有唯一已核实 idle 落定，登记 deferred 前执行一次有界复核消费新状态。
+      retriedAfterIdle = true;
+      resolvedSource = await readRefreshedSnapshot("_after_idle");
+      if (!resolvedSource) return;
     }
-    if (!valid()) return;
-    const resolvedSource = await resolveAgentSnapshotWithFallback(
-      deps,
-      agent.id,
-      refreshed?.agent ?? session.current(),
-      logger,
-      "runAgentTurnAfter",
-    );
-    if (!valid()) return;
+    const refreshed = resolvedSource.refreshed;
     const source = resolvedSource.snapshot;
     const usedSnapshotFallback = resolvedSource.usedFallback;
     if (!source || source.status === "closed") {
@@ -4793,7 +5151,7 @@ async function runAgentTurnAfter(
 
     // 从时间线尾部起扫描最新真实非插件回合，若尾页仅含独立 turnId 插件卡则按游标安全向前翻页直至命中首个真实回合页；业务背景：修复 CR R3 P1 真实 TimelineProjection 尾页插件卡切页导致错过 Handoff；影响范围：handleAgentTurnAfter 尾回合门控。
     const tailScan = await scanLatestRealTurnInTail(session.timeline);
-    if (!valid()) return;
+    if (!(await checkValid("after_tail_scan", true))) return;
     const live = session.current();
     const postArchived = Boolean(session.archivedAt || live?.archivedAt || live?.status === "closed" ||
       deps.ledgerStore?.isArchived(agent.id));
@@ -4939,7 +5297,13 @@ async function runAgentTurnAfter(
     };
 
     // 重读期间若回合已更替，唯一的 idle 仅可触发高水位补检，不能继承旧回合的 completed。
-    if (retriedAfterIdle && tailScan.lastRealTurnId !== turnId?.trim()) idleOnly = true;
+    if (retriedAfterIdle && tailScan.lastRealTurnId !== turnId?.trim()) {
+      idleOnly = true;
+      if (snapshot.status && snapshot.status !== "idle") {
+        scheduler.clearDeferredActiveTurnCheck(agent.id);
+        return;
+      }
+    }
     let effectiveTurnId = idleOnly ? tailScan.lastRealTurnId ?? "" : hasValidTurnId ? turnId!.trim() : "";
     let completionErrorKind: CompletionErrorKind = "none";
     // completed 回合沿用严格尾回合等值校验（防并发新 Turn 过期触发）；failed/canceled 回合在无更晚新回合或命中盘中 pending 时允许承接；业务背景：兼容 PreToolUse 阻断或盘中中断来不及写入尾页条目场景；影响范围：尾回合门控。
@@ -5327,6 +5691,7 @@ async function runAgentTurnAfter(
     // 手动 Fork 不经过这里，仍可从运行中的子会话分叉。
     let projectedEpoch: string | undefined;
     const sourceReady = async (): Promise<boolean> => {
+      if (scheduler.hasPendingRemove(agent.id)) await scheduler.waitForPendingRemove(agent.id);
       if (!valid() || deps.hasActiveModelRouteSwitch?.(agent.id)) return false;
       try {
         const freshResolved = await resolveAgentSnapshotWithFallback(
@@ -5336,6 +5701,7 @@ async function runAgentTurnAfter(
           logger,
           "sourceReady",
         );
+        if (scheduler.hasPendingRemove(agent.id)) await scheduler.waitForPendingRemove(agent.id);
         const fresh = freshResolved.snapshot;
         if (!valid() || !fresh || fresh.id !== agent.id || fresh.archivedAt || fresh.status === "closed" ||
             session.archivedAt || deps.ledgerStore?.isArchived(agent.id)) return false;
@@ -5722,6 +6088,7 @@ async function runAgentTurnAfter(
           );
 
           // createAgent 返回后（约 6.5s 异步窗口）再次 refresh() 核查原会话与父会话是否已被归档/关闭，若已归档则立即清理新建孤儿会话并中止投递；业务背景：根治 6.5s 异步窗口竞态；影响范围：建后继后置门控。
+          if (scheduler.hasPendingRemove(agent.id)) await scheduler.waitForPendingRemove(agent.id);
           const oldInactiveAfterCreate = !valid() || !await sourceReady();
           const parentInactiveAfterCreate =
             !oldInactiveAfterCreate && role === "subagent" && parentId
@@ -6475,33 +6842,158 @@ async function cancelActiveTurnForMidTurn(
  * 按 `agentId + turnKey` 严格去重防抖，登记 pending mid-turn 标记并发送单次优雅让出回合信号（禁止死循环重复中断）。
  * 业务背景：弥补 PluginHookEvents 无实时工具后 usage 事件的空白，避免单回合工具调用撑爆上下文；影响范围：startMidTurnProtection。
  */
+async function wakeInPlaceReviewIfNeeded(
+  deps: HandoffEngineDeps,
+  paseo: PaseoServerLike,
+  id: string,
+  effectiveUpdate: PaseoAgentUpdateLike,
+): Promise<boolean> {
+  const scheduler = getScheduler(deps);
+  if (!scheduler.hasInPlace(id)) return false;
+  // 带外 /compact 没有普通回合，使用实时更新唤醒；刷新可能再次触发更新，锁内复核并去重。
+  if (scheduler.pauseInPlaceTimer(id)) {
+    await deps.store.withAgentLock(id, async () => {
+      if ((await deps.store.getAgentState(id)).pendingInPlaceSwitch) await reviewSwitch(deps, paseo, id);
+      else await reviewCompact(deps, paseo, id, effectiveUpdate);
+    });
+  }
+  return true;
+}
+
+/** 核验屏障外在防重入保护下唤醒 deferred 空闲补检（严格守卫活跃回合、归档/关闭、待批权限与并发交接）。 */
+async function wakeDeferredIdleRecheckIfNeeded(
+  deps: HandoffEngineDeps,
+  paseo: PaseoServerLike,
+  id: string,
+  snapshot: AgentSnapshotLike,
+): Promise<void> {
+  if (
+    snapshot.activeTurn ||
+    (snapshot.status && snapshot.status !== "idle") ||
+    snapshot.archivedAt ||
+    snapshot.status === "closed" ||
+    hasPendingPermissions(snapshot) ||
+    deps.ledgerStore?.isArchived(id)
+  ) {
+    return;
+  }
+  const scheduler = getScheduler(deps);
+  const deferred = scheduler.getDeferredActiveTurnCheck(id);
+  if (
+    !deferred ||
+    scheduler.isDisposed() ||
+    scheduler.hasInPlace(id) ||
+    deps.hasActiveModelRouteSwitch?.(id) ||
+    !scheduler.tryAcquireIdleRecheck(id)
+  ) {
+    return;
+  }
+  try {
+    await runAgentTurnAfter(deps, deferred.event, paseo, "idle_deferred");
+  } finally {
+    scheduler.releaseIdleRecheck(id);
+  }
+}
+
 export async function handleAgentUpdateForMidTurn(
   deps: HandoffEngineDeps,
   update: PaseoAgentUpdateLike,
   paseo: PaseoServerLike,
   tracker: MidTurnHandoffTracker,
 ): Promise<boolean> {
-  if (getScheduler(deps).isDisposed()) return false;
+  const scheduler = getScheduler(deps);
+  if (scheduler.isDisposed()) return false;
+  const logger = deps.logger ?? console;
   const id = update.kind === "remove" ? update.agentId : update.agent?.id;
+  if (id) scheduler.noteAgentEvent(id);
   // 只有实时 upsert 显式清空归档时间才解除墓碑，迟到的 turn.after 不能复活账本。
   if (update.kind === "upsert" && update.agent?.archivedAt === null && update.agent.status !== "closed") {
     deps.ledgerStore?.unmarkArchived(update.agent.id);
   }
-  if (id && (update.kind === "remove" || update.agent?.archivedAt || update.agent?.status === "closed")) {
-    tracker.clearPending(id);
-    getScheduler(deps).clearActiveTurnState(id);
-  }
-  if (id && getScheduler(deps).hasInPlace(id)) {
-    // 带外 /compact 没有普通回合，使用实时更新唤醒；刷新可能再次触发更新，锁内复核并去重。
-    if (getScheduler(deps).pauseInPlaceTimer(id)) {
-      await deps.store.withAgentLock(id, async () => {
-        if ((await deps.store.getAgentState(id)).pendingInPlaceSwitch) await reviewSwitch(deps, paseo, id);
-        else await reviewCompact(deps, paseo, id, update);
-      });
+  if (update.kind === "remove") {
+    if (!id) return false;
+    // 无权威 projectless_workspaces 客户端或已标记归档时，立即 fail-closed 清理周期。
+    if (deps.ledgerStore?.isArchived(id) || typeof deps.fetchSwitchAgent !== "function") {
+      const reason = deps.ledgerStore?.isArchived(id) ? "remove_already_archived" : "remove_no_authoritative_client";
+      const cycleEpoch = scheduler.getCycleEpoch(id);
+      tracker.clearPending(id);
+      scheduler.clearActiveTurnState(id, reason);
+      if (cycleEpoch !== null) {
+        logger.info(`[context-handoff] ${id} 收到 remove 已清理周期（cycleEpoch=${cycleEpoch}, reason=${reason}）`);
+      }
+      await wakeInPlaceReviewIfNeeded(deps, paseo, id, update);
+      return false;
     }
+    // Paseo 0.22.x 宿主未声明 projectless_workspaces 时会将无项目 upsert 兼容成 remove；
+    // 核验屏障仅覆盖权威拉取与同步状态落定，释放后再于屏障外执行持锁复核，防止复核期间新 remove 被吞掉。
+    const outcome = await scheduler.verifyRemoveUpdate(
+      id,
+      async (): Promise<RemoveVerificationOutcome> => {
+        try {
+          const fetched = await deps.fetchSwitchAgent!(id);
+          if (deps.ledgerStore?.isArchived(id)) {
+            return { status: "invalid", reason: "remove_confirmed_ledger_archived" };
+          }
+          if (!fetched || fetched.id !== id) {
+            return { status: "invalid", reason: "remove_confirmed_missing" };
+          }
+          if (fetched.archivedAt) {
+            return { status: "invalid", reason: "remove_confirmed_archived" };
+          }
+          if (fetched.status === "closed") {
+            return { status: "invalid", reason: "remove_confirmed_closed" };
+          }
+          return { status: "alive", agent: fetched };
+        } catch (err) {
+          return { status: "invalid", reason: "remove_verify_error", errorCode: extractSafeErrorCode(err) };
+        }
+      },
+      (settled) => {
+        if (settled.status === "alive") {
+          const cycleEpoch = scheduler.getCycleEpoch(id);
+          if (!settled.agent.activeTurn && (!settled.agent.status || settled.agent.status === "idle")) {
+            scheduler.observeIdle(id);
+          }
+          logger.debug?.(
+            `[context-handoff] ${id} 忽略未核实兼容 remove（cycleEpoch=${cycleEpoch ?? "none"}, reason=compat_remove_verified_alive, status=${settled.agent.status ?? "unknown"}, activeTurn=${Boolean(settled.agent.activeTurn)}）`,
+          );
+          return;
+        }
+        const cycleEpoch = scheduler.getCycleEpoch(id);
+        tracker.clearPending(id);
+        scheduler.clearActiveTurnState(id, settled.reason);
+        if (settled.reason.startsWith("remove_confirmed_")) {
+          logger.info(
+            `[context-handoff] ${id} 权威核验确认 remove 生效并清理周期（cycleEpoch=${cycleEpoch ?? "none"}, reason=${settled.reason}）`,
+          );
+        } else {
+          logger.info(
+            `[context-handoff] ${id} remove 权威核验未完成，保守清理周期（cycleEpoch=${cycleEpoch ?? "none"}, reason=${settled.reason}${settled.errorCode ? `, errorCode=${settled.errorCode}` : ""}）`,
+          );
+        }
+      },
+    );
+    if (!outcome) return false;
+    if (outcome.status === "invalid") {
+      await wakeInPlaceReviewIfNeeded(deps, paseo, id, update);
+      return false;
+    }
+    if (await wakeInPlaceReviewIfNeeded(deps, paseo, id, { kind: "upsert", agent: outcome.agent })) {
+      return false;
+    }
+    await wakeDeferredIdleRecheckIfNeeded(deps, paseo, id, outcome.agent);
     return false;
   }
-  if (update.kind === "remove") return false;
+  if (id && (update.agent?.archivedAt || update.agent?.status === "closed")) {
+    const reason = update.agent?.archivedAt ? "upsert_archived" : "upsert_closed";
+    tracker.clearPending(id);
+    scheduler.clearActiveTurnState(id, reason);
+  } else if (id) {
+    scheduler.supersedePendingRemoveWithLive(id);
+  }
+  if (id && await wakeInPlaceReviewIfNeeded(deps, paseo, id, update)) {
+    return false;
+  }
   // 仅处理携带完整快照且处于活跃回合（activeTurn 非空）且未归档的会话；影响范围：盘中前置过滤。
   const snapshot = update.agent;
   if (!snapshot || snapshot.archivedAt || snapshot.status === "closed") return false;
@@ -6541,27 +7033,13 @@ export async function handleAgentUpdateForMidTurn(
     }
   }
   if (!snapshot.activeTurn) {
-    // 若此前因真实在途新回合登记了待补检标记，且当前快照已回到空闲态（无 activeTurn 且未归档），则在防重入保护下补检一次高水位。
+    // 若此前因真实在途新回合登记了待补检标记，且当前快照已回到空闲态（无 activeTurn、无待批权限且未归档），则在防重入保护下补检一次高水位。
     if (
       (!snapshot.status || snapshot.status === "idle") &&
       !deps.ledgerStore?.isArchived(snapshot.id)
     ) {
-      const scheduler = getScheduler(deps);
-      scheduler.observeIdle(snapshot.id);
-      const deferred = scheduler.getDeferredActiveTurnCheck(snapshot.id);
-      if (
-        deferred &&
-        !scheduler.isDisposed() &&
-        !scheduler.hasInPlace(snapshot.id) &&
-        !deps.hasActiveModelRouteSwitch?.(snapshot.id) &&
-        scheduler.tryAcquireIdleRecheck(snapshot.id)
-      ) {
-        try {
-          await runAgentTurnAfter(deps, deferred.event, paseo, "idle_deferred");
-        } finally {
-          scheduler.releaseIdleRecheck(snapshot.id);
-        }
-      }
+      getScheduler(deps).observeIdle(snapshot.id);
+      await wakeDeferredIdleRecheckIfNeeded(deps, paseo, snapshot.id, snapshot);
     }
     return false;
   }
@@ -6621,7 +7099,6 @@ export async function handleAgentUpdateForMidTurn(
 
   // 占锁开始异步阈值判定与信号发送；影响范围：并发安全。
   tracker.markInFlight(snapshot.id);
-  const logger = deps.logger ?? console;
   try {
     // 读取插件最新配置并叠加 AGENT_CTX_* 环境变量覆盖；影响范围：实时阈值对齐。
     const storedSettings = await deps.getSettings();
