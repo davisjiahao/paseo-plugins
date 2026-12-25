@@ -184,6 +184,7 @@ function createMockPaseo(options: {
       get archivedAt() { return getState()?.snapshot.archivedAt ?? null; },
       get activeTurn() { return getState()?.snapshot.activeTurn ?? null; },
       get lastUsage() { return getState()?.snapshot.lastUsage ?? null; },
+      address: { serverId: "synthetic-b2", agentId: id },
       current: () => getState()?.snapshot ?? null,
       refresh: async () => {
         const st = getState();
@@ -2802,10 +2803,92 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
       const subHolder: {
         fn: ((state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) | null;
       } = { fn: null };
+      const inFlightMarkerOps = new Set<Promise<unknown>>();
+      const markerWaiters = new Set<() => void>();
+      const markerErrors: unknown[] = [];
+      let readCalls = 0;
+      let syncCalls = 0;
+      const notifyMarkerWaiters = () => {
+        for (const wake of [...markerWaiters]) wake();
+      };
+      const trackMarkerOp = <T>(promise: Promise<T>): Promise<T> => {
+        inFlightMarkerOps.add(promise);
+        const finish = () => {
+          inFlightMarkerOps.delete(promise);
+          notifyMarkerWaiters();
+        };
+        void promise.then(finish, (error) => {
+          markerErrors.push(error);
+          finish();
+        });
+        notifyMarkerWaiters();
+        return promise;
+      };
+      const waitForMarkerSync = async (
+        minReads: number,
+        minSyncs: number,
+        label: string,
+        timeoutMs = 5_000,
+      ) => {
+        const formatTimeout = async () => {
+          const entries = await fs.readdir(storeReloaded.silentHooksDir).catch((err) => [String(err)]);
+          return new Error(
+            `Timed out after ${timeoutMs}ms waiting for ${label}: ` +
+              `readCalls=${readCalls}/${minReads}, syncCalls=${syncCalls}/${minSyncs}, ` +
+              `inFlight=${inFlightMarkerOps.size}, dir=${JSON.stringify(entries)}`,
+          );
+        };
+        const deadline = Date.now() + timeoutMs;
+        while (true) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (readCalls >= minReads && syncCalls >= minSyncs && inFlightMarkerOps.size === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (readCalls >= minReads && syncCalls >= minSyncs && inFlightMarkerOps.size === 0) {
+              if (markerErrors.length > 0) throw new AggregateError(markerErrors, label);
+              return;
+            }
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            throw await formatTimeout();
+          }
+          await new Promise<void>((resolve, reject) => {
+            const wake = () => {
+              clearTimeout(timer);
+              markerWaiters.delete(wake);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              markerWaiters.delete(wake);
+              void formatTimeout().then(reject, reject);
+            }, remaining);
+            markerWaiters.add(wake);
+          });
+        }
+      };
+      const origSyncAll = storeReloaded.syncAllSilentHookMarkers.bind(storeReloaded);
+      const origSyncCold = storeReloaded.syncColdPendingConfigs.bind(storeReloaded);
+      storeReloaded.syncAllSilentHookMarkers = (...args) => {
+        syncCalls += 1;
+        return trackMarkerOp(origSyncAll(...args));
+      };
+      storeReloaded.syncColdPendingConfigs = (...args) => {
+        syncCalls += 1;
+        return trackMarkerOp(origSyncCold(...args));
+      };
       const fakeServer = {
         paseo: { agents: { ref: () => ({}) } },
         registerSettings: () => ({
-          read: async () => ({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }, revision: "1" }),
+          read: () => {
+            readCalls += 1;
+            return trackMarkerOp(
+              Promise.resolve({
+                status: "ready" as const,
+                values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" as const },
+                revision: "1",
+              }),
+            );
+          },
           subscribe: (fn: (state: { status: "ready"; values: ContextHandoffSettings; revision: string }) => void) => {
             subHolder.fn = fn;
             return () => undefined;
@@ -2819,18 +2902,27 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         env: {},
         thresholdEnvFile: null,
       });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(subHolder.fn);
-      subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "auto" }, revision: "2" });
-      await new Promise((r) => setTimeout(r, 30));
-      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), []);
-      subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }, revision: "3" });
-      await new Promise((r) => setTimeout(r, 30));
-      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), [`${conv2}.json`]);
-      subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: false, mainHandoffTriggerMode: "smart" }, revision: "4" });
-      await new Promise((r) => setTimeout(r, 30));
-      assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), []);
-      disposeServer();
+      try {
+        await waitForMarkerSync(2, 1, "startup restore & settings read");
+        assert.ok(subHolder.fn);
+        const beforeRev2 = syncCalls;
+        subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "auto" }, revision: "2" });
+        await waitForMarkerSync(2, beforeRev2 + 1, "settings revision 2 (auto)");
+        assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), []);
+        const beforeRev3 = syncCalls;
+        subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }, revision: "3" });
+        await waitForMarkerSync(2, beforeRev3 + 1, "settings revision 3 (smart)");
+        assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), [`${conv2}.json`]);
+        const beforeRev4 = syncCalls;
+        subHolder.fn({ status: "ready", values: { ...DEFAULT_SETTINGS, enabled: false, mainHandoffTriggerMode: "smart" }, revision: "4" });
+        await waitForMarkerSync(2, beforeRev4 + 1, "settings revision 4 (disabled)");
+        assert.deepEqual(await fs.readdir(storeReloaded.silentHooksDir), []);
+      } finally {
+        await waitForMarkerSync(0, 0, "cleanup drain").catch(() => undefined);
+        disposeServer();
+        storeReloaded.syncAllSilentHookMarkers = origSyncAll;
+        storeReloaded.syncColdPendingConfigs = origSyncCold;
+      }
 
       // 8) 忽略/清理 pendingSilentInPlace 同步清理 marker
       await storeReloaded.syncAllSilentHookMarkers(true);
@@ -2928,6 +3020,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
             archivedAt: null,
             activeTurn: null,
             lastUsage: { contextWindowUsedTokens: 0 },
+            address: { serverId: "synthetic-b2", agentId: agentId },
             current: () => fakeSnapshot,
             refresh: async () => ({ agent: fakeSnapshot }),
             timeline: {
@@ -3152,6 +3245,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
             archivedAt: null,
             activeTurn: null,
             lastUsage: { contextWindowUsedTokens: 0 },
+            address: { serverId: "synthetic-b2", agentId: agentId },
             current: () => currentSnapshot,
             refresh: async () => ({ agent: currentSnapshot }),
             timeline: {
@@ -3333,6 +3427,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
             archivedAt: null,
             activeTurn: null,
             lastUsage: { contextWindowUsedTokens: 0 },
+            address: { serverId: "synthetic-b2", agentId },
             current: () => snapshot,
             refresh: async () => ({ agent: snapshot }),
             timeline: {
@@ -3352,6 +3447,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         },
       } as unknown as PaseoServerLike;
 
+      const switchCalls: Array<{ id: string; messageId?: string }> = [];
       const deps: HandoffEngineDeps = {
         store,
         scheduler,
@@ -3359,8 +3455,10 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         env: {},
         thresholdEnvFile: null,
         getSettings: () => ({ ...DEFAULT_SETTINGS, enabled: true, mainHandoffTriggerMode: "smart" }),
-        executeInPlaceSwitch: async () =>
-          ({ ok: false, kind: "confirmed_failure", code: "connect_failed" }) as never,
+        executeInPlaceSwitch: async (id, req) => {
+          switchCalls.push({ id, messageId: req.messageId });
+          return { ok: false, kind: "confirmed_failure", code: "connect_failed" } as never;
+        },
       };
 
       await handleAgentTurnAfter(
@@ -3382,11 +3480,23 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         fakePaseo,
       );
 
+      assert.equal(switchCalls.length, 1);
+      assert.equal(switchCalls[0]!.id, agentId);
+      assert.equal(switchCalls[0]!.messageId, "context-handoff-in-place:main-hook-p1-fail:t1");
+      const stateAfter = await store.getAgentState(agentId);
+      assert.equal(stateAfter.pendingInPlaceSwitch, undefined);
+      assert.equal(stateAfter.pendingSilentInPlace?.transientRetryCount, 1);
+      assert.equal(
+        stateAfter.pendingSilentInPlace?.retainedInterceptedMessages?.[0]?.userMessage,
+        "帮我查一下失败原因",
+      );
+      assert.equal(await store.hasSilentInterceptReceipt(agentId), false);
       const failedNotices = appendedItems.filter((item) => item.kind === IN_PLACE_HANDOFF_NOTICE_KIND);
       assert.equal(failedNotices.length, 1);
       assert.equal(failedNotices[0]!.data.status, "failed");
       assert.equal(failedNotices[0]!.data.mode, "native_switch");
       const reason = String(failedNotices[0]!.data.reason ?? "");
+      assert.ok(reason.includes("原地切换连接失败，请重试"));
       assert.ok(reason.includes("上条消息已被拦截未发出，请重发消息或点击输入框底栏「立即切换」"));
       assert.ok(!reason.includes("草稿已保留"));
     } finally {
@@ -3567,6 +3677,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
             archivedAt: null,
             activeTurn: null,
             lastUsage: { contextWindowUsedTokens: 0 },
+            address: { serverId: "synthetic-b2", agentId },
             current: () => snapshot,
             refresh: async () => ({ agent: snapshot }),
             timeline: {
@@ -3605,6 +3716,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         mainHandoffTriggerMode: "smart",
       };
       let stateChangedCount = 0;
+      const switchCalls: Array<{ id: string; messageId?: string }> = [];
       const deps: HandoffEngineDeps = {
         store,
         scheduler,
@@ -3615,8 +3727,10 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         onSilentHandoffStateChange: () => {
           stateChangedCount += 1;
         },
-        executeInPlaceSwitch: async () =>
-          ({ ok: true, targetSessionId: "new-sess", messageId: "r1" }) as never,
+        executeInPlaceSwitch: async (id, req) => {
+          switchCalls.push({ id, messageId: req.messageId });
+          return { ok: true, targetSessionId: "new-sess", messageId: "r1" } as never;
+        },
       };
 
       // 消费前快照须透出 sourceProvider 以供客户端判断在途宽限窗资格
@@ -3642,12 +3756,22 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
         fakePaseo,
       );
 
+      assert.equal(switchCalls.length, 1);
+      assert.equal(switchCalls[0]!.id, agentId);
+      assert.equal(switchCalls[0]!.messageId, "r1");
       assert.ok(stateChangedCount >= 1);
       const stateAfter = await store.getAgentState(agentId);
+      assert.equal(stateAfter.pendingSilentInPlace, undefined);
+      assert.equal(await store.hasSilentInterceptReceipt(agentId), false);
+      assert.equal(stateAfter.pendingInPlaceSwitch?.phase, "dispatched");
+      assert.equal(stateAfter.pendingInPlaceSwitch?.resumeMessageId, "r1");
+      assert.equal(stateAfter.pendingInPlaceSwitch?.recovery?.serverId, "synthetic-b2");
+      assert.equal(stateAfter.pendingInPlaceSwitch?.recovery?.sourceAgentId, agentId);
       assert.deepEqual(stateAfter.hookInterceptedAtMs, [exactNoticeTs]);
 
       // 启用态透出精确通知毫秒时间戳（绝非模糊 receipt.interceptedAtMs）
       const snapEnabled = silentHandoffStateSnapshotSchema.parse(await getSilentHandoffState(deps));
+      assert.deepEqual(snapEnabled.pendingInPlace, []);
       assert.deepEqual(snapEnabled.hookInterceptedAtMs?.[agentId], [exactNoticeTs]);
 
       // 关闭插件 / 切到 auto 模式后：pending 清空，但历史 hookInterceptedAtMs 必须保留透出，防止历史误报反弹
@@ -3862,6 +3986,7 @@ describe("Client silent-handoff controller: A1 auto-attach & B1 composer pills +
               archivedAt: null,
               activeTurn: null,
               lastUsage: { contextWindowUsedTokens: 0 },
+              address: { serverId: "synthetic-b2", agentId: params.agentId },
               current: () => snap,
               refresh: async () => ({ agent: snap }),
               timeline: {

@@ -138,6 +138,7 @@ function makeFakePaseo(
           get lastUsage() {
             return snapshotRef.current.lastUsage ?? null;
           },
+          address: { serverId: "synthetic-b2", agentId: id },
           current: () => snapshotRef.current,
           refresh: async () => ({ agent: { ...snapshotRef.current } }),
           commands: async () => ({ commands: [] }),

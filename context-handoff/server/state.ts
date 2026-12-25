@@ -90,6 +90,15 @@ export interface PendingInPlaceSwitchRecord extends PendingInPlaceCompactRecord 
   targetModeId: string;
   targetThinkingOptionId?: string;
   phase: "prepared" | "dispatched" | "unconfirmed";
+  /** 旧记录没有宿主身份，只允许结算原回执。 */
+  recovery?: {
+    serverId: string;
+    sourceAgentId: string;
+    status: "pending" | "paused" | "dispatching" | "rpc_rejected" | "unknown" | "conflict" | "received" | "running";
+    receivedTurnId?: string;
+    corrected?: boolean;
+    rpcRejected?: boolean;
+  };
   firstOutcome?: { turnId: string; kind: "completed" | "failed" | "canceled" };
 }
 
@@ -112,6 +121,8 @@ export interface RetainedInterceptedMessage {
   id: string;
   userMessage: string;
   interceptedAtMs: number;
+  /** 所属源回合 ID，用于在跨代合并留存未重放消息时保留每条消息的真实代次归属。 */
+  sourceTurnId?: string;
 }
 
 /** 暂存拦截消息最大保留条数。 */
@@ -131,10 +142,15 @@ export function mergeRetainedInterceptedMessages(
     if (typeof item.interceptedAtMs !== "number" || !Number.isFinite(item.interceptedAtMs)) continue;
     if (seen.has(item.id)) continue;
     seen.add(item.id);
+    const sourceTurnId =
+      typeof item.sourceTurnId === "string" && item.sourceTurnId.trim().length > 0
+        ? item.sourceTurnId.trim()
+        : undefined;
     merged.push({
       id: item.id,
       userMessage: item.userMessage,
       interceptedAtMs: Math.floor(item.interceptedAtMs),
+      ...(sourceTurnId ? { sourceTurnId } : {}),
     });
   }
   return merged.length > MAX_RETAINED_INTERCEPTED_MESSAGES
@@ -201,10 +217,31 @@ export interface AgentHandoffRecord {
   /** 原会话同 Provider /compact 已发送、待确认压缩完成并注入摘要的持久化记录；重载或重复回调绝不重发 /compact。 */
   pendingInPlaceCompact?: PendingInPlaceCompactRecord;
   pendingInPlaceSwitch?: PendingInPlaceSwitchRecord;
+  lastSwitchReceipt?: {
+    serverId: string; sourceAgentId: string; sourceTurnId: string; messageId: string;
+    turnId?: string; status: "completed" | "failed" | "canceled" | "superseded";
+  };
+  /** 仅原生切换明确未发出时可占位。未知阶段只告警，不恢复调用。 */
+  nativeFallback?: {
+    serverId: string; sourceTurnId: string; messageId: string; successorId?: string;
+    phase: "creating" | "created" | "sending" | "sent" | "blocked";
+    parentNotice?: "pending" | "notified" | "unknown";
+    notice: Pick<PendingInPlaceCompactRecord, "role" | "strategy" | "resolvedProviderModel" | "handoffFilePath" | "preCompactTokens" | "sourceTurnId">;
+  };
   /** 路径 A1：主会话静默新建后继会话的待接续记录（存于 successorId 对应条目中）。 */
   pendingSilentNewSession?: PendingSilentNewSessionRecord;
   /** 路径 B1：主会话静默原地交接的待切换记录（存于原会话 agentId 对应条目中）。 */
   pendingSilentInPlace?: PendingSilentInPlaceRecord;
+  /** 静默入口因宿主身份缺失、已有接力冲突或 superseded 先结清后迟到拒绝停止拦截后，保留供人工核实的未重放原消息与诊断（不自动重放、不武装 marker）。 */
+  unreplayedSilentIntercept?: {
+    sourceTurnId: string;
+    reason: "missing_identity" | "existing_handoff" | "superseded_late_reject";
+    handoffFilePath: string;
+    messages: RetainedInterceptedMessage[];
+    recordedAt: string;
+  };
+  /** 拒签只用于同一来源轮提示去重，不占用有效交接记录。 */
+  lastSwitchRefusalTurnId?: string;
   lastInPlaceResumeTurnId?: string;
   /** 最近一次已发起或收口原会话交接的源回合 ID，防重复回调或重载后同回合重发。 */
   lastInPlaceHandoffTurnId?: string;
@@ -1104,9 +1141,21 @@ export class HandoffStateStore {
     }
   }
 
-  /** 静默清理指定 agentId 的拦截回执文件（归档等终态收口用）。 */
-  async clearSilentInterceptReceipt(agentId: string): Promise<void> {
-    await unlink(this.getSilentInterceptReceiptPath(agentId)).catch(() => undefined);
+  /** 静默清理指定 agentId 的拦截回执文件；传入 expectedTurnId 时仅清理匹配该回合的同代回执，避免误删新代回执。 */
+  async clearSilentInterceptReceipt(agentId: string, expectedTurnId?: string): Promise<void> {
+    const receiptPath = this.getSilentInterceptReceiptPath(agentId);
+    if (expectedTurnId) {
+      try {
+        const raw = await readFile(receiptPath, "utf8");
+        const parsed = JSON.parse(raw) as { sourceTurnId?: unknown } | null;
+        if (!parsed || typeof parsed !== "object" || parsed.sourceTurnId !== expectedTurnId) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+    await unlink(receiptPath).catch(() => undefined);
   }
 
   /**
@@ -1268,11 +1317,19 @@ export class HandoffStateStore {
   }
 
   /** 仅消费本次切换。源回合和续接首轮都防重，后续新任务可以再次交接。 */
-  async finishInPlaceSwitch(agentId: string, messageId?: string, provider?: string): Promise<boolean> {
+  async finishInPlaceSwitch(agentId: string, messageId?: string, provider?: string,
+    status?: "completed" | "failed" | "superseded"): Promise<boolean> {
     return this.mutateState(state => {
       const record = state.agents[agentId];
       const pending = record?.pendingInPlaceSwitch;
       if (!pending || (messageId && pending.resumeMessageId !== messageId)) return false;
+      if (status && pending.recovery) {
+        record.lastSwitchReceipt = {
+          serverId: pending.recovery.serverId, sourceAgentId: agentId, sourceTurnId: pending.sourceTurnId,
+          messageId: pending.resumeMessageId, turnId: pending.firstOutcome?.turnId,
+          status: status === "failed" && pending.firstOutcome?.kind === "canceled" ? "canceled" : status,
+        };
+      }
       delete record.pendingInPlaceSwitch;
       record.handoffDone = false;
       if (provider) {

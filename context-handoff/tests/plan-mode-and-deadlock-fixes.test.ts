@@ -108,6 +108,7 @@ function makeHarness(
       get lastUsage() {
         return getSnap()?.lastUsage ?? null;
       },
+      address: { serverId: "synthetic-b2", agentId: id },
       current: () => getSnap(),
       refresh: async () => {
         const cur = getSnap();
