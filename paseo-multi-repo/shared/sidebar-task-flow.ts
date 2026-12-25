@@ -194,6 +194,7 @@ export interface ClassifySidebarTaskTrackInput {
 }
 
 export interface BuildTaskFlowModelInput {
+  readonly assistantAgentKeys?: ReadonlySet<string>;
   readonly workspaces: readonly TaskFlowWorkspaceInput[];
   readonly agentsByWorkspaceKey: ReadonlyMap<string, readonly TaskFlowAgentInput[]>;
   readonly multiRepoByWorkspaceKey: ReadonlyMap<string, MultiRepoMeta>;
@@ -831,7 +832,7 @@ function resolveSessionStatus(
   track: TaskTrack,
 ): { readonly statusTone: TaskFlowStatusTone; readonly statusLabel: string } {
   if (agent.requiresAttention && agent.attentionReason === "permission") {
-    return { statusTone: "danger", statusLabel: "待审批" };
+    return { statusTone: "danger", statusLabel: "待确认" };
   }
   if (agent.status === "error" || (agent.requiresAttention && agent.attentionReason === "error")) {
     return { statusTone: "danger", statusLabel: "异常" };
@@ -1106,7 +1107,7 @@ function classifyWorkspaceTask(
     return {
       group: "needs_me",
       urgencyRank: 10,
-      statusText: "等待权限审批 · 需拍板",
+      statusText: "权限待确认",
       statusTone: "danger",
       targetAction: "open_agent",
       targetAgentId: permissionAgent.id,
@@ -1352,6 +1353,7 @@ function mapExternalTaskToCard(item: ExternalTaskFeedItem): TaskFlowCard {
  * 严格收紧「已交付」、拆分 3 天自动降温项、保留完整多会话列表，并精确统计未入流纯空底层目录数。
  */
 export function buildTaskFlowModel({
+  assistantAgentKeys,
   workspaces,
   agentsByWorkspaceKey,
   multiRepoByWorkspaceKey,
@@ -1383,9 +1385,23 @@ export function buildTaskFlowModel({
     }
 
     const meta = multiRepoByWorkspaceKey.get(wsKey);
-    const rawVisibleAgents = (agentsByWorkspaceKey.get(wsKey) ?? []).filter(
+    const workspaceAgents = (agentsByWorkspaceKey.get(wsKey) ?? []).filter(
       (a) => !a.background && !isArchivedTaskFlowAgent(a),
     );
+    // 助理只进入可检索的会话索引，不生成研发卡，也不改变同一工作区的研发归类。
+    const rawVisibleAgents = workspaceAgents.filter(agent => {
+      if (!assistantAgentKeys?.has(makeScopedKey(agent.hostId, agent.id))) return true;
+      const updatedAtMs = getAgentActivityMs(agent);
+      const title = sanitizeTaskFlowText(agent.title ?? "", 72) || "助理会话";
+      dailyItems.push({
+        key: `${wsKey}:${agent.id}`, workspaceId: ws.id, hostId: ws.hostId, agentId: agent.id,
+        title, status: agent.status, dailyCategory: resolveDailyCategory(ws, agent, title, false),
+        issueIdentifier: extractSessionIssueIdentifier(meta, ws, agent, melosWatchBindings),
+        ...resolveSessionStatus(agent, "daily"), updatedAtMs, relativeTime: formatRelativeTaskTime(updatedAtMs, nowMs),
+      });
+      return false;
+    });
+    if (!meta && workspaceAgents.length && !rawVisibleAgents.length) continue;
     const displayAgents = rawVisibleAgents.filter(shouldShowAgentInTaskFlow);
 
     const isConversation = isConversationWorkspace(
@@ -1751,6 +1767,10 @@ export interface DchatTwinSummaryUrgentItem {
  * 归一化后的 D-Chat 数字分身侧栏摘要（含 TTL 过期标记 `stale` 与可选 V0.4 扩展字段）。
  */
 export interface DchatTwinSidebarSummary {
+  readonly personalScope?:"dchat-local";
+  readonly verified?:boolean;
+  readonly lastApprovalAt?:string;
+  readonly lastReceiveAt?:string;
   readonly version: 1;
   readonly updatedAt: string;
   readonly stale: boolean;
@@ -1829,13 +1849,15 @@ export function filterDchatTwinUrgentItems(
   query: string,
 ): readonly DchatTwinSummaryUrgentItem[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) return items;
-  return items.filter((item) =>
+  const unique = [...new Map(items.map(item => [item.id, item])).values()];
+  if (!needle) return unique;
+  return unique.filter((item) =>
     matchesNeedle(
       [
         item.title,
         item.senderName,
         item.linkedIssueIdentifier,
+        item.id,
         item.displayRef,
         item.aiSummary,
         extractDchatUrgentDisplayRef(item) ?? undefined,

@@ -233,6 +233,8 @@ export function readDchatTwinSidebarSummary(
 
     return {
       version: 1,
+      ...(data.personalScope ? {personalScope:data.personalScope,verified:data.verified,
+        lastApprovalAt:data.lastApprovalAt,lastReceiveAt:data.lastReceiveAt}:{}),
       updatedAt: new Date(updatedAtMs).toISOString(),
       stale,
       listening: data.listening,

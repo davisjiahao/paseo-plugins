@@ -126,18 +126,22 @@ import {
 } from "../../shared/sidebar-task-flow";
 import { TaskFlowSidebar } from "./TaskFlowSidebar";
 import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots + 项目工作区）
-import { PersonalAssistantSection } from "./PersonalAssistantSection"; // 筛选栏上方单层「个人助理」卡片 + 默认收起的独立会话管理面板
+import { assistantGroup, assistantFolderPreference } from "./assistant-rows";
+import { PersonalAssistantSection } from "./PersonalAssistantSection"; // 筛选栏上方单层「个人助理」卡片 + 独立会话管理面板
 import {
   buildPersonalAssistantCreateMetadata,
+  isAssistantTaskPendingConfirm,
   resolveHermesCreateProviderModelAsync,
+  resolveOpenedAssistantWorkspace,
   resolvePersonalAssistantCreateWorkspace,
+  type OpenedWorkspaceLike,
   resolvePersonalAssistantState,
+  projectAssistantRows,
   subscribeHostAgentPendingPermissions,
 } from "./personal-assistant-model";
 import {
   BOTS_TEAMS_QUERY_KEY,
   buildEffectiveBotsAndSessions,
-  buildMissingWorkspaceMetadataPatch,
   collectManagedBotWorkspaceDirs,
   isLocalManagedBotWorkspace,
   matchBotForWorkspace,
@@ -260,8 +264,8 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   ) => void;
   /** 需求 5：Bot 详情抽屉进入本插件内置完整配置页兜底入口。 */
   readonly onOpenBotConfigScreen?: (botId: string) => void;
-  /** 可选：打开 Work Hub D-Chat 数字分身收件箱回调（缺省走 Web URL 参数路由或降级点击 Work Hub 导航项）。 */
-  readonly onOpenDchatTwin?: (dchatItemId?: string) => Promise<void> | void;
+  /** 可选：打开 Work Hub DChat收件箱回调（缺省走 Web URL 参数路由或降级点击 Work Hub 导航项）。 */
+  readonly onOpenDchatTwin?: (dchatItemId?: string, summaryHostId?: string) => Promise<void> | void;
 }
 
 const QUICK_CREATE_LOCK_MS = 3_000; // 改动原因：MOB001-T02 定义 #8 快捷创建后置跳转失败防重送锁时长（3000ms）；业务背景：创建落盘后 3 秒内同 key 重复点击不重发创建 RPC；影响范围：executeQuickCreateSessionFlow
@@ -3492,24 +3496,6 @@ export function buildBotSessionCreateOptions(
   };
 }
 
-/**
- * 安全写入工作区双轨元数据（兼容不支持 `entityMetadata` 的旧宿主，失败不阻断建会话或导航；
- * 若当前快照元数据已与目标补丁一致，则直接跳过冗余 RPC）。
- */
-async function setWorkspaceMetadataSafely(
-  handle: { readonly setMetadata?: (patch: Record<string, string>) => Promise<void> } | null | undefined,
-  patch: Record<string, string>,
-  currentMetadata?: Readonly<Record<string, unknown>> | null,
-): Promise<void> {
-  if (!handle || typeof handle.setMetadata !== "function") return;
-  const missingPatch = buildMissingWorkspaceMetadataPatch(currentMetadata, patch);
-  if (!missingPatch) return;
-  try {
-    await handle.setMetadata(missingPatch);
-  } catch {
-    // 旧宿主可能未启用 entityMetadata，保留创建参数/目录兜底，不阻断主流程
-  }
-}
 
 /**
  * 格式化 Bot 面板内 1 级平铺会话行标题：
@@ -5020,22 +5006,6 @@ export function MultiRepoSidebar({
     queryFn: () => listBotsAndTeams({}),
     staleTime: 30_000,
   });
-  // 任务流视图轻量轮询 Work Hub D-Chat 数字分身只读摘要（fail-open，非任务流视图暂停请求）
-  const dchatTwinSummaryQuery = useQuery({
-    queryKey: DCHAT_TWIN_SUMMARY_QUERY_KEY,
-    queryFn: async () => {
-      try {
-        const res = await getDchatTwinSidebarSummary({});
-        return res && res.version === 1 && Array.isArray(res.urgentItems) ? res : null;
-      } catch {
-        return null;
-      }
-    },
-    enabled: uiState.sidebarViewMode === "tasks",
-    staleTime: 30_000,
-    refetchInterval: uiState.sidebarViewMode === "tasks" ? 30_000 : false,
-    retry: false,
-  });
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [drawerBot, setDrawerBot] = useState<BotEntry | null>(null);
   const [updatingBotTrack, setUpdatingBotTrack] = useState(false);
@@ -5077,6 +5047,22 @@ export function MultiRepoSidebar({
   );
   // 只使用当前侧栏已确认的 self，不允许在点击后另查主机并沿用旧空绑定。
   const assistantHostId = hostDirectoryQuery.data?.self?.serverId?.trim() || null;
+  // 两个视图共用本机只读摘要，切换视图不重建订阅。
+  const dchatTwinSummaryQuery = useQuery({
+    queryKey: [...DCHAT_TWIN_SUMMARY_QUERY_KEY, assistantHostId],
+    enabled: Boolean(assistantHostId),
+    queryFn: async () => {
+      try {
+        const res = await getDchatTwinSidebarSummary({});
+        return res && res.version === 1 && Array.isArray(res.urgentItems) ? res : null;
+      } catch {
+        return null;
+      }
+    },
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    retry: false,
+  });
   const canCreateAssistantSession = !!assistantHostId && isPersonalAssistantBindingReady();
   const currentHostIdRef = useRef(assistantHostId);
   currentHostIdRef.current = assistantHostId;
@@ -5265,6 +5251,7 @@ export function MultiRepoSidebar({
   const pendingCreatedAssistantRef = useRef<{
     readonly hostId: string;
     readonly agentId: string;
+    readonly intent?: DailyCategory;
   } | null>(null); // S4：创建成功但后置导航抛错时暂存已创建 ID，重试仅打开不重复建单
   const [abandonEmptyTarget, setAbandonEmptyTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 防误删空多仓二次确认弹窗目标
   const [unlockPlanningTarget, setUnlockPlanningTarget] = useState<MultiRepoWorkspaceTarget | null>(null); // 跳过拉仓解锁对话确认弹窗目标
@@ -5471,6 +5458,9 @@ export function MultiRepoSidebar({
         parentAgent: a.parentAgent ? { id: a.parentAgent.id, key: a.parentAgent.key, hostId: a.parentAgent.hostId } : null,
         parentAgentId: a.parentAgentId,
         archivedAt: (a as { archivedAt?: string | null }).archivedAt ?? null,
+        // 兼容可选的当前轮起点；不以创建时间或最后活跃时间兜底。
+        currentTurnStartedAt: "currentTurnStartedAt" in a && typeof a.currentTurnStartedAt === "string"
+          ? a.currentTurnStartedAt : undefined,
         pendingPermissionsCount: Array.isArray((a as { pendingPermissions?: readonly unknown[] }).pendingPermissions)
           ? (a as { pendingPermissions?: readonly unknown[] }).pendingPermissions!.length
           : 0,
@@ -5547,12 +5537,6 @@ export function MultiRepoSidebar({
       projectRefByScopedId: byScopedId,
     };
   }, [projectGroups]);
-
-  // 检索固定区 `.paseo-chat` 对应的 ProjectRef，支持在 0 会话时直达新建入口
-  const chatProjects = useProjects({
-    where: (pr) => isChatFolderPath(pr.rootPath),
-    orderBy: ["displayName", "asc"],
-  });
 
   // 仅向当前安装 Host 查询多仓元数据，避免跨 Host ID 混用
   const currentHostWorkspaceIds = useMemo(
@@ -5853,13 +5837,51 @@ export function MultiRepoSidebar({
     };
   }, [currentHostId, currentHostSingleDirs, resolveGitProjects, singleDirsKey]);
 
-  // 构建统一侧边栏模型（单仓按真实项目分组、多仓同级混排、拆分 .paseo-chat 与 Bots 固定置顶区）
+  const hasSearchQuery = searchQuery.trim().length > 0; // 改动原因：统一搜索态标志，临时展开折叠区并禁用折叠按钮防止退出搜索后延迟翻转；业务背景：BO-02 收口修复；影响范围：固定置顶区折叠控制
+  const snapshotBots = useMemo(
+    () => Array.isArray(botsTeamsQuery.data?.bots) ? botsTeamsQuery.data.bots : [],
+    [botsTeamsQuery.data?.bots],
+  );
+
+  const managedBotDirs = useMemo(() => collectManagedBotWorkspaceDirs(snapshotBots), [snapshotBots]);
+
+  // 个人助理（Hermes ACP）常驻会话状态解析：按 Host 隔离、排除已知 Bot 与项目主控、去重统计关联任务，绝不依赖 paseo-bots
+  const personalAssistantState = useMemo(
+    () =>
+      resolvePersonalAssistantState({
+        agents,
+        workspaces: [...workspaces, ...backgroundWorkspaces],
+        currentHostId: assistantHostId,
+        persistedBindingByHost: uiState.personalAssistantBindingByHost,
+        managedBotDirs,
+        pendingPermissionsCountByAgentKey: livePendingPermissionsByKey,
+      }),
+    [
+      agents,
+      backgroundWorkspaces,
+      assistantHostId,
+      livePendingPermissionsByKey,
+      managedBotDirs,
+      uiState.personalAssistantBindingByHost,
+      workspaces,
+    ],
+  );
+
+  const [folderChoices,setFolderChoices] = useState<Record<string,boolean>>({});
+  const boundAssistant = personalAssistantState.status==="bound" ? personalAssistantState.primarySession : null;
+  const assistantRows = useMemo(
+    () => projectAssistantRows(personalAssistantState, workspaces),
+    [personalAssistantState, workspaces],
+  );
+
   const sidebarModel = useMemo(
     () =>
       buildUnifiedSidebarModel({
         workspaces,
         multiRepoMap,
         agents,
+        assistantAgentKeys: assistantRows.assistantAgentKeys,
+        primaryWorkspaceKey: boundAssistant?.workspaceId ? toHostScopedKey(boundAssistant.hostId,boundAssistant.workspaceId) : undefined,
         projects: projectSnapshots,
         gitProjectByScopedDir,
         activeWorkspaceKey,
@@ -5869,6 +5891,8 @@ export function MultiRepoSidebar({
     [
       activeWorkspaceKey,
       agents,
+      boundAssistant,
+      assistantRows.assistantAgentKeys,
       gitProjectByScopedDir,
       multiRepoMap,
       projectSnapshots,
@@ -6027,152 +6051,6 @@ export function MultiRepoSidebar({
     [activeAgentKey, selectedAgentRow, visibleAgentRowIdentities],
   );
 
-  // 固定入口「新建对话」：优先复用已有 `.paseo-chat` 工作区并写入日常轨元数据，写周报/随手问时可创建带显式 dailyCategory 的独立会话
-  const handleNewChat = useCallback(async (options?: { readonly dailyCategory?: DailyCategory }) => {
-    if (openingChat) return;
-    const requestedCategory = options?.dailyCategory;
-    const targetCategory: DailyCategory = requestedCategory ?? "quick_ask";
-    const preferredChatProject =
-      (currentHostId ? chatProjects.find((p) => p.hostId === currentHostId) : null) ??
-      chatProjects[0] ??
-      null;
-    const chatWs = sidebarModel.chatEntries[0]?.workspace ?? null;
-
-    const createTaggedChatAgent = async (
-      wsHandle: ReturnType<PluginPaseoApi["workspaces"]["ref"]>,
-      hostId: string,
-      workspaceId: string,
-      workspaceDir: string,
-    ): Promise<boolean> => {
-      const hostClient = resolveHostClient(paseo, currentHostId, hostId);
-      const wsAgents = agents.filter((a) => a.hostId === hostId && a.workspaceId === workspaceId);
-      const hostAgents = agents.filter((a) => a.hostId === hostId);
-      const providerModel = await resolveDefaultProviderModel(hostClient, workspaceDir, [
-        ...wsAgents,
-        ...hostAgents,
-      ]);
-      if (!providerModel) return false;
-      const created = await wsHandle.agents.create(
-        buildBotSessionCreateOptions(providerModel, targetCategory),
-      );
-      setExternalPluginActive(false);
-      setClickedExternalId(null);
-      navigateAndDismiss(
-        () =>
-          navigation.openAgent({
-            kind: "agent",
-            key: toHostScopedKey(hostId, created.id),
-            hostId,
-            id: created.id,
-          }),
-        dismiss,
-        layout,
-      );
-      return true;
-    };
-
-    if (!requestedCategory && preferredChatProject) {
-      if (chatWs) {
-        void setWorkspaceMetadataSafely(
-          paseo.workspaces.ref(chatWs.ref),
-          { [TASK_TRACK_META_KEY]: "daily" },
-          chatWs.metadata,
-        );
-      }
-      try { // 改动原因：MOB001-T02 为 #3 新建对话打开项目接入 navigateAndDismiss 与异常提示；业务背景：仅移动/紧凑态且导航未抛错后收起侧栏抽屉；影响范围：handleNewChat
-        navigateAndDismiss(() => navigation.openProject(preferredChatProject), dismiss, layout); // 经统一守卫打开自由对话项目
-      } catch (error) { // 捕获同步导航异常避免静默失败且不调用 dismiss
-        const message = error instanceof Error ? error.message : String(error); // 提取错误消息
-        toast.show(`打开自由对话失败: ${message}`, { variant: "error" }); // 展示错误提示
-      } // 结束导航异常隔离
-      return;
-    }
-
-    if (chatWs) {
-      setOpeningChat(true);
-      try {
-        const wsHandle = paseo.workspaces.ref(chatWs.ref);
-        // 共享 `.paseo-chat` 工作区仅标记轨道为 daily，已有值时跳过且不阻塞后续新建会话
-        void setWorkspaceMetadataSafely(
-          wsHandle,
-          { [TASK_TRACK_META_KEY]: "daily" },
-          chatWs.metadata,
-        );
-        if (requestedCategory) {
-          try {
-            const created = await createTaggedChatAgent(
-              wsHandle,
-              chatWs.hostId,
-              chatWs.id,
-              chatWs.directory,
-            );
-            if (created) return;
-          } catch {
-            // 若当前宿主创建会话失败，回退至打开自由对话工作区不阻断用户入口
-          }
-        }
-        navigateAndDismiss(() => navigation.openWorkspace(chatWs.ref), dismiss, layout); // 经统一守卫打开自由对话工作区
-      } catch (error) { // 捕获导航异常避免静默失败且不调用 dismiss
-        const message = error instanceof Error ? error.message : String(error); // 提取错误消息
-        toast.show(`打开自由对话失败: ${message}`, { variant: "error" }); // 展示错误提示
-      } finally {
-        setOpeningChat(false);
-      }
-      return;
-    }
-
-    setOpeningChat(true);
-    try {
-      const ws = await paseo.workspaces.open(`~/${CHAT_DIR_NAME}`);
-      const targetHostId = currentHostId ?? "local";
-      await setWorkspaceMetadataSafely(ws, { [TASK_TRACK_META_KEY]: "daily" });
-      if (requestedCategory) {
-        try {
-          const created = await createTaggedChatAgent(
-            ws,
-            targetHostId,
-            ws.id,
-            ws.directory ?? `~/${CHAT_DIR_NAME}`,
-          );
-          if (created) return;
-        } catch {
-          // 回退打开目录/工作区，避免阻塞自由对话入口
-        }
-      }
-      if (ws.projectId && currentHostId) {
-        navigateAndDismiss( // 改动原因：MOB001-T02 为 #3 异步打开项目路径接入 navigateAndDismiss；业务背景：异步 open 成功后才按 layout 收起抽屉；影响范围：handleNewChat
-          () =>
-            navigation.openProject({
-              kind: "project",
-              key: toHostScopedKey(currentHostId, ws.projectId!),
-              hostId: currentHostId,
-              id: ws.projectId!,
-            }),
-          dismiss, // 透传宿主 dismiss
-          layout, // 透传宿主 layout
-        ); // 结束 navigateAndDismiss
-      } else if (currentHostId) {
-        navigateAndDismiss( // 改动原因：MOB001-T02 为 #3 异步打开工作区路径接入 navigateAndDismiss；业务背景：异步 open 成功后才按 layout 收起抽屉；影响范围：handleNewChat
-          () =>
-            navigation.openWorkspace({
-              kind: "workspace",
-              key: toHostScopedKey(currentHostId, ws.id),
-              hostId: currentHostId,
-              id: ws.id,
-            }),
-          dismiss, // 透传宿主 dismiss
-          layout, // 透传宿主 layout
-        ); // 结束 navigateAndDismiss
-      } else {
-        toast.show("已打开自由对话目录", { variant: "info" });
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      toast.show(`打开自由对话失败: ${message}`, { variant: "error" });
-    } finally {
-      setOpeningChat(false);
-    }
-  }, [agents, chatProjects, currentHostId, dismiss, layout, navigation, openingChat, paseo, sidebarModel.chatEntries, toast]); // 改动原因：MOB001-T02 补充 dismiss/layout 依赖避免闭包过期
 
   // 父侧新建会话提交序号防竞态：打开/切目标/关闭/卸载时作废旧请求，防止旧提交回写状态或误解新锁
   const createSessionSubmitSeqRef = useRef(0);
@@ -6451,9 +6329,6 @@ export function MultiRepoSidebar({
     [paseo, toast],
   );
 
-  const hasSearchQuery = searchQuery.trim().length > 0; // 改动原因：统一搜索态标志，临时展开折叠区并禁用折叠按钮防止退出搜索后延迟翻转；业务背景：BO-02 收口修复；影响范围：固定置顶区折叠控制
-  const snapshotBots = Array.isArray(botsTeamsQuery.data?.bots) ? botsTeamsQuery.data.bots : [];
-  const managedBotDirs = useMemo(() => collectManagedBotWorkspaceDirs(snapshotBots), [snapshotBots]);
 
   // V4 消费侧过滤（严禁触碰 sidebar-model.ts）：分离本插件自建 Bot 专用目录工作区，避免污染下方项目工作区树
   const { localBotWorkspaceEntries, workspaceTabUnifiedItems } = useMemo(() => {
@@ -6484,17 +6359,18 @@ export function MultiRepoSidebar({
     };
   }, [managedBotDirs, sidebarModel.unifiedItems]);
 
-  // V4：彻底干掉独立「自由对话」分组，将全部 .paseo-chat 会话 100% 无损归属至置顶主 Bot「总控调度台」
+  // 旧管理面板只接收未被个人助理承接的会话。
   const effectiveBotsState = useMemo(
     () =>
       buildEffectiveBotsAndSessions({
         bots: snapshotBots,
         botsEntries: sidebarModel.botsEntries,
         chatEntries: sidebarModel.chatEntries,
+        assistantAgentKeys: assistantRows.assistantAgentKeys,
         extraWorkspaceEntries: localBotWorkspaceEntries,
         selectedBotId,
       }),
-    [localBotWorkspaceEntries, selectedBotId, sidebarModel.botsEntries, sidebarModel.chatEntries, snapshotBots],
+    [assistantRows.assistantAgentKeys, localBotWorkspaceEntries, selectedBotId, sidebarModel.botsEntries, sidebarModel.chatEntries, snapshotBots],
   );
   const handleNewBotSession = useCallback(
     async (bot: BotEntry, options?: { readonly dailyCategory?: DailyCategory }) => {
@@ -6861,28 +6737,6 @@ export function MultiRepoSidebar({
     [dismiss, layout, navigation, reportAssistantError, toast],
   ); // 结束 handleOpenAgentWithDismiss
 
-  // 个人助理（Hermes ACP）常驻会话状态解析：按 Host 隔离、排除已知 Bot 与项目主控、去重统计关联任务，绝不依赖 paseo-bots
-  const personalAssistantState = useMemo(
-    () =>
-      resolvePersonalAssistantState({
-        agents,
-        workspaces: [...workspaces, ...backgroundWorkspaces],
-        currentHostId: assistantHostId,
-        persistedBindingByHost: uiState.personalAssistantBindingByHost,
-        managedBotDirs,
-        pendingPermissionsCountByAgentKey: livePendingPermissionsByKey,
-      }),
-    [
-      agents,
-      backgroundWorkspaces,
-      assistantHostId,
-      livePendingPermissionsByKey,
-      managedBotDirs,
-      uiState.personalAssistantBindingByHost,
-      workspaces,
-    ],
-  );
-
   const handleOpenPersonalAssistantSession = useCallback(
     (agent: SidebarAgentItem) => {
       // S1：多 Host 未解析或目标会话不属于当前确认主机时严禁跨 Host 误直达
@@ -6945,15 +6799,15 @@ export function MultiRepoSidebar({
     toast.show("已清除失效的个人助理主会话绑定", { variant: "info" });
   }, [personalAssistantState.staleBinding, personalAssistantState.targetHostId, toast]);
 
-  const openCreatedAssistant = useCallback((hostId: string, agentId: string) => {
-    pendingCreatedAssistantRef.current = { hostId, agentId };
+  const openCreatedAssistant = useCallback((hostId: string, agentId: string, intent?: DailyCategory) => {
+    pendingCreatedAssistantRef.current = { hostId, agentId, intent };
     handleOpenAgentWithDismiss(
       { kind: "agent", key: toHostScopedKey(hostId, agentId), hostId, id: agentId },
       "个人助理会话已创建，但跳转失败，请重试",
     );
   }, [handleOpenAgentWithDismiss]);
 
-  const handleNewPersonalAssistantSession = useCallback(async () => {
+  const handleNewPersonalAssistantSession = useCallback(async (intent?: "weekly_report" | "quick_ask") => {
     const targetHostId = assistantContext.hostId;
     if (
       !targetHostId || !canCreateAssistantSession || !isMountedRef.current ||
@@ -6970,8 +6824,8 @@ export function MultiRepoSidebar({
     if (bindingChanged()) return;
     setAssistantActionError(null);
     const pending = pendingCreatedAssistantRef.current;
-    if (pending?.hostId === targetHostId) {
-      openCreatedAssistant(pending.hostId, pending.agentId);
+    if (pending?.hostId === targetHostId && pending.intent === intent) {
+      openCreatedAssistant(pending.hostId, pending.agentId, intent);
       return;
     }
 
@@ -7009,8 +6863,19 @@ export function MultiRepoSidebar({
       } else {
         const openedWs = await paseo.workspaces.open(`~/${CHAT_DIR_NAME}`);
         if (isContextStale()) return;
-        targetWorkspaceId = openedWs.id;
-        targetWorkspaceDir = openedWs.directory ?? `~/${CHAT_DIR_NAME}`;
+        const openedCheck = resolveOpenedAssistantWorkspace({
+          opened: openedWs as OpenedWorkspaceLike,
+          targetHostId,
+          workspaces: allWorkspaces,
+          managedBotDirs,
+        });
+        if (!openedCheck.ok) {
+          reportAssistantError(openedCheck.message);
+          return;
+        }
+        targetWorkspaceId = openedCheck.workspaceId;
+        targetWorkspaceDir = openedCheck.directory || `~/${CHAT_DIR_NAME}`;
+        targetWorkspaceRef = openedCheck.workspace?.ref ?? null;
       }
 
       // S3：仅向目标 Host 的 Hermes ACP 按需解析完整 "provider/model"，缺失模型明确提示并阻止创建
@@ -7042,9 +6907,21 @@ export function MultiRepoSidebar({
         personalAssistantState.status === "invalid_binding";
 
       // R6：新建助理主会话与分支均写入统一专属归属元数据，与旧 Bot 自由对话分组严格隔离
+      // 使用主会话工作区和模型。模板作为会话指令，不发送消息或自动执行任务。
+      const weekly = intent === "weekly_report";
       const created = await wsHandle.agents.create({
-        config: { provider: modelResult.providerModel },
-        metadata: buildPersonalAssistantCreateMetadata(shouldBindCreated ? "primary" : "branch"),
+        config: {
+          provider: modelResult.providerModel,
+          ...(intent ? { systemPrompt: weekly
+            ? "写周报：根据用户提供的本周工作与当前工作区上下文，按进展与成果、风险与阻塞、下周计划整理。缺少信息先询问，不虚构、不外发。"
+            : "随手问：结合当前工作区和用户给出的上下文，简明回答，缺少关键信息时先询问。" } : {}),
+        },
+        ...(intent ? { title: weekly ? "写周报" : "随手问" } : {}),
+        metadata: {
+          ...buildPersonalAssistantCreateMetadata(shouldBindCreated ? "primary" : "branch"),
+          [TASK_TRACK_META_KEY]: "daily",
+          ...(intent ? { [DAILY_CATEGORY_META_KEY]: intent } : {}),
+        },
       });
 
       // S2：异步返回后核验挂载、主机、请求序号与绑定版本；过期回包保留远端会话但不改绑定不抢导航
@@ -7080,7 +6957,7 @@ export function MultiRepoSidebar({
 
       refreshMultiRepoWorkspaces();
 
-      openCreatedAssistant(targetHostId, created.id);
+      openCreatedAssistant(targetHostId, created.id, intent);
     } catch {
       if (!isContextStale()) reportAssistantError("新建个人助理会话失败，请重试");
     } finally {
@@ -7128,11 +7005,16 @@ export function MultiRepoSidebar({
       managedBotDirs,
       botsWorkspaceKeys,
     );
-    // 单独为任务流分组可见 Agent，确保受管 background Bot 会话入流且绝不污染仓库树原 workspaces / groupedAgents
+    // ACP 等待授权时快照仍可为 running。按宿主和会话复用顶部订阅，仅投影到任务流。
+    const taskFlowAgents = agents.map(agent =>
+      isAssistantTaskPendingConfirm(agent, livePendingPermissionsByKey)
+        ? { ...agent, requiresAttention: true, attentionReason: "permission" as const }
+        : agent,
+    );
     const taskFlowGroupedAgents = groupAgentsByWorkspace(
       mergedTaskFlowWorkspaces,
       multiRepoMap,
-      agents,
+      taskFlowAgents,
     );
     // 为受管 Bot 工作区注入真实 Bot 名与本地配置的 defaultTrack，避免副标签回退为「Bot」并支持按 Bot 切换轨道
     const enrichedTaskFlowWorkspaces = mergedTaskFlowWorkspaces.map((ws) => {
@@ -7161,6 +7043,7 @@ export function MultiRepoSidebar({
       : undefined;
     return buildTaskFlowModel({
       workspaces: enrichedTaskFlowWorkspaces,
+      assistantAgentKeys: assistantRows.assistantAgentKeys,
       agentsByWorkspaceKey: taskFlowGroupedAgents,
       multiRepoByWorkspaceKey: multiRepoMap,
       chatWorkspaceKeys,
@@ -7171,6 +7054,8 @@ export function MultiRepoSidebar({
     });
   }, [
     agents,
+    livePendingPermissionsByKey,
+    assistantRows.assistantAgentKeys,
     backgroundWorkspaces,
     currentHostId,
     effectiveBotsState.effectiveBots,
@@ -7354,17 +7239,6 @@ export function MultiRepoSidebar({
     [agents, handleOpenAgentWithDismiss],
   );
 
-  const handleStartTaskFlowWeeklyReport = useCallback(() => {
-    const weeklyBot = effectiveBotsState.effectiveBots.find((bot) =>
-      /周报|weekly/i.test(`${bot.name} ${bot.subtitle ?? ""}`),
-    );
-    if (weeklyBot) {
-      void handleNewBotSession(weeklyBot, { dailyCategory: "weekly_report" });
-      return;
-    }
-    void handleNewChat({ dailyCategory: "weekly_report" });
-  }, [effectiveBotsState.effectiveBots, handleNewBotSession, handleNewChat]);
-
   const handleOpenTaskFlowCard = useCallback(
     (card: TaskFlowCard) => {
       // Phase B2：外部任务卡片点击经原子信箱转发至目标插件（fail-open，不阻塞用户操作）
@@ -7442,13 +7316,14 @@ export function MultiRepoSidebar({
     ],
   );
 
-  // 打开 Work Hub D-Chat 数字分身轨道：原生直达仅在打开成功后收起抽屉一次，失败时绝不静默跳默认看板
+  // 打开 Work Hub DChat轨道：原生直达仅在打开成功后收起抽屉一次，失败时绝不静默跳默认看板
   const handleOpenDchatTwin = useCallback(
     (dchatItemId?: string) => {
+      if (assistantHostId && currentHostIdRef.current !== assistantHostId) return;
       const workHubNavItem = globalNavItems.find(
         (item) =>
           Boolean(item.testId?.toLowerCase().startsWith("plugin-sidebar-melos-hub-")) ||
-          /work hub|melos/i.test(item.label),
+          /^work hub(?:\s|$)/i.test(item.label.trim()),
       );
       const runFallback = (afterOpenFailure: boolean) => {
         if (hasWebDomAccess) {
@@ -7488,7 +7363,7 @@ export function MultiRepoSidebar({
             }
           }
           const targetUrl = buildDchatTwinSurfaceUrl(g.location?.pathname, dchatItemId);
-          if (targetUrl && typeof g.history?.pushState === "function" && typeof g.dispatchEvent === "function") {
+          if (workHubNavItem && targetUrl && typeof g.history?.pushState === "function" && typeof g.dispatchEvent === "function") {
             try {
               navigateAndDismiss(
                 () => {
@@ -7520,15 +7395,15 @@ export function MultiRepoSidebar({
         }
         // 原生端无 Web DOM 无法通过 pending 意图或 URL 参数直达分身，禁止静默点击默认 Work Hub 看板或收起抽屉
         if (afterOpenFailure) {
-          toast.show("打开 D-Chat 分身失败，请从导航进入 Work Hub → 任务 → D-Chat 分身", {
+          toast.show("未能打开待办，请前往 Work Hub → 任务流 → DChat 智能助理收件箱", {
             variant: "error",
           });
           return;
         }
         toast.show(
           hasWebDomAccess
-            ? "请从左侧导航打开 Work Hub 查看 D-Chat 分身"
-            : "无法直达 D-Chat 分身，请从导航进入 Work Hub → 任务 → D-Chat 分身",
+            ? "未找到待办入口，请确认 Work Hub 可用后进入任务流 → DChat 智能助理收件箱"
+            : "请在 Work Hub → 任务流 → DChat 智能助理收件箱查看待办",
           { variant: hasWebDomAccess ? "info" : "error" },
         );
       };
@@ -7537,7 +7412,7 @@ export function MultiRepoSidebar({
         const seq = ++dchatTwinOpenSeqRef.current;
         let openResult: Promise<void> | void;
         try {
-          openResult = onOpenDchatTwin(dchatItemId);
+          openResult = onOpenDchatTwin(dchatItemId, assistantHostId ?? undefined);
         } catch {
           // 同步异常：不收起抽屉，按目标降级或弹出明确错误指引
           runFallback(true);
@@ -7572,6 +7447,7 @@ export function MultiRepoSidebar({
       globalNavItems,
       hasWebDomAccess,
       layout,
+      assistantHostId,
       onOpenDchatTwin,
       selectExternalNavItem,
       toast,
@@ -7795,6 +7671,9 @@ export function MultiRepoSidebar({
       );
     }
 
+    const choiceKey=JSON.stringify([item.hostId,boundAssistant?.workspaceId,item.groupKey]);
+    const ownedCollapsed=assistantGroup(item,boundAssistant,hasSearchQuery,
+      folderChoices[choiceKey] ?? (item.hostId===boundAssistant?.hostId ? assistantFolderPreference(choiceKey) : undefined));
     const tempExpandedProjectGroup = Boolean(
       hasSearchQuery && sidebarModel.tempExpansion?.projectGroupKeys?.has(item.groupKey),
     );
@@ -7803,7 +7682,7 @@ export function MultiRepoSidebar({
         key={item.groupKey}
         group={item}
         collapsed={
-          tempExpandedProjectGroup || hasSearchQuery
+          ownedCollapsed!==null ? ownedCollapsed : tempExpandedProjectGroup || hasSearchQuery
             ? false
             : (Boolean(uiState.collapsedProjectGroups[item.groupKey]) && !activeSelectionExpanded.projectGroupKeys.has(item.groupKey))
         } // 改动原因：搜索态或非搜索态命中当前选中工作区/会话时渲染期临时展开所属项目分组而不写存储；业务背景：TC-SSF001-08；影响范围：ProjectGroupSection
@@ -7815,7 +7694,11 @@ export function MultiRepoSidebar({
         onToggleInactiveGroup={toggleInactiveGroup} // 改动原因：透传未活跃折叠条切换回调；业务背景：挂载点 1；影响范围：ProjectGroupSection
         mobileOrCompact={mobileOrCompact} // 改动原因：MOB001-T03 透传移动/紧凑端标志至项目分组头；影响范围：ProjectGroupSection
         palette={palette}
-        onToggleCollapse={toggleProjectGroupCollapsed}
+        onToggleCollapse={ownedCollapsed===null ? toggleProjectGroupCollapsed : () => {
+          if (hasSearchQuery) return;
+          assistantFolderPreference(choiceKey,!ownedCollapsed);
+          setFolderChoices(prev=>({...prev,[choiceKey]:!ownedCollapsed}));
+        }}
         onNewWorkspaceInProject={handleNewWorkspaceInProject}
         renderWorkspaceEntry={renderSingleWorkspaceEntry}
       />
@@ -7975,19 +7858,89 @@ export function MultiRepoSidebar({
             />
           ))}
 
-          {uiState.sidebarViewMode === "tasks" ? (
+          <PersonalAssistantSection key={personalAssistantState.targetHostId??"unbound"}
+            state={personalAssistantState}
+            viewMode={uiState.sidebarViewMode}
+            sessions={assistantRows.sessions}
+            dchatTwinSummary={dchatTwinSummaryQuery.data ?? null}
+            onOpenDchatTwin={handleOpenDchatTwin}
+            activeAgentKey={activeAgentKey}
+            openingAssistantSession={openingAssistantSession}
+            canCreateAssistantSession={canCreateAssistantSession}
+            actionError={assistantActionError}
+            onDismissActionError={() => setAssistantActionError(null)}
+            mobileOrCompact={mobileOrCompact}
+            palette={palette}
+            onOpenSession={handleOpenPersonalAssistantSession}
+            onNewAssistantSession={(intent) => void handleNewPersonalAssistantSession(intent)}
+            onBindPrimarySession={handleBindPrimaryAssistantSession}
+            onClearInvalidBinding={handleClearInvalidAssistantBinding}
+            onOpenAgentActionMenu={handleOpenAgentActionMenu}
+            renderBotsSection={(close) => (
+              <BotsUnifiedSection
+                bots={effectiveBotsState.effectiveBots}
+                activeBotId={effectiveBotsState.activeBotId}
+                sessionsByBotId={effectiveBotsState.sessionsByBotId}
+                openingChat={openingChat}
+                creatingBotId={creatingBotId}
+                mobileOrCompact={mobileOrCompact}
+                hasSearchQuery={hasSearchQuery}
+                palette={palette}
+                onSelectBot={setSelectedBotId}
+                onOpenBotDrawer={bot=>{close();setDrawerBot(bot);}}
+                onNewBotSession={(bot) => {close();void handleNewBotSession(bot);}}
+                onOpenCreateBot={()=>{close();setCreateBotOpen(true);}}
+                renderBotSessionRow={(item, index, total, _bot, _meta) => (
+                  <DirectWorkspaceAgentRow
+                    key={item.node.key}
+                    node={item.node}
+                    last={index === total - 1}
+                    botName={resolveBotWorkspaceDisplayName(item.workspace)}
+                    selectedAgentRow={effectiveSelectedAgentRow}
+                    onSelectAgentRow={handleSelectAgentRow}
+                    searchLocked={false}
+                    expandedParentAgents={uiState.expandedParentAgents}
+                    collapsedParentAgents={uiState.collapsedParentAgents}
+                    expandedParentWorkspaces={uiState.expandedParentWorkspaces}
+                    collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
+                    tempExpandedParentKeys={undefined}
+                    tempExpandedWorkspaceKeys={undefined}
+                    tempExpandedRepoKeys={undefined}
+                    collapsedMultiRepos={uiState.collapsedMultiRepos}
+                    focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
+                    activeWorkspaceKey={activeWorkspaceKey}
+                    activeAgentKey={activeAgentKey}
+                    creatingRepoKey={creatingRepoKey}
+                    mobileOrCompact={mobileOrCompact}
+                    compactLayout={Boolean(layout?.compact)}
+                    compactInBotPanel={true}
+                    flattenSubSessions={true}
+                    reserveChevronSlot={false}
+                    themeColors={theme.colors}
+                    palette={palette}
+                    onOpenWorkspace={handleOpenWorkspaceWithDismiss}
+                    onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
+                    onOpenAgent={ref=>{close();handleOpenAgentWithDismiss(ref);}}
+                    onArchiveAgent={handleArchiveAgent}
+                    onCreateWorkspaceSession={handleCreateWorkspaceSession}
+                    onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
+                    onCreateRepoSession={handleOpenCreateRepoModal}
+                    onOpenActionMenu={handleOpenActionMenu}
+                    onOpenAgentActionMenu={handleOpenAgentActionMenu}
+                  />
+                )}
+              />
+            )}
+          />
+
+          {/* 同时保留两棵已挂载视图，避免视图切换卸载输入框和滚动容器。 */}
+          <View style={{flex:1,minHeight:0,display:uiState.sidebarViewMode==="tasks"?"flex":"none"}}>
             <TaskFlowSidebar
               model={taskFlowModel}
               activeWorkspaceKey={activeWorkspaceKey}
               activeAgentKey={activeAgentKey}
-              bots={effectiveBotsState.effectiveBots}
-              openingChat={openingChat}
               palette={palette}
               onSubmitNewRequirement={handleStartTaskFlowRequirement}
-              onStartNewChat={() => void handleNewChat({ dailyCategory: "quick_ask" })}
-              onStartWeeklyReport={handleStartTaskFlowWeeklyReport}
-              onNewBotSession={(bot) => void handleNewBotSession(bot)}
-              onOpenBotDrawer={setDrawerBot}
               onOpenDailyItem={(item) => handleOpenTaskFlowAgent(item.hostId, item.agentId)}
               onOpenCard={handleOpenTaskFlowCard}
               onOpenSession={(_card, session) =>
@@ -7997,82 +7950,12 @@ export function MultiRepoSidebar({
               dchatTwinSummary={dchatTwinSummaryQuery.data ?? null}
               onOpenDchatTwin={handleOpenDchatTwin}
             />
-          ) : (
+          </View>
+          <View style={{flex:1,minHeight:0,display:uiState.sidebarViewMode==="repos"?"flex":"none"}}>
           <ScrollView
             style={{ flex: 1 }}
             contentContainerStyle={{ paddingBottom: 18 }}
           >
-            {/* 筛选栏上方单层「个人助理」卡片 + 默认收起的独立会话管理面板（同时承载个人助理多会话与完整 BotsUnifiedSection） */}
-            <PersonalAssistantSection
-              state={personalAssistantState}
-              activeAgentKey={activeAgentKey}
-              openingAssistantSession={openingAssistantSession}
-              canCreateAssistantSession={canCreateAssistantSession}
-              actionError={assistantActionError}
-              onDismissActionError={() => setAssistantActionError(null)}
-              mobileOrCompact={mobileOrCompact}
-              palette={palette}
-              onOpenSession={handleOpenPersonalAssistantSession}
-              onNewAssistantSession={() => void handleNewPersonalAssistantSession()}
-              onBindPrimarySession={handleBindPrimaryAssistantSession}
-              onClearInvalidBinding={handleClearInvalidAssistantBinding}
-              onOpenAgentActionMenu={handleOpenAgentActionMenu}
-              renderBotsSection={() => (
-                <BotsUnifiedSection
-                  bots={effectiveBotsState.effectiveBots}
-                  activeBotId={effectiveBotsState.activeBotId}
-                  sessionsByBotId={effectiveBotsState.sessionsByBotId}
-                  openingChat={openingChat}
-                  creatingBotId={creatingBotId}
-                  mobileOrCompact={mobileOrCompact}
-                  hasSearchQuery={hasSearchQuery}
-                  palette={palette}
-                  onSelectBot={setSelectedBotId}
-                  onOpenBotDrawer={setDrawerBot}
-                  onNewBotSession={(bot) => void handleNewBotSession(bot)}
-                  onOpenCreateBot={() => setCreateBotOpen(true)}
-                  renderBotSessionRow={(item, index, total, _bot, _meta) => (
-                    <DirectWorkspaceAgentRow
-                      key={item.node.key}
-                      node={item.node}
-                      last={index === total - 1}
-                      botName={resolveBotWorkspaceDisplayName(item.workspace)}
-                      selectedAgentRow={effectiveSelectedAgentRow}
-                      onSelectAgentRow={handleSelectAgentRow}
-                      searchLocked={false}
-                      expandedParentAgents={uiState.expandedParentAgents}
-                      collapsedParentAgents={uiState.collapsedParentAgents}
-                      expandedParentWorkspaces={uiState.expandedParentWorkspaces}
-                      collapsedParentWorkspaces={uiState.collapsedParentWorkspaces}
-                      tempExpandedParentKeys={undefined}
-                      tempExpandedWorkspaceKeys={undefined}
-                      tempExpandedRepoKeys={undefined}
-                      collapsedMultiRepos={uiState.collapsedMultiRepos}
-                      focusedRepoByWorkspace={uiState.focusedRepoByWorkspace}
-                      activeWorkspaceKey={activeWorkspaceKey}
-                      activeAgentKey={activeAgentKey}
-                      creatingRepoKey={creatingRepoKey}
-                      mobileOrCompact={mobileOrCompact}
-                      compactLayout={Boolean(layout?.compact)}
-                      compactInBotPanel={true}
-                      flattenSubSessions={true}
-                      reserveChevronSlot={false}
-                      themeColors={theme.colors}
-                      palette={palette}
-                      onOpenWorkspace={handleOpenWorkspaceWithDismiss}
-                      onOpenExternalBadgePanel={handleOpenExternalBadgePanel}
-                      onOpenAgent={handleOpenAgentWithDismiss}
-                      onArchiveAgent={handleArchiveAgent}
-                      onCreateWorkspaceSession={handleCreateWorkspaceSession}
-                      onCreateWorkspaceRootSession={handleOpenCreateWorkspaceRootModal}
-                      onCreateRepoSession={handleOpenCreateRepoModal}
-                      onOpenActionMenu={handleOpenActionMenu}
-                      onOpenAgentActionMenu={handleOpenAgentActionMenu}
-                    />
-                  )}
-                />
-              )}
-            />
 
             {/* 下方紧接项目工作区（分隔线 + 40px 紧凑单行搜索工具栏 + 多仓/单仓项目树） */}
             <View
@@ -8206,7 +8089,7 @@ export function MultiRepoSidebar({
               </View>
             </View>
           </ScrollView>
-          )}
+          </View>
         </View>
       ) : null}
 

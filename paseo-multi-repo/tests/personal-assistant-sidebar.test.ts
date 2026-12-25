@@ -64,6 +64,7 @@ const rnStubUrl = writeStub(
     "export const Pressable = function Pressable(props: Record<string, unknown>) { return { type: 'Pressable', props }; };",
     "export const Text = function Text(props: Record<string, unknown>) { return { type: 'Text', props }; };",
     "export const View = function View(props: Record<string, unknown>) { return { type: 'View', props }; };",
+    "export const ScrollView = View;",
     "export const StyleSheet = { create: <T,>(s: T): T => s };",
     "export const Animated = { Value: class { constructor(public v: number) {} interpolate() { return 0; } }, View: 'AnimatedView', loop: () => ({ start() {}, stop() {} }), timing: () => ({}) };",
     "export const Easing = { linear: () => 0 };",
@@ -621,17 +622,20 @@ test("PersonalAssistantSection UI: 单层卡片无 Hermes/置顶行、重复点�
     );
   };
 
-  // 1. 默认收起态：单层「个人助理」卡片、绝无「Hermes」「置顶」中间行、管理面板未展开
-  const collapsedNodes = renderSection(true);
+  const initial = renderSection(true);
+  assert.ok(initial.some(n=>n.props.testID==="sidebar-personal-assistant-management-panel"));
+  (initial.find(n=>n.props.testID==="sidebar-personal-assistant-manage-toggle")!.props.onPress as ()=>void)();
+  const collapsedNodes = renderSection(false);
   const fullCollapsedText = extractTextContent(collapsedNodes[0]);
   assert.ok(fullCollapsedText.includes("个人助理"), "必须渲染「个人助理」主标题");
-  assert.ok(fullCollapsedText.includes("1 个任务进行中"), "应动态渲染进行中任务数");
-  assert.ok(fullCollapsedText.includes("1 个待确认"), "应动态渲染待确认任务数");
+  const overview=String(collapsedNodes.find(n=>n.props.testID==="sidebar-personal-assistant-card")!.props.accessibilityLabel);
+  assert.ok(overview.includes("1 个任务进行中"), "应动态渲染进行中任务数");
+  assert.ok(overview.includes("1 个待确认"), "应动态渲染待确认任务数");
   assert.equal(fullCollapsedText.includes("置顶"), false, "严禁渲染中间「置顶」标签行");
   assert.equal(
     collapsedNodes.some((n) => n.props.testID === "sidebar-personal-assistant-management-panel"),
     false,
-    "会话管理面板默认必须收起",
+    "手动收起生效",
   );
   assert.equal(botsSectionRendered, 0, "默认收起态不应铺开旧 Bots 列表");
 
@@ -665,9 +669,13 @@ test("PersonalAssistantSection UI: 单层卡片无 Hermes/置顶行、重复点�
     (n) => n.props.testID === "sidebar-personal-assistant-management-panel",
   );
   assert.ok(panel, "点击右侧箭头后必须展开会话管理面板");
-  assert.equal(botsSectionRendered, 1, "展开态必须渲染并复用原有 BotsUnifiedSection");
+  assert.equal(botsSectionRendered, 0, "默认不显示旧管理树");
+  (expandedNodes.find(n => n.props.testID === "sidebar-assistant-more")!.props.onPress as () => void)();
+  (renderSection(false).find(n=>n.props.testID==="legacy-toggle")!.props.onPress as ()=>void)();
+  const secondary = renderSection(false);
+  assert.equal(botsSectionRendered, 1);
   assert.ok(
-    expandedNodes.some((n) => n.props.testID === "reused-bots-unified-section"),
+    secondary.some((n) => n.props.testID === "reused-bots-unified-section"),
     "原有 Bot 与历史记录管理入口必须真实可访问",
   );
 
@@ -688,7 +696,10 @@ test("PersonalAssistantSection UI: 单层卡片无 Hermes/置顶行、重复点�
   assert.deepEqual(openedIds.slice(-2), ["ag-hermes-2", "ag-hermes-old"], "支持切换活跃会话与恢复历史会话");
 
   // 设为主会话持久化绑定入口 & 管理菜单入口
-  const bindBtn = expandedNodes.find((n) => n.props.testID === "sidebar-assistant-bind-ag-hermes-2")!;
+  assert.ok(!expandedNodes.some(n => n.props.testID === "sidebar-assistant-bind-ag-hermes-2"));
+  (expandedNodes.find(n=>n.props.testID==="assistant-catalog")!.props.onPress as ()=>void)();
+  (renderSection(false).find(n => n.props.testID === "sidebar-assistant-menu-ag-hermes-2")!.props.onPress as () => void)();
+  const bindBtn = renderSection(false).find((n) => n.props.testID === "sidebar-assistant-bind-ag-hermes-2")!;
   assert.ok(bindBtn, "非主活跃候选必须提供「设为主会话」操作");
   let bindStopped = 0;
   (bindBtn.props.onPress as (e: { stopPropagation: () => void }) => void)({
@@ -699,9 +710,10 @@ test("PersonalAssistantSection UI: 单层卡片无 Hermes/置顶行、重复点�
   assert.equal(bindStopped, 1);
   assert.deepEqual(boundIds, ["ag-hermes-2"]);
 
-  const menuBtn = expandedNodes.find((n) => n.props.testID === "sidebar-assistant-menu-ag-primary")!;
+  const menuBtn = renderSection(false).find((n) => n.props.testID === "sidebar-assistant-menu-ag-primary")!;
   assert.ok(menuBtn, "助理会话行必须保留管理菜单入口");
   (menuBtn.props.onPress as (e: { stopPropagation: () => void }) => void)({ stopPropagation: () => {} });
+  (renderSection(false).find(n=>n.props.testID==="host-ag-primary")!.props.onPress as ()=>void)();
   assert.deepEqual(menuAgentIds, ["ag-primary"]);
 
   // 5. 键盘支持（Enter / Space / Escape）

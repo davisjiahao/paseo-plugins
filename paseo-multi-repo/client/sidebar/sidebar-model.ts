@@ -2546,6 +2546,8 @@ export function collectUnifiedSearchExpandedKeys<W extends WorkspaceLike, A exte
  * 构建统一侧边栏视图模型（合并单仓按项目分组与多仓工作区、固定置顶 `.paseo-chat` 与 `Bots`、默认隐藏单仓空工作区，并执行方案 C 派生层级归属）。
  */
 export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends AgentLike>({
+  assistantAgentKeys,
+  primaryWorkspaceKey,
   workspaces,
   multiRepoMap,
   agents,
@@ -2564,11 +2566,14 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
   /** 可选 `hostScopedKey(hostId, dir) -> git归属` 映射（undefined=未返回，null=确认非git）。 */
   readonly gitProjectByScopedDir?: ReadonlyMap<string, GitProjectResolution | null>;
   readonly ownChatDir?: string | null;
+  readonly primaryWorkspaceKey?: string;
+  readonly assistantAgentKeys?: ReadonlySet<string>;
   // 决策 C：移除 showEmptyWorkspaces 参数，改为按多仓/单仓/固定项规则直接收敛
   readonly activeWorkspaceKey?: string | null;
   readonly searchQuery?: string;
   readonly sortMode?: SidebarSortMode;
 }): UnifiedSidebarModel<W, A> {
+  // 先按完整父链确定归属，再移除已由助理承接的父行，让剩余子会话成为可见根。
   const groupedAgents = groupAgentsByWorkspace(workspaces, multiRepoMap, agents);
   // 构建全局存活会话键集合与全局 L1 from-agent 接力索引，供同区 L2 兜底与 D1/D3 接力溯源共用
   const globalLiveAgentKeys = new Set<string>();
@@ -2617,7 +2622,10 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
   for (const workspace of workspaces) {
     const scopedKey = toHostScopedKey(workspace.hostId, workspace.id);
     const meta = lookupMultiMeta(multiRepoMap, scopedKey) ?? null;
-    const wsAgents = groupedAgents.get(scopedKey) ?? [];
+    const members = groupedAgents.get(scopedKey) ?? [];
+    const wsAgents = assistantAgentKeys?.size
+      ? members.filter(agent => !assistantAgentKeys.has(toHostScopedKey(agent.hostId, agent.id)))
+      : members;
     const isChatWorkspace = isChatFolderPath(workspace.projectRootPath, ownChatDir);
     const isBotsWorkspace = !isChatWorkspace && isBotsProject(workspace);
     const isPinnedWorkspace = isChatWorkspace || isBotsWorkspace;
@@ -2771,11 +2779,17 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
   }
 
   // 阶段 0.5：应用普通空工作区过滤（非激活、非多仓聚合/MRA-002 空多仓规划态、0 活跃会话的叶子派生工作区默认隐藏），并自底向上保留含保留后代的空桥接祖先工作区（P -> W1(空) -> W2(保留)）
-  const isOrdinaryEmptyWorkspace = (prep: PreparedWorkspace): boolean =>
-    prep.meta === null &&
-    !prep.isMultiRepo &&
-    prep.wsAgents.length === 0 &&
-    prep.scopedKey !== activeWorkspaceKey;
+  const isOrdinaryEmptyWorkspace = (prep: PreparedWorkspace): boolean => {
+    if (prep.scopedKey===primaryWorkspaceKey || prep.meta || prep.isMultiRepo || prep.wsAgents.length) return false;
+    if (!groupedAgents.get(prep.scopedKey)?.length) return prep.scopedKey !== activeWorkspaceKey;
+    // 原本有会话却只剩空壳。研发目录和派生工作区仍保留，含后代的桥接祖先由下方逻辑补回。
+    const ws = prep.workspace;
+    const meta = (ws as W & { metadata?: Record<string, unknown> }).metadata;
+    return !(ws.projectKind === "git" || prep.matchedProject?.kind === "git" || prep.gitInfo ||
+      ws.branch || ws.diffStat || ws.parentWorkspace || ws.externalBadges?.length ||
+      ["worktree", "local_checkout", "checkout"].includes(ws.kind) ||
+      meta?.["paseo.taskTrack"] === "rd" || meta?.["melos.issueId"] || meta?.["melos.issueIdentifier"]);
+  };
 
   const candidateByKey = new Map<string, PreparedWorkspace>();
   const keptWsKeys = new Set<string>();

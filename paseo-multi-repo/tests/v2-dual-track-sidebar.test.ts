@@ -520,7 +520,7 @@ test("3. 多会话完整展开、proposal_ready 强制直达规划、dailyItems 
   assert.equal(multiCard.sessions.length, 3, "非 background 全部 3 个会话都应呈现");
   assert.equal(multiCard.sessions[0]?.agentId, "ag-perm", "异常/待审批主会话排首位");
   assert.equal(multiCard.sessions[0]?.isPrimary, true);
-  assert.equal(multiCard.sessions[0]?.statusLabel, "待审批");
+  assert.equal(multiCard.sessions[0]?.statusLabel, "待确认");
   assert.equal(multiCard.sessions.some((s) => s.agentId === "ag-bg"), false);
   assert.equal(multiCard.sessions.some((s) => s.agentId === "ag-worker" && s.statusLabel === "运行中"), true);
 
@@ -643,14 +643,8 @@ test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线
   // 必备 testID 与交互文案（「日常助手 · Bots」已更名为「快捷对话 · Bots」）
   assert.equal(taskFlowSrc.includes("日常助手"), false, "TaskFlowSidebar 不得残留旧文案「日常助手」");
   for (const required of [
-    "快捷对话 · Bots",
     'testID="task-flow-new-requirement-btn"',
-    'testID="task-flow-new-chat-btn"',
     'testID="task-flow-search-input"',
-    'testID="task-flow-daily-section"',
-    'testID="task-flow-chip-weekly-report"',
-    'testID="task-flow-chip-quick-ask"',
-    'testID="task-flow-chip-bots"',
     'testID={`task-flow-subsession-${session.agentId}`}',
     'testID="task-flow-cooled-toggle-btn"',
     "未入流底层目录",
@@ -682,10 +676,9 @@ test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线
 
   // P1-2 & P1-3 接线守卫
   assert.match(sidebarSrc, /mergeTaskFlowWorkspaces\(/);
-  assert.match(sidebarSrc, /handleNewBotSession\(weeklyBot,\s*\{\s*dailyCategory:\s*"weekly_report"\s*\}\)/);
-  assert.match(sidebarSrc, /handleNewChat\(\{\s*dailyCategory:\s*"weekly_report"\s*\}\)/);
-  assert.match(sidebarSrc, /handleNewChat\(\{\s*dailyCategory:\s*"quick_ask"\s*\}\)/);
-  assert.match(sidebarSrc, /setWorkspaceMetadataSafely\(/);
+  assert.doesNotMatch(taskFlowSrc, /快捷对话 · Bots|随手聊|搜索任务 .*Bot|task-flow-chip-bots/);
+  assert.match(sidebarSrc, /onNewAssistantSession=.*handleNewPersonalAssistantSession/);
+  assert.doesNotMatch(sidebarSrc, /handleNewBotSession\(weeklyBot/);
 
   // Bot 新会话轨道仅写 agent metadata，绝不改写共享工作区 metadata；UI 文案对齐「新会话默认轨道」
   const newBotStart = sidebarSrc.indexOf("const handleNewBotSession = useCallback(");
@@ -1029,7 +1022,7 @@ test("8. P1-3 buildBotSessionCreateOptions 显式写入双轨元数据 + 视觉�
     await fs.writeFile(path.join(stubDir, name), body, "utf8");
   };
   await writeStub("react.mjs", `
-    export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];
+    export const useState = (v) => [v === "" ? globalThis.__qaSearch ?? "" : typeof v === "function" ? v() : v, () => {}];
     export const useMemo = (fn) => fn();
     export const useCallback = (fn) => fn;
     export const useEffect = () => {};
@@ -1236,8 +1229,9 @@ test("10. R3 回归：经 mergeTaskFlowWorkspaces + groupAgentsByWorkspace 保�
   );
   assert.match(
     sidebarSrc,
-    /const\s+taskFlowGroupedAgents\s*=\s*groupAgentsByWorkspace\(\s*mergedTaskFlowWorkspaces,\s*multiRepoMap,\s*agents,\s*\)/,
+    /const\s+taskFlowGroupedAgents\s*=\s*groupAgentsByWorkspace\(\s*mergedTaskFlowWorkspaces,\s*multiRepoMap,\s*taskFlowAgents,\s*\)/,
   );
+  assert.match(sidebarSrc, /const\s+taskFlowAgents\s*=\s*agents\.map\(/);
   assert.match(sidebarSrc, /agentsByWorkspaceKey:\s*taskFlowGroupedAgents/);
 });
 
@@ -1594,7 +1588,7 @@ test("14. failedReason 精确区分规划会话失败、Lead 会话失败与后�
   );
 });
 
-test("15. 隐藏已完成与已归档子会话（保留活跃/告警子会话与主会话）且日常区默认展示 3 条", async () => {
+test("15. 隐藏已完成与已归档子会话（保留活跃/告警子会话与主会话）且日常项仅在搜索时出现", async () => {
   const leadAgent = makeAgent("ag-lead", "ws-baox", {
     status: "running",
     title: "主控 Lead（ai-plan-pud3x）",
@@ -1721,13 +1715,13 @@ test("15. 隐藏已完成与已归档子会话（保留活跃/告警子会话与
     ["ag-bot-main"],
   );
 
-  // 验证 TaskFlowSidebar 默认日常展示条数为 3 与单会话研发卡高亮/单号角标接线
+  // 验证 TaskFlowSidebar 日常仅搜索展示 与单会话研发卡高亮/单号角标接线
   const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
   const tfsSrc = await fs.readFile(
     path.join(pluginRoot, "client", "sidebar", "TaskFlowSidebar.tsx"),
     "utf8",
   );
-  assert.match(tfsSrc, /export const DEFAULT_DAILY_VISIBLE_COUNT = 3;/);
+  assert.match(tfsSrc, /hasSearchQuery && visibleDailyItems.length/);
   assert.match(tfsSrc, /const hasMultiSessions = card\.sessions\.length >= 2;/);
   assert.match(tfsSrc, /isTaskFlowCardSelected\(card,\s*activeWorkspaceKey,\s*activeAgentKey\)/);
   assert.match(tfsSrc, /testID=\{`task-flow-daily-issue-\$\{item\.agentId\}`\}/);
@@ -2145,7 +2139,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
   await writeStub(
     "react.mjs",
     `
-    export const useState = (v) => [typeof v === "function" ? v() : v, () => {}];
+    export const useState = (v) => [v === "" ? globalThis.__qaSearch ?? "" : v, () => {}];
     export const useMemo = (fn) => fn();
     export const useCallback = (fn) => fn;
     export const useEffect = () => {};
@@ -2367,9 +2361,14 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
   const normalUnselectedStyle = findCardShellStyle(wrongKeyTree, "task-flow-card-ws-normal-sel");
   assert.equal(normalUnselectedStyle.borderColor, palette.guide);
 
+  assert.equal(findNodes(selectedTree, el => String(el.props?.testID).startsWith("task-flow-daily-item-")).length, 0);
+  const g = globalThis as Record<string,unknown>;
+  t.after(() => { delete g.__qaSearch; });
+  g.__qaSearch = "助手";
+  const searchTree = renderWith(null, null);
   // P2-1: 日常项同时渲染单号、相对时间与 Bot 名/状态，且无重复时间、窄栏有 maxWidth 保护
   const idleIssueRow = findNodes(
-    selectedTree,
+    searchTree,
     (el) => el.props?.testID === "task-flow-daily-item-ag-daily-idle-issue",
   )[0]?.node;
   assert.ok(idleIssueRow);
@@ -2394,7 +2393,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
   assert.ok(rightBox, "右侧单号/时间容器须设置 maxWidth: 42% 防止窄栏溢出");
 
   const runningIssueRow = findNodes(
-    selectedTree,
+    searchTree,
     (el) => el.props?.testID === "task-flow-daily-item-ag-daily-running-issue",
   )[0]?.node;
   assert.ok(runningIssueRow);
@@ -2404,7 +2403,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
   assert.equal(runningTexts.filter((s) => s === "2m 前").length, 1);
 
   const noIssueRow = findNodes(
-    selectedTree,
+    searchTree,
     (el) => el.props?.testID === "task-flow-daily-item-ag-daily-no-issue",
   )[0]?.node;
   assert.ok(noIssueRow);

@@ -131,11 +131,13 @@ export function buildEffectiveBotsAndSessions<W extends WorkspaceLike, A extends
   bots,
   botsEntries,
   chatEntries = [],
+  assistantAgentKeys,
   extraWorkspaceEntries = [],
   selectedBotId,
 }: {
   readonly bots: readonly BotEntry[];
   readonly botsEntries: readonly UnifiedWorkspaceEntry<W, A>[];
+  readonly assistantAgentKeys?: ReadonlySet<string>;
   readonly chatEntries?: readonly UnifiedWorkspaceEntry<W, A>[];
   readonly extraWorkspaceEntries?: readonly UnifiedWorkspaceEntry<W, A>[];
   readonly selectedBotId?: string | null;
@@ -196,7 +198,7 @@ export function buildEffectiveBotsAndSessions<W extends WorkspaceLike, A extends
     for (const node of entry.agentForest) {
       // R6：新建个人助理主会话与分支均带专属归属标记，在旧 `.paseo-chat` 自由对话分桶时跳过，
       // 完整保留存量自由对话与全部旧 Bot 会话，不改写任何存量数据
-      if (migratedFromFreeChat && isOwnedPersonalAssistantSession(node.agent)) continue;
+      if (migratedFromFreeChat && (assistantAgentKeys?.has(node.key) ?? isOwnedPersonalAssistantSession(node.agent))) continue;
       if (seen.has(node.key)) continue;
       seen.add(node.key);
       list.push({ node, workspace: entry.workspace, migratedFromFreeChat });
