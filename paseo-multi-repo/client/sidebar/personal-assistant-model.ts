@@ -1,7 +1,11 @@
-import type { OwnedSubscription, PaseoAgentListResult, PaseoAgentUpdate, PaseoApi } from "@getpaseo/client";
+import type {
+  OwnedSubscription, PaseoAgentListResult, PaseoAgentUpdate, PaseoApi,
+  PaseoProviderAvailabilityResult, PaseoProviderModelsResult,
+} from "@getpaseo/client";
 import {
   formatProviderModelSelection,
   isBotsProject,
+  isChatFolderPath,
   isPaseoBotsManagedPath,
   normalizeFsPath,
   resolveCrossHostParentHint,
@@ -39,6 +43,13 @@ export type PersonalAssistantBindingSource =
   | "auto_unique"
   | null;
 
+export interface ChildActivity {
+  key:string;
+  name:string;
+  pending:boolean;
+  startedAt?:string;
+}
+
 export interface AssistantSessionSummary<A extends AgentLike = AgentLike> {
   readonly key: string;
   readonly agent: A;
@@ -50,6 +61,7 @@ export interface AssistantSessionSummary<A extends AgentLike = AgentLike> {
   readonly isPendingConfirm: boolean;
   readonly canBindAsPrimary: boolean;
   readonly trackedTaskCount: number;
+  readonly childActivity?:readonly ChildActivity[];
 }
 
 export interface PersonalAssistantResolvedState<A extends AgentLike = AgentLike> {
@@ -60,6 +72,7 @@ export interface PersonalAssistantResolvedState<A extends AgentLike = AgentLike>
   readonly staleBinding: PersonalAssistantBinding | null;
   readonly candidates: readonly A[];
   /** 仅包含明确归属个人助理（已持久化绑定或携带助理归属信号）的活跃与历史会话。 */
+  readonly childActivity?:readonly ChildActivity[];
   readonly allAssistantSessions: readonly AssistantSessionSummary<A>[];
   /** 可供用户手动绑定为主会话的其他普通非 Bot / 非项目主控 Hermes 根会话（绝不自动选中，也不混入助理会话列表）。 */
   readonly manualCandidates: readonly AssistantSessionSummary<A>[];
@@ -219,6 +232,107 @@ export function isKnownBotWorkspace<W extends WorkspaceLike>(
     }
   }
   return false;
+}
+
+const ASSISTANT_EXCLUDED_ISSUE_META_KEYS = [
+  "melos.issueId",
+  "melos.issueIdentifier",
+  "melosIssueId",
+  "melosIssueIdentifier",
+] as const;
+
+/**
+ * 判断工作区是否可被个人助理接纳（同 Host、非 Bot、无研发轨道或工单元数据）。
+ * 与 resolvePersonalAssistantState 的排除规则保持单一事实源，防止新建会话落入会被过滤的工作区。
+ */
+export function isAssistantAcceptableWorkspace<W extends WorkspaceLike>(
+  workspace: W | null | undefined,
+  targetHostId: string,
+  managedBotDirs?: ReadonlySet<string>,
+): workspace is W {
+  if (!workspace || workspace.hostId !== targetHostId) return false;
+  if (isKnownBotWorkspace(workspace, managedBotDirs)) return false;
+  const wm = (workspace as WorkspaceWithOptionalMetadata<W>).metadata;
+  if (wm?.["paseo.taskTrack"] === "rd") return false;
+  if (ASSISTANT_EXCLUDED_ISSUE_META_KEYS.some((k) => Boolean(wm?.[k]))) return false;
+  return true;
+}
+
+export interface OpenedWorkspaceLike {
+  readonly id?: string | null;
+  readonly hostId?: string | null;
+  readonly directory?: string | null;
+  readonly name?: string | null;
+  readonly projectRootPath?: string | null;
+  readonly projectDisplayName?: string | null;
+  readonly kind?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
+  readonly ref?: { readonly hostId?: string | null; readonly id?: string | null } | null;
+  readonly current?: (() => OpenedWorkspaceLike | null) | null;
+}
+
+/**
+ * 校验 workspaces.open 返回的实际目标工作区是否满足个人助理安全接纳条件；
+ * 对缺 ID、跨主机、带研发/工单标记或归属 Bot 托管路径的工作区一律拒绝盲创。
+ */
+export function resolveOpenedAssistantWorkspace<W extends WorkspaceLike>({
+  opened,
+  targetHostId,
+  workspaces,
+  managedBotDirs,
+}: {
+  readonly opened: OpenedWorkspaceLike | null | undefined;
+  readonly targetHostId: string;
+  readonly workspaces: readonly W[];
+  readonly managedBotDirs?: ReadonlySet<string>;
+}):
+  | { readonly ok: true; readonly workspaceId: string; readonly directory: string; readonly workspace: W | null }
+  | { readonly ok: false; readonly message: string } {
+  const snap = typeof opened?.current === "function" ? opened.current() : null;
+  const rawId = opened?.id ?? snap?.id;
+  const workspaceId = typeof rawId === "string" ? rawId.trim() : "";
+  if (!workspaceId) {
+    return { ok: false, message: "无法确认个人助理目标工作区，已取消新建，请重试" };
+  }
+  const explicitHostId =
+    opened?.hostId?.trim() || opened?.ref?.hostId?.trim() || snap?.hostId?.trim() || snap?.ref?.hostId?.trim() || "";
+  if (explicitHostId && explicitHostId !== targetHostId) {
+    return { ok: false, message: "返回的工作区不属于当前主机，已取消新建个人助理会话" };
+  }
+  const existing = workspaces.find((w) => w.hostId === targetHostId && w.id === workspaceId) ?? null;
+  if (existing && !isAssistantAcceptableWorkspace(existing, targetHostId, managedBotDirs)) {
+    return {
+      ok: false,
+      message: "默认聊天工作区已被研发/工单或 Bot 占用，无法作为个人助理目标；请清理该工作区标记或手动绑定安全会话后再试",
+    };
+  }
+  const effectiveDir = opened?.directory || snap?.directory || "";
+  const effectiveRoot = opened?.projectRootPath || snap?.projectRootPath || effectiveDir;
+  const candidate = {
+    id: workspaceId,
+    hostId: targetHostId,
+    name: opened?.name ?? snap?.name ?? "",
+    directory: effectiveDir,
+    projectRootPath: effectiveRoot,
+    projectDisplayName: opened?.projectDisplayName ?? snap?.projectDisplayName ?? "",
+    kind: opened?.kind ?? snap?.kind ?? "directory",
+    metadata: opened?.metadata ?? snap?.metadata ?? undefined,
+  } as unknown as W;
+  if (
+    !isAssistantAcceptableWorkspace(candidate, targetHostId, managedBotDirs) ||
+    (effectiveDir && isPaseoBotsManagedPath(effectiveDir))
+  ) {
+    return {
+      ok: false,
+      message: "默认聊天工作区已被研发/工单或 Bot 占用，无法作为个人助理目标；请清理该工作区标记或手动绑定安全会话后再试",
+    };
+  }
+  return {
+    ok: true,
+    workspaceId,
+    directory: effectiveDir || existing?.directory || "",
+    workspace: existing,
+  };
 }
 
 export function isKnownBotOwnedAgent<W extends WorkspaceLike>(
@@ -509,6 +623,14 @@ export function isAssistantSessionUnread(agent: AgentLike): boolean {
   return agent.requiresAttention === true && agent.attentionReason === "finished";
 }
 
+// 只识别当前轮的显式时间戳；无时区、日历溢出或未来值均不推算。
+function turnStart(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (!match || !(Date.parse(value) <= Date.now())) return undefined;
+  return new Date(match[1]).toISOString().slice(0, 10) === match[1] ? value : undefined;
+}
+
 function getAgentActivityTs<A extends AgentLike>(agent: AgentWithOptionalRuntimeFields<A>): number {
   const raw = agent.lastActivityAt ?? agent.updatedAt ?? agent.createdAt ?? "";
   const parsed = Date.parse(raw);
@@ -536,7 +658,7 @@ function collectDelegatedTaskAgents<A extends AgentLike>(
 
   for (const agent of scopedAgents) {
     const withArchived = agent as AgentWithOptionalRuntimeFields<A>;
-    if (withArchived.archivedAt) continue;
+    if (withArchived.archivedAt || agent.metadata?.archived === true) continue;
     const key = toHostScopedKey(agent.hostId, agent.id);
     if (!byKey.has(key)) {
       byKey.set(key, agent);
@@ -577,7 +699,8 @@ function collectDelegatedTaskAgents<A extends AgentLike>(
 function summarizeTrackedTasksForRoot<A extends AgentLike>(
   rootAgent: A,
   scopedAgents: readonly A[],
-  pendingPermissionsCountByAgentKey?: Readonly<Record<string, number>>,
+  pendingPermissionsCountByAgentKey: Readonly<Record<string, number>> | undefined,
+  rootPending: boolean,
 ): {
   readonly runningCount: number;
   readonly pendingConfirmCount: number;
@@ -593,7 +716,7 @@ function summarizeTrackedTasksForRoot<A extends AgentLike>(
   let errorCount = 0;
 
   // 根节点自身仅有真实待确认审批时计入 pendingConfirm；普通聊天回复（running/initializing）绝不计入进行中任务
-  if (isAssistantTaskPendingConfirm(rootAgent, pendingPermissionsCountByAgentKey)) {
+  if (rootPending) {
     pendingConfirmCount += 1;
   }
 
@@ -661,12 +784,24 @@ export function resolvePersonalAssistantState<
 
   // 2. 按 Host 隔离并按 scopedKey 去重会话与工作区
   const dedupedAgentsMap = new Map<string, A>();
+  const roots:A[]=[];
+  const conflictingParents = new Set<string>();
+  const pending = (a: A) => isAssistantTaskPendingConfirm(a, pendingPermissionsCountByAgentKey);
+  // 同父副本只竞争本次展示信号。权限解除后，仍在运行的副本优先于空闲或关闭。
+  const activityRank = (a: A) => pending(a) ? 2 : isAssistantTaskRunning(a, pendingPermissionsCountByAgentKey) ? 1 : 0;
   for (const agent of agents) {
     if (agent.hostId !== targetHostId) continue;
     const withArchived = agent as AgentWithOptionalRuntimeFields<A>;
-    if (withArchived.archivedAt) continue;
+    if (withArchived.archivedAt || agent.metadata?.archived === true) continue;
+    roots.push(agent);
     const key = toHostScopedKey(agent.hostId, agent.id);
-    if (!dedupedAgentsMap.has(key)) {
+    // 仅归并本次快照。同键但父引用冲突不能猜归属，也不能把权限带入另一根。
+    if (conflictingParents.has(key) || agent.background) continue;
+    const previous = dedupedAgentsMap.get(key);
+    if (previous && resolveParentAgentId(previous) !== resolveParentAgentId(agent)) {
+      conflictingParents.add(key);
+      dedupedAgentsMap.delete(key);
+    } else if (!previous || activityRank(agent) > activityRank(previous)) {
       dedupedAgentsMap.set(key, agent);
     }
   }
@@ -683,9 +818,11 @@ export function resolvePersonalAssistantState<
   // 3. 提取本 Host 下全部非后台、非归档、非 Bot、非派生子会话的根级 Hermes ACP 会话，
   //    并按归属拆分为「助理归属会话」与「可供手选的普通 Hermes 候选」
   const assistantOwnedRoots: A[] = [];
+  const pendingRoots = new Set<string>();
+  const liveOwnedRoots = new Map<string, A>();
   const manualSelectableRoots: A[] = [];
 
-  for (const agent of scopedAgents) {
+  for (const agent of roots) {
     if (agent.background) continue;
     if (!isHermesAcpProvider(agent.provider)) continue;
     // R5：任何同 Host 或跨 Host 派生子会话均排除出根候选
@@ -693,13 +830,21 @@ export function resolvePersonalAssistantState<
     const ws = workspaceByScopedId.get(toHostScopedKey(agent.hostId, agent.workspaceId));
     // R1：已知 Bot 归属会话绝不自动选中、也不混入个人助理候选
     if (isKnownBotOwnedAgent(agent, ws, managedBotDirs)) continue;
+    const wm=(ws as WorkspaceWithOptionalMetadata<W>|undefined)?.metadata;
+    if(isProjectLeadSignal(agent)||agent.metadata?.["paseo.taskTrack"]==="rd"||wm?.["paseo.taskTrack"]==="rd"||
+      ASSISTANT_EXCLUDED_ISSUE_META_KEYS.some(k=>agent.metadata?.[k]||wm?.[k]))continue;
 
-    const isPersistedTarget = Boolean(persistedBinding && persistedBinding.agentId === agent.id);
+    const isPersistedTarget = persistedBinding?.hostId === targetHostId && persistedBinding.agentId === agent.id;
     if (isPersistedTarget || isOwnedPersonalAssistantSession(agent)) {
-      assistantOwnedRoots.push(agent);
+      // 仅合并已确认归属的根提醒，保留原绑定对象和会话本身的生命周期。
+      if (agent.status !== "closed") {
+        liveOwnedRoots.set(agent.id, agent);
+        if (pending(agent)) pendingRoots.add(agent.id);
+      }
+      if(!assistantOwnedRoots.some(a=>a.id===agent.id))assistantOwnedRoots.push(agent);
     } else if (agent.status !== "closed" && !isProjectLeadSignal(agent)) {
       // 无专属标记的普通活跃常驻 Hermes：保留给用户手选，但绝不自动选中也不混入助理归属列表
-      manualSelectableRoots.push(agent);
+      if(!manualSelectableRoots.some(a=>a.id===agent.id))manualSelectableRoots.push(agent);
     }
   }
 
@@ -709,7 +854,7 @@ export function resolvePersonalAssistantState<
   const historyAssistantOwned = sortAgentsByRecentDesc(
     assistantOwnedRoots.filter((a) => a.status === "closed"),
   );
-  const sortedManualCandidates = sortAgentsByRecentDesc(manualSelectableRoots);
+  const sortedManualCandidates = sortAgentsByRecentDesc(manualSelectableRoots.filter(m=>!assistantOwnedRoots.some(a=>a.id===m.id)));
 
   // 4. 解析主会话绑定状态（R1：自动识别只认助理专属信号，绝不误选项目 Lead / 旧 Bot / 无关仓库任务）
   let status: PersonalAssistantBindingStatus;
@@ -759,6 +904,7 @@ export function resolvePersonalAssistantState<
       primarySession,
       scopedAgents,
       pendingPermissionsCountByAgentKey,
+      pendingRoots.has(primarySession.id),
     );
     runningCount = taskStats.runningCount;
     pendingConfirmCount = taskStats.pendingConfirmCount;
@@ -778,10 +924,14 @@ export function resolvePersonalAssistantState<
     const workspaceLabel = ws?.title?.trim() || ws?.name?.trim() || null;
     const isPrimary = Boolean(primarySession && primarySession.id === agent.id);
     const isHistory = agent.status === "closed";
+    // 历史根先到时仅取同归属活跃副本计算图标。绑定、跳转和恢复命令仍用原始 agent。
+    const displayRoot = isHistory ? liveOwnedRoots.get(agent.id) ?? agent : agent;
+    const rootPending = displayRoot.status !== "closed" && (pendingRoots.has(agent.id) || pending(displayRoot));
     const stats = summarizeTrackedTasksForRoot(
-      agent,
+      displayRoot,
       scopedAgents,
       pendingPermissionsCountByAgentKey,
+      rootPending,
     );
     return {
       key,
@@ -791,9 +941,17 @@ export function resolvePersonalAssistantState<
       isHistory,
       isUnread: isAssistantSessionUnread(agent),
       isRunning: isAssistantTaskRunning(agent, pendingPermissionsCountByAgentKey),
-      isPendingConfirm: isAssistantTaskPendingConfirm(agent, pendingPermissionsCountByAgentKey),
+      isPendingConfirm: rootPending,
       canBindAsPrimary: !isHistory && !isPrimary,
       trackedTaskCount: stats.activeTrackedCount,
+      childActivity: displayRoot.status === "closed" ? [] : collectDelegatedTaskAgents(displayRoot,scopedAgents).flatMap(child=>{
+        if (child.hostId!==targetHostId || child.status==="closed" || child.background) return [];
+        const pending=isAssistantTaskPendingConfirm(child,pendingPermissionsCountByAgentKey);
+        if (!pending && !isAssistantTaskRunning(child,pendingPermissionsCountByAgentKey))return [];
+        const start=(child as {currentTurnStartedAt?:unknown}).currentTurnStartedAt;
+        return [{key:toHostScopedKey(child.hostId,child.id), name:child.title?.trim()||"未命名子任务", pending,
+          startedAt: !pending && child.status === "running" ? turnStart(start) : undefined}];
+      }),
     };
   };
 
@@ -807,6 +965,12 @@ export function resolvePersonalAssistantState<
     orderedOwnedRoots.push(hist);
   }
 
+  // 所有已确认归属的根会话参与总览，显示截断和当前选中均不改变统计。
+  const allAssistantSessions=orderedOwnedRoots.map(toSummary);
+  const children=new Map<string,ChildActivity>();
+  for(const row of allAssistantSessions)for(const c of row.childActivity??[]){
+    if(c.pending || !children.has(c.key))children.set(c.key,c);
+  }
   return {
     status,
     bindingSource,
@@ -814,7 +978,7 @@ export function resolvePersonalAssistantState<
     primarySession,
     staleBinding,
     candidates: activeAssistantOwned,
-    allAssistantSessions: orderedOwnedRoots.map(toSummary),
+    allAssistantSessions, childActivity:[...children.values()],
     manualCandidates: sortedManualCandidates.map(toSummary),
     runningCount,
     pendingConfirmCount,
@@ -863,13 +1027,25 @@ export function resolvePersonalAssistantCreateWorkspace<
   const findSameHostWs = (workspaceId: string | undefined): W | null => {
     if (!workspaceId) return null;
     const found = sameHostWorkspaces.find((w) => w.id === workspaceId) ?? null;
-    if (!found || isKnownBotWorkspace(found, managedBotDirs)) return null;
+    if (!isAssistantAcceptableWorkspace(found, targetHostId, managedBotDirs)) return null;
     return found;
   };
+  const isAcceptableChatWorkspace = (ws: W | null | undefined): ws is W => {
+    if (!isAssistantAcceptableWorkspace(ws, targetHostId, managedBotDirs)) return false;
+    const latest = sameHostWorkspaces.find((w) => w.id === ws.id);
+    return !latest || isAssistantAcceptableWorkspace(latest, targetHostId, managedBotDirs);
+  };
   const sameHostChatWs =
-    chatEntries.find((entry) => entry.workspace.hostId === targetHostId)?.workspace ?? null;
+    chatEntries.find((entry) => isAcceptableChatWorkspace(entry.workspace))?.workspace ??
+    sameHostWorkspaces.find(
+      (w) =>
+        !w.archivingAt &&
+        (isChatFolderPath(w.projectRootPath) || isChatFolderPath(w.directory)) &&
+        isAssistantAcceptableWorkspace(w, targetHostId, managedBotDirs),
+    ) ??
+    null;
 
-  // 1. 已绑定态：仅从已确认主会话继承工作区（必须同 Host）
+  // 1. 已绑定态：仅从已确认主会话继承工作区（必须同 Host 且可被助理接纳）
   if (state.status === "bound" && state.primarySession && state.primarySession.hostId === targetHostId) {
     const matched = findSameHostWs(state.primarySession.workspaceId);
     if (matched) {
@@ -881,15 +1057,20 @@ export function resolvePersonalAssistantCreateWorkspace<
         workspace: matched,
       };
     }
-    if (state.primarySession.workspaceId) {
+    const rawBoundWs = state.primarySession.workspaceId
+      ? sameHostWorkspaces.find((w) => w.id === state.primarySession!.workspaceId) ?? null
+      : null;
+    if (rawBoundWs || isPaseoBotsManagedPath(state.primarySession.cwd)) {
       return {
-        kind: "existing_workspace",
-        hostId: targetHostId,
-        workspaceId: state.primarySession.workspaceId,
-        directory: state.primarySession.cwd ?? "",
-        workspace: null,
+        kind: "require_explicit_selection",
+        message: "当前绑定工作区已被研发/工单或 Bot 占用，无法继续作为个人助理目标；请先重新绑定安全会话后再新建",
       };
     }
+    // 同机对应工作区信息尚未到达或归属未确认时，严禁凭旧 workspaceId 直接落单或旁路回退，立即提示稍后重试
+    return {
+      kind: "require_explicit_selection",
+      message: "工作区正在加载，请稍后重试",
+    };
   }
 
   // 2. 绑定失效态：优先验证原绑定工作区是否仍在同 Host 上；失效才安全回退同 Host 助理/聊天目录，绝不猜研发工作区
@@ -1067,14 +1248,39 @@ export async function resolveHermesCreateProviderModelAsync(
     }
   }
 
-  const [snapshot, availability, daemonConfig] = await Promise.all([
-    client.providers.snapshot({ cwd }).catch(() => null),
-    client.providers.listAvailable?.().catch(() => null) ?? Promise.resolve(null),
-    client.config?.get?.().catch(() => null) ?? Promise.resolve(null),
-  ]);
+  // 冷启动仍并发取三路数据，立即接住迟到的拒绝。快照读取失败不能当成空目录复用历史模型。
+  const snapshotRequest = client.providers.snapshot({ cwd }).then(value => ({ value }), () => null);
+  const availabilityRequest = client.providers.listAvailable?.().catch(() => null);
+  const configRequest = client.config?.get?.().catch(() => null);
+  const snapshot = await snapshotRequest;
+  const entries = snapshot?.value?.entries;
+  const validSnapshot = Array.isArray(entries) && entries.every(e => typeof e?.provider === "string" && e.provider.trim());
+  const snapshotHermes: readonly ProviderSnapshotEntryLike[] = validSnapshot
+    ? entries.filter(e => isHermesAcpProvider(e.provider)) : [];
+  // 仅校验 Hermes 目录，不遍历其他服务的大模型列表。兼容省略模型归属的旧宿主。
+  const validModels = snapshotHermes.every(e => e.models === undefined || (Array.isArray(e.models) &&
+    e.models.every((m: ProviderModelLike & { provider?: string }) =>
+      typeof m?.id === "string" && m.id.trim() && (m.provider === undefined || m.provider === e.provider) &&
+      (m.isSelectable === undefined || typeof m.isSelectable === "boolean"))));
 
-  const rawEntries = snapshot?.entries ?? [];
-  const snapshotHermes = rawEntries.filter((e) => isHermesAcpProvider(e.provider));
+  // 与下方排序一致，只验证首个可用的同名变体。该变体优先用原模型，配置不会改变选择。
+  if (validModels && refProvider && refModel) {
+    const first = snapshotHermes.find((entry) =>
+      entry.provider.toLowerCase() === refProvider.toLowerCase() &&
+      entry.enabled !== false && entry.status !== "error" && entry.status !== "unavailable",
+    );
+    if (first?.enabled === true && first.status === "ready" && first.models?.length) {
+      const selected = resolveHermesProviderFromSnapshot([first], refModel);
+      if (selected.ok && selected.providerModel === resolveHermesCreateProviderModel(referenceAgent)) {
+        return selected;
+      }
+    }
+  }
+
+  // 除明确沿用原模型外，保持原三路并发的完成边界，避免过早读取尚未就绪的目录。
+  const [availability, daemonConfig] = await Promise.all([availabilityRequest, configRequest]);
+  const retry = { ok: false, reason: "no_model", message: "无法核验 Hermes 模型状态，请稍后重试" } as const;
+  if (snapshot && (!validSnapshot || !validModels)) return retry;
   if (snapshotHermes.length > 0 && snapshotHermes.every((e) => e.enabled === false)) {
     return {
       ok: false,
@@ -1084,12 +1290,36 @@ export async function resolveHermesCreateProviderModelAsync(
   }
 
   const profileModelByProvider = new Map<string, string>();
-  for (const profile of daemonConfig?.config?.agentProfiles ?? []) {
+  const profiles = daemonConfig?.config?.agentProfiles ?? [];
+  if (!Array.isArray(profiles)) return retry;
+  for (const profile of profiles) {
+    if (typeof profile?.provider !== "string" || (profile.model != null && typeof profile.model !== "string")) return retry;
     const p = profile.provider?.trim();
     const m = profile.model?.trim();
     if (p && m && isHermesAcpProvider(p) && !profileModelByProvider.has(p)) {
       profileModelByProvider.set(p, m);
     }
+  }
+
+  // 仅快照请求拒绝且无参考时允许独立核验。偏好只参与目录内选择，不能代替可选模型。
+  if (!snapshot) {
+    type Config = Awaited<ReturnType<PaseoApi["config"]["get"]>>["config"];
+    const config = daemonConfig?.config as Partial<Config> | undefined;
+    const services = availability as PaseoProviderAvailabilityResult | null | undefined;
+    if (referenceAgent || !config?.providers || !Array.isArray(services?.providers) || services.error) return retry;
+    for (const service of services.providers) {
+      const provider = service?.provider;
+      if (typeof provider !== "string" || !HERMES_ACP_PROVIDER_BASES.has(provider.toLowerCase()) ||
+          service.available !== true || service.error || config.providers[provider]?.enabled !== true) continue;
+      const listed = await client.providers.listModels?.(provider, { cwd }).catch(() => null) as
+        PaseoProviderModelsResult | null | undefined;
+      if (listed?.provider !== provider || listed.error || !Array.isArray(listed.models) ||
+          !listed.models.every(m => m?.provider === provider && typeof m.id === "string" && m.id.trim() &&
+            typeof m.label === "string" && (m.isSelectable === undefined || typeof m.isSelectable === "boolean"))) continue;
+      const picked = pickHermesModelFromList(provider, listed.models, profileModelByProvider.get(provider));
+      if (picked && isValidProviderModelSelection(picked)) return { ok: true, providerModel: picked };
+    }
+    return retry;
   }
 
   const getPreferredModelForProvider = (provider: string): string | undefined => {
@@ -1202,4 +1432,26 @@ export async function resolveHermesCreateProviderModelAsync(
       ? `未获取到可用的 Hermes ACP 模型（Provider「${activeSeedProvider}」未声明可用模型），请确认 Hermes 已启用并加载模型后重试`
       : "未获取到可用的 Hermes ACP 模型，请确认 Hermes 已启用并加载模型后重试",
   };
+}
+
+// 仅在展示层合并有日常归属信号的根会话，不将手选候选用作自动绑定、统计或新建依据。
+export function projectAssistantRows<A extends AgentLike, W extends WorkspaceLike>(
+  state: PersonalAssistantResolvedState<A>, workspaces: readonly W[],
+) {
+  const byKey = new Map(workspaces.map(ws => [toHostScopedKey(ws.hostId, ws.id), ws]));
+  const sessions = [...state.allAssistantSessions];
+  for (const item of state.manualCandidates) {
+    const a = item.agent;
+    const ws = byKey.get(toHostScopedKey(a.hostId, a.workspaceId));
+    const meta = (ws as WorkspaceWithOptionalMetadata<W> | undefined)?.metadata;
+    const track = a.metadata?.["paseo.taskTrack"] ?? meta?.["paseo.taskTrack"];
+    const issueKeys = ["melos.issueId", "melos.issueIdentifier", "melosIssueId", "melosIssueIdentifier"];
+    if (track === "rd" || issueKeys.some(key => a.metadata?.[key] || meta?.[key])) continue;
+    if (track === "daily" || isChatFolderPath(ws?.projectRootPath) ||
+        ["quick_ask", "weekly_report", "writing", "general"].includes(String(a.metadata?.["paseo.dailyCategory"]))) {
+      sessions.push(item);
+    }
+  }
+  const assistantAgentKeys = new Set(sessions.map(s => s.key));
+  return { sessions, assistantAgentKeys };
 }

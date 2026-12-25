@@ -6,6 +6,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
 import { createPaseoApi, type PaseoAgentListResult, type PaseoAgentListOptions, type PaseoProviderModelsResult } from "@getpaseo/client";
+import { createPaseoApi as createPaseoApi022 } from "paseo-rpc-client";
 import { OwnedSubscriptions } from "../node_modules/@getpaseo/client/dist/connection/owned.js";
 import { HostDirectorySchema } from "../node_modules/@getpaseo/protocol/dist/hosts.js";
 import {
@@ -384,6 +385,8 @@ function createRealSdkDaemonApi(options: {
   readonly offline?: boolean;
   readonly createDelayPromise?: () => Promise<void>;
   readonly eventReconnectGate?: Promise<void>;
+  readonly sdkVersion?: "0.18.1" | "0.22.4";
+  readonly findWorkspaceImpl?: (id: string) => Record<string, unknown>;
 }) {
   const createdPayloads: Array<Record<string, unknown>> = [];
   const openedDirs: string[] = [];
@@ -457,10 +460,11 @@ function createRealSdkDaemonApi(options: {
         },
       };
     },
-    findWorkspace: async (id: string) => ({
-      id,
-      workspaceDirectory: `/isolated/${options.serverId}/${id}`,
-    }),
+    findWorkspace: async (id: string) =>
+      options.findWorkspaceImpl?.(id) ?? {
+        id,
+        workspaceDirectory: `/isolated/${options.serverId}/${id}`,
+      },
     fetchWorkspaces: async () => ({ workspaces: [] }),
     fetchAgents: async (opts: PaseoAgentListOptions = {}) => {
       FetchAgentsRequestMessageSchema.parse({ ...opts, type: "fetch_agents_request", requestId: "req" });
@@ -518,7 +522,11 @@ function createRealSdkDaemonApi(options: {
   };
 
   // DaemonClient 是带私有成员的传输类，只在注入边界适配，消息逐项经已安装协议 schema 校验。
-  const api = createPaseoApi(fakeDaemonClient as unknown as Parameters<typeof createPaseoApi>[0]);
+  const api = (
+    options.sdkVersion === "0.22.4"
+      ? createPaseoApi022(fakeDaemonClient as unknown as Parameters<typeof createPaseoApi022>[0])
+      : createPaseoApi(fakeDaemonClient as unknown as Parameters<typeof createPaseoApi>[0])
+  ) as ReturnType<typeof createPaseoApi>;
   return {
     serverId: options.serverId,
     createdPayloads,
@@ -1720,6 +1728,7 @@ test("QA T1: useAgents() 不含 pendingPermissions 时，通过宿主 SDK agents
       }),
       makeRawAgent({
         id: "ag-child-run",
+        metadata: {"paseo.taskTrack":"rd"},
         hostId: "host-a",
         workspaceId: "ws-assistant",
         provider: "hermes-acp",
@@ -1753,33 +1762,72 @@ test("QA T1: useAgents() 不含 pendingPermissions 时，通过宿主 SDK agents
     return "";
   };
 
+  const data = (globalThis as Record<string, unknown>)[DATA_KEY] as {
+    rawWorkspaces: ReturnType<typeof makeRawWorkspace>[];
+    rawAgents: ReturnType<typeof makeRawAgent>[];
+  };
+  data.rawWorkspaces.push(makeRawWorkspace({ id: "remote", hostId: "host-b" }));
+  data.rawAgents.push(makeRawAgent({id:"ag-child-perm", hostId:"host-b",workspaceId:"remote", status:"running",metadata:{"paseo.taskTrack":"rd"}}));
+  uiStore.setSidebarViewMode("tasks");
   const mounted = await mountRealSidebar({ navigation: { openAgent: () => {} } });
   t.after(() => mounted.unmount());
   await new Promise((r) => setTimeout(r, 15));
 
   const cardNode1 = mounted.getNodes().find((n) => n.props.testID === "sidebar-personal-assistant-card")!;
-  const text1 = extractAllText(cardNode1);
+  const text1 = String(cardNode1.props.accessibilityLabel);
   assert.ok(text1.includes("1 个任务进行中"), `应仅计 1 个进行中任务，实际: ${text1}`);
   assert.ok(text1.includes("1 个待确认"), `必须通过真实 SDK 审批源识别 1 个待确认，实际: ${text1}`);
 
+  const checkFlow = (pendingId?: string) => {
+    const model = mounted.getNodes().find(n => n.props.model && n.props.onOpenDailyItem)
+      ?.props.model as import("../shared/sidebar-task-flow").TaskFlowModel;
+    assert.ok(model);
+    const cards = model.rdGroups.flatMap(g => [...g.items, ...g.cooledItems]);
+    const local = cards.filter(c => c.hostId === "host-a");
+    assert.equal(local.length, 1);
+    assert.equal(local[0]!.group, pendingId ? "needs_me" : "ai_working");
+    if (pendingId) {
+      assert.equal(local[0]!.targetAgentId, pendingId);
+      assert.match(local[0]!.statusText, /待确认/);
+    }
+    assert.equal(local[0]!.sessions.length, 2);
+    for (const session of local[0]!.sessions) {
+      assert.equal(session.statusLabel, session.agentId === pendingId ? "待确认" : "运行中");
+    }
+    assert.equal(cards.find(c=>c.hostId==="host-b")?.group, "ai_working");
+  };
+  checkFlow("ag-child-perm");
   // 审批解决事件到达 -> 待确认实时清零，恢复为 2 个任务进行中
   daemonA.emitEvent({
     type: "agent_permission_resolved",
     payload: { agentId: "ag-child-perm", requestId: "perm-acp-1", resolution: { behavior: "allow" } },
   });
   const cardNode2 = mounted.getNodes().find((n) => n.props.testID === "sidebar-personal-assistant-card")!;
-  const text2 = extractAllText(cardNode2);
+  const text2 = String(cardNode2.props.accessibilityLabel);
   assert.ok(text2.includes("2 个任务进行中"), `审批解决后应恢复为 2 个进行中，实际: ${text2}`);
   assert.equal(text2.includes("待确认"), false, `审批解决后不得残留待确认，实际: ${text2}`);
 
+  checkFlow();
   // 新的权限请求事件到达 -> 实时再次切换为 1 个待确认
   daemonA.emitEvent({
     type: "agent_permission_request",
     payload: { agentId: "ag-child-run", request: permission("perm-acp-2") },
   });
   const cardNode3 = mounted.getNodes().find((n) => n.props.testID === "sidebar-personal-assistant-card")!;
-  const text3 = extractAllText(cardNode3);
+  const text3 = String(cardNode3.props.accessibilityLabel);
   assert.ok(text3.includes("1 个任务进行中") && text3.includes("1 个待确认"), `新审批请求后应实时展示 1 进行中 + 1 待确认，实际: ${text3}`);
+  checkFlow("ag-child-run");
+  // 同一会话重放、并存两项权限仍只计一条，解除一项不足以清除待确认。
+  for (const id of ["perm-acp-2","perm-acp-3"]) {
+    daemonA.emitEvent({ type: "agent_permission_request",
+      payload: {agentId:"ag-child-run",request:permission(id)} });
+  }
+  assert.match(String(mounted.getNodes().find(n=>n.props.testID==="sidebar-personal-assistant-card")?.props.accessibilityLabel), /1 个待确认/);
+  for (const id of ["perm-acp-2","perm-acp-3"]) {
+    daemonA.emitEvent({type:"agent_permission_resolved",
+      payload:{agentId:"ag-child-run", requestId:id, resolution:{behavior:"deny"}}});
+    checkFlow(id==="perm-acp-2" ? "ag-child-run" : undefined);
+  }
 });
 
 // =========================================================================
@@ -1831,6 +1879,7 @@ test("QA T3 & T5: Space 在宿主吞掉 keydown 仅剩 keyup 时可展开且防�
   });
   t.after(() => mounted.unmount());
 
+  (mounted.getNodes().find(n=>n.props.testID==="sidebar-personal-assistant-manage-toggle")!.props.onPress as ()=>void)();
   // T3-a：模拟 Paseo 0.22.4 宿主 window capture 吞掉 Space keydown，仅 keyup 到达聚焦按钮 -> 必须展开（false -> true）
   const toggle1 = mounted.getNodes().find((n) => n.props.testID === "sidebar-personal-assistant-manage-toggle")!;
   assert.equal(toggle1.props["aria-expanded"], false);
@@ -1920,6 +1969,8 @@ async function mountR2(t: import("node:test").TestContext, opts: {
   failCreate?: boolean;
   failNavigation?: number;
   nonselectable?: boolean;
+  sdkVersion?: "0.18.1" | "0.22.4";
+  findWorkspaceImpl?: (id: string) => Record<string, unknown>;
 } = {}) {
   mockPlatformOs = opts.native ? "ios" : "web";
   const win = installFakeWebWindow();
@@ -1927,6 +1978,8 @@ async function mountR2(t: import("node:test").TestContext, opts: {
   store.resetUiStoreForTest();
   const daemon = createRealSdkDaemonApi({
     serverId: "a",
+    sdkVersion: opts.sdkVersion,
+    findWorkspaceImpl: opts.findWorkspaceImpl,
     snapshotEntries: [opts.nonselectable ? ProviderSnapshotEntrySchema.parse({
       provider: "hermes-acp", status: "ready",
       models: [{ id: "group", label: "Group", provider: "hermes-acp", isSelectable: false }],
@@ -1953,7 +2006,7 @@ async function mountR2(t: import("node:test").TestContext, opts: {
     hostDirectoryData: opts.unresolved ? undefined : directory("a"),
     configuredHosts: [{ serverId: "a" }, { serverId: "b" }],
     rawWorkspaces: [makeRawWorkspace({ id: "work", hostId: "a" })],
-    rawAgents: ["old", "other"].map(id => makeRawAgent({ id, hostId: "a", workspaceId: "work" })),
+    rawAgents: ["old", "other"].map(id => makeRawAgent({ id, hostId: "a", workspaceId: "work", metadata: {"paseo.taskTrack":"daily"} })),
   };
   globals[DATA_KEY] = data;
   const opened: string[] = [];
@@ -1978,7 +2031,6 @@ async function mountR2(t: import("node:test").TestContext, opts: {
     return n.props;
   };
   const click = (id: string) => (node(id).onPress as () => void)();
-  click("sidebar-personal-assistant-manage-toggle");
   return { store, daemon, view, node, click, active, hostGate, queries: () => queries, opened, toasts, data };
 }
 
@@ -1993,7 +2045,8 @@ for (const action of ["手选改绑", "卸载"]) {
     else {
       h.data.hostDirectoryData = directory("a");
       h.view.rerender();
-      h.click("sidebar-assistant-manual-candidates-toggle");
+      h.click("assistant-catalog");
+      h.click("sidebar-assistant-menu-other");
       h.click("sidebar-assistant-bind-other");
     }
     h.hostGate.release();
@@ -2037,7 +2090,8 @@ for (const action of ["未知", "切回", "候选直达", "新导航", "改绑",
         h.view.rerender();
       }
     } else if (action === "候选直达" || action === "改绑") {
-      h.click(action === "改绑" ? "sidebar-assistant-bind-other" : "sidebar-assistant-candidate-other");
+      if (action === "改绑") { h.click("assistant-catalog"); h.click("sidebar-assistant-menu-other"); }
+      h.click(action === "改绑" ? "sidebar-assistant-bind-other" : "sidebar-assistant-session-other");
     } else if (action === "新导航") {
       h.active.agent = { hostId: "a", id: "other" };
       h.view.rerender();
@@ -2339,7 +2393,7 @@ test("R2-重试 其他入口失败时仍只重试已建会话，通知和面板�
   const h = await mountR2(t, { failNavigation: 2 });
   h.click(newSession);
   await drain();
-  h.click("sidebar-assistant-candidate-other");
+  h.click("sidebar-assistant-session-other");
   assert.equal(JSON.stringify(h.toasts).includes("SYNTHETIC"), false);
   assert.equal(JSON.stringify(h.node("sidebar-assistant-action-error")).includes("SYNTHETIC"), false);
   h.click(newSession);
@@ -2381,4 +2435,427 @@ test("R2-分页 重连列表先于权限通道恢复，不重放旧页期间的�
   gate.release();
   await drain();
   assert.deepEqual(h.counts(), { "a:fresh": 1 });
+});
+
+test("V2 两种模式共用助理，日常候选去重且选择与主绑定独立", async t => {
+  const h = await mountR2(t);
+  const {rawAgents} = h.data;
+  rawAgents.push(rawAgents[1]!, makeRawAgent({id:"dev",hostId:"a",workspaceId:"work"}),
+    makeRawAgent({id:"remote",hostId:"b",workspaceId:"work",metadata:{"paseo.taskTrack":"daily"}}));
+  h.view.rerender();
+  for (const mode of ["tasks","repos"] as const) {
+    h.store.setSidebarViewMode(mode);
+    h.view.rerender();
+    const ids = h.view.getNodes().map(n => n.props.testID);
+    assert.equal(ids.filter(id => id === "sidebar-personal-assistant-section").length, 1);
+    assert.equal(ids.filter(id => id === "sidebar-assistant-session-other").length, 1);
+    for (const id of ["sidebar-assistant-manual-candidates","sidebar-legacy-bots-manager",
+      "sidebar-assistant-session-dev","sidebar-assistant-session-remote"]) assert.ok(!ids.includes(id));
+  }
+  h.click("assistant-catalog");
+  h.click("sidebar-assistant-menu-other");
+  h.click("sidebar-assistant-bind-other");
+  h.click("sidebar-assistant-session-old");
+  assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "other");
+  assert.equal(h.opened.at(-1), "a:old");
+});
+
+for (const intent of ["weekly_report","quick_ask"]) {
+  test(`V2 ${intent} 通过真实 SDK 创建带上下文的 Hermes 分支，不改主、不发送首条消息`, async t => {
+    const h = await mountR2(t);
+    h.store.setPersonalAssistantBinding("a", { hostId:"a",agentId:"old",workspaceId:"work",boundAt:stamp });
+    h.click("sidebar-assistant-more");
+    h.click("sidebar-assistant-" + intent);
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 1);
+    const req = h.daemon.createdPayloads[0]!;
+    assert.equal(req.workspaceId,"work");
+    assert.equal(req.initialPrompt, undefined);
+    const config = req.config as Record<string,string>;
+    assert.match(config.provider!,/^hermes/);
+    assert.match(config.systemPrompt!,intent === "weekly_report" ? /周报.*风险/ : /随手问/);
+    assert.equal((req.metadata as Record<string,string>)["paseo.dailyCategory"],intent);
+    assert.equal((req.metadata as Record<string,string>)["paseo.assistantRole"],"branch");
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old");
+  });
+}
+
+test("V2 助理父行被去重后保留研发子会话、同名远端、空研发容器", async () => {
+  const {projectAssistantRows,resolvePersonalAssistantState} = await import("../client/sidebar/personal-assistant-model");
+  const {buildUnifiedSidebarModel} = await import("../client/sidebar/sidebar-model");
+  const ws = makeRawWorkspace({hostId:"a",id:"work"});
+  const root = makeRawAgent({id:"main",hostId:"a",workspaceId:"work",metadata:{"paseo.assistantRole":"primary"}});
+  const child = makeRawAgent({id:"child",hostId:"a",workspaceId:"work",parentAgentId:"main",status:"running"});
+  const agents = [root,child,{...root,hostId:"b"}];
+  const state = resolvePersonalAssistantState({agents,workspaces:[ws],currentHostId:"a",persistedBindingByHost:{}});
+  const projection = projectAssistantRows(state,[ws]);
+  assert.deepEqual(agents.map(a => a.hostId+":"+a.id).filter(k=>!projection.assistantAgentKeys.has(k)),["a:child","b:main"]);
+  const tree = buildUnifiedSidebarModel({workspaces:[ws],multiRepoMap:new Map(),agents,...projection});
+  const group = tree.unifiedItems[0];
+  assert.ok(group?.kind === "project-group");
+  assert.equal(group.entries[0]?.agentForest[0]?.agent.id,"child");
+  assert.equal(group.entries[0]?.agentForest[0]?.agent.status,"running");
+  for(const git of [true,false]){
+    const workspaces = [{...ws,projectKind:git ? "git" as const : "directory" as const}];
+    const empty = buildUnifiedSidebarModel({workspaces,multiRepoMap:new Map(),activeWorkspaceKey:"a:work",
+      agents:[root],...projectAssistantRows(state,workspaces)});
+    assert.equal(empty.unifiedItems.length,git?1:0);
+  }
+});
+
+test("V2 先继承工作区再去重，缺少 workspaceId 且 cwd 不同的子会话仍可跳转", async () => {
+  const {buildUnifiedSidebarModel} = await import("../client/sidebar/sidebar-model");
+  const workspace = makeRawWorkspace({hostId:"a",id:"parent"});
+  const parent = makeRawAgent({hostId:"a",id:"root",workspaceId:"parent"});
+  const child = makeRawAgent({hostId:"a",id:"sub",workspaceId:"",cwd:"/isolated/elsewhere",parentAgentId:"root"});
+  const tree = buildUnifiedSidebarModel({agents:[parent,child], workspaces:[workspace],
+    multiRepoMap:new Map(),assistantAgentKeys:new Set(["a:root"])});
+  const group = tree.unifiedItems[0];
+  assert.ok(group?.kind === "project-group");
+  assert.deepEqual(group.entries[0]?.agentForest.map(node=>node.agent.ref.key), ["a:sub"]);
+});
+
+test("V2 已归档的日常会话和标注研发归属的候选不能混入助理", async () => {
+  const {resolvePersonalAssistantState,projectAssistantRows} = await import("../client/sidebar/personal-assistant-model");
+  const ws = makeRawWorkspace({hostId:"a",id:"ws"});
+  const agents = [
+    makeRawAgent({hostId:"a",workspaceId:"ws",id:"gone",metadata:{"paseo.taskTrack":"daily", archived:true}}),
+    makeRawAgent({hostId:"a",workspaceId:"ws",id:"issue",metadata:{"paseo.taskTrack":"daily", melosIssueId:"x"}}),
+    makeRawAgent({hostId:"a",workspaceId:"ws",id:"normal",metadata:{"paseo.dailyCategory":"quick_ask"}}),
+  ];
+  const state = resolvePersonalAssistantState({agents,workspaces:[ws],currentHostId:"a",persistedBindingByHost:{}});
+  assert.deepEqual(projectAssistantRows(state,[ws]).sessions.map(s=>s.key),["a:normal"]);
+  assert.equal(state.primarySession,null);
+});
+
+test("R2 仅保留一个明确标注 DChat 范围的收件箱入口", async t => {
+  const h = await mountR2(t);
+  const button = h.view.getNodes().find(n => n.props.testID === "sidebar-assistant-inbox");
+  assert.equal(button?.props.accessibilityLabel, "DChat 待办");
+  assert.equal(h.view.getNodes().filter(n => n.props.accessibilityLabel === "DChat 待办").length, 1);
+});
+
+for (const [label, excludedMeta] of [
+  ["工单标记 melos.issueId", { "melos.issueId": "ISS-101" }],
+  ["研发轨道 paseo.taskTrack=rd", { "paseo.taskTrack": "rd" }],
+] as const) {
+  test(`P1-1 旧绑定所在工作区带${label}且有安全聊天区时：首次仅在安全区建主并可见，二次仅建分支主绑定不变`, async t => {
+    const h = await mountR2(t);
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a", directory: "/repos/rd-work", projectRootPath: "/repos/rd-work" }), metadata: excludedMeta };
+    const chatWs = makeRawWorkspace({ id: "chat-safe", hostId: "a", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" });
+    h.data.rawWorkspaces = [workWs, chatWs];
+    h.data.rawAgents = [
+      makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", metadata: { "paseo.assistantOwner": "personal-assistant", "paseo.assistantRole": "primary" } }),
+    ];
+    h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+    h.view.rerender();
+
+    // 第一次点击：旧绑定已失效，不得回写被排除的 work，必须在安全聊天区建 primary
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 1);
+    const firstReq = h.daemon.createdPayloads[0]!;
+    assert.equal(firstReq.workspaceId, "chat-safe", "首次新建必须落在安全聊天工作区而非被排除工作区");
+    assert.equal((firstReq.metadata as Record<string, string>)["paseo.assistantRole"], "primary");
+    const firstId = h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId;
+    assert.ok(firstId && firstId !== "old");
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.workspaceId, "chat-safe");
+
+    // 模拟真实宿主把新会话写入快照并重算状态：新会话必须可见且主绑定恢复为 bound
+    h.data.rawAgents = [
+      ...h.data.rawAgents,
+      makeRawAgent({ id: firstId, hostId: "a", workspaceId: "chat-safe", metadata: firstReq.metadata as Record<string, unknown> }),
+    ];
+    h.view.rerender();
+    assert.ok(h.view.getNodes().some(n => n.props.testID === `sidebar-assistant-session-${firstId}`), "新建主会话必须在助理列表中可见");
+
+    // 第二次点击：已有合法主绑定，只能建 branch，主绑定不变且 work 零写入
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 2);
+    const secondReq = h.daemon.createdPayloads[1]!;
+    assert.equal(secondReq.workspaceId, "chat-safe");
+    assert.equal((secondReq.metadata as Record<string, string>)["paseo.assistantRole"], "branch");
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, firstId);
+    assert.equal(h.daemon.createdPayloads.filter(p => p.workspaceId === "work").length, 0);
+  });
+}
+
+for (const [label, openResult] of [
+  ["open 返回带 melos.issueId 的已有工作区", { id: "work", directory: "/repos/rd-work" }],
+  ["open 返回带 paseo.taskTrack=rd 的工作区", { id: "opened-rd", directory: "/home/u/.paseo-chat", metadata: { "paseo.taskTrack": "rd" } }],
+  ["open 返回 Bot 托管目录工作区", { id: "opened-bot", directory: "/isolated/paseo-bots/shared/Bots/bot-alpha", projectRootPath: "/isolated/paseo-bots/shared/Bots/bot-alpha" }],
+  ["open 返回跨主机工作区", { id: "opened-b", hostId: "b", directory: "/home/u/.paseo-chat" }],
+] as const) {
+  test(`P1-1 无安全聊天区且 ${label} 时禁止盲创并明确提示`, async t => {
+    const h = await mountR2(t);
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a", directory: "/repos/rd-work", projectRootPath: "/repos/rd-work" }), metadata: { "melos.issueId": "ISS-202" } };
+    const badChatWs = { ...makeRawWorkspace({ id: "chat-rd", hostId: "a", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" }), metadata: { "melosIssueIdentifier": "ISS-203" } };
+    h.data.rawWorkspaces = [workWs, badChatWs];
+    h.data.rawAgents = [
+      makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", metadata: { "paseo.assistantOwner": "personal-assistant", "paseo.assistantRole": "primary" } }),
+    ];
+    h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+    h.daemon.api.workspaces.open = async (dir: string) => {
+      h.daemon.openedDirs.push(dir);
+      return openResult as never;
+    };
+    h.view.rerender();
+
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.openedDirs.length, 1, "无安全聊天区时仍应走合法 open 流程");
+    assert.equal(h.daemon.createdPayloads.length, 0, "open 返回被排除或跨机工作区时严禁盲创");
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old", "不得改写旧绑定");
+    const errNode = h.view.getNodes().find(n => n.props.testID === "sidebar-assistant-action-error");
+    assert.ok(errNode || h.toasts.length > 0, "必须给出明确错误提示");
+  });
+}
+
+test("P1-1 对照：无聊天区 open 返回安全区成功；普通绑定、无绑定、跨机隔离与异步失效均保持正常", async t => {
+  // 1) 无聊天区但 open 返回合法安全区：应成功建主并可见
+  {
+    const h = await mountR2(t);
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a" }), metadata: { "melos.issueId": "ISS-301" } };
+    const remoteChatWs = makeRawWorkspace({ id: "chat-b", hostId: "b", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" });
+    h.data.rawWorkspaces = [workWs, remoteChatWs];
+    h.data.rawAgents = [makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", metadata: { "paseo.assistantRole": "primary" } })];
+    h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+    h.daemon.api.workspaces.open = async (dir: string) => {
+      h.daemon.openedDirs.push(dir);
+      return { id: "opened-safe", hostId: "a", directory: "/home/u/.paseo-chat" } as never;
+    };
+    h.view.rerender();
+
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.openedDirs.length, 1, "不得跨主机借用 host b 的聊天区");
+    assert.equal(h.daemon.createdPayloads.length, 1);
+    assert.equal(h.daemon.createdPayloads[0]!.workspaceId, "opened-safe");
+    assert.equal((h.daemon.createdPayloads[0]!.metadata as Record<string, string>)["paseo.assistantRole"], "primary");
+  }
+
+  // 2) 普通绑定对照：干净工作区保留主绑定并建分支
+  {
+    const h = await mountR2(t);
+    h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+    h.view.rerender();
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 1);
+    assert.equal(h.daemon.createdPayloads[0]!.workspaceId, "work");
+    assert.equal((h.daemon.createdPayloads[0]!.metadata as Record<string, string>)["paseo.assistantRole"], "branch");
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old");
+  }
+
+  // 3) 无绑定对照：存在安全聊天区时直接建主，二次建分支
+  {
+    const h = await mountR2(t);
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a" }), metadata: { "melos.issueId": "ISS-302" } };
+    const chatWs = makeRawWorkspace({ id: "chat-safe", hostId: "a", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" });
+    h.data.rawWorkspaces = [workWs, chatWs];
+    h.data.rawAgents = [];
+    h.view.rerender();
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 1);
+    assert.equal(h.daemon.createdPayloads[0]!.workspaceId, "chat-safe");
+    assert.equal((h.daemon.createdPayloads[0]!.metadata as Record<string, string>)["paseo.assistantRole"], "primary");
+    const createdId = h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId!;
+    h.data.rawAgents = [makeRawAgent({ id: createdId, hostId: "a", workspaceId: "chat-safe", metadata: h.daemon.createdPayloads[0]!.metadata as Record<string, unknown> })];
+    h.view.rerender();
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 2);
+    assert.equal((h.daemon.createdPayloads[1]!.metadata as Record<string, string>)["paseo.assistantRole"], "branch");
+  }
+
+  // 4) 异步失效对照：open 期间切换主机，晚回包不得创建或改绑定
+  {
+    const openGate = deferred();
+    const h = await mountR2(t);
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a" }), metadata: { "paseo.taskTrack": "rd" } };
+    h.data.rawWorkspaces = [workWs];
+    h.data.rawAgents = [];
+    h.daemon.api.workspaces.open = async (dir: string) => {
+      h.daemon.openedDirs.push(dir);
+      await openGate.promise;
+      return { id: "opened-late", hostId: "a", directory: "/home/u/.paseo-chat" } as never;
+    };
+    h.view.rerender();
+    h.click(newSession);
+    await drain();
+    h.data.hostDirectoryData = directory("b");
+    h.view.rerender();
+    openGate.release();
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 0);
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a, undefined);
+  }
+});
+
+for (const sdkVersion of ["0.18.1", "0.22.4"] as const) {
+  for (const [label, excludedMeta] of [
+    ["melos.issueId", { "melos.issueId": "ISS-401" }],
+    ["paseo.taskTrack=rd", { "paseo.taskTrack": "rd" }],
+  ] as const) {
+    test(`P1-1-LATE-WS [SDK ${sdkVersion}][${label}] 旧主会话先到且工作区缺失时禁落单并提示，回填不自动建，手动重试在安全聊天区建主并二次建分支`, async t => {
+      const h = await mountR2(t, {
+        sdkVersion,
+        findWorkspaceImpl: (id) =>
+          id === "work"
+            ? { id: "work", workspaceDirectory: "/repos/rd-work", metadata: excludedMeta }
+            : { id, workspaceDirectory: `/isolated/a/${id}` },
+      });
+      const workWs = {
+        ...makeRawWorkspace({ id: "work", hostId: "a", directory: "/repos/rd-work", projectRootPath: "/repos/rd-work" }),
+        metadata: excludedMeta,
+      };
+      const chatWs = makeRawWorkspace({
+        id: "chat-safe",
+        hostId: "a",
+        name: ".paseo-chat",
+        directory: "/home/u/.paseo-chat",
+        projectRootPath: "/home/u/.paseo-chat",
+      });
+      // 阶段 1：旧主会话与持久化绑定先到，同机工作区列表尚为空
+      h.data.rawWorkspaces = [];
+      h.data.rawAgents = [
+        makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", metadata: {} }),
+      ];
+      h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+      h.view.rerender();
+
+      // 空列表点击：立即提示加载中，禁止 open/create/改绑/导航
+      h.click(newSession);
+      await drain();
+      assert.equal(h.daemon.openedDirs.length, 0, "工作区未到达时不得打开兜底聊天区");
+      assert.equal(h.daemon.createdPayloads.length, 0, "工作区未到达时严禁凭旧 workspaceId 盲创");
+      assert.equal(h.opened.length, 0, "工作区未到达时不得触发导航");
+      assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old");
+      assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.workspaceId, "work");
+      assert.ok(
+        h.toasts.some(item => item.message.includes("工作区正在加载，请稍后重试")),
+        "必须明确提示工作区正在加载，请稍后重试",
+      );
+      assert.ok(
+        h.view.getNodes().some(n => n.props.testID === "sidebar-assistant-action-error"),
+        "侧栏内应展示清晰错误提示",
+      );
+
+      // 阶段 2：完整工作区列表回填（含被排除旧区与安全聊天区），但不点击 -> 严禁后台排队补建
+      h.data.rawWorkspaces = [workWs, chatWs];
+      h.view.rerender();
+      await drain();
+      assert.equal(h.daemon.openedDirs.length, 0, "回填后未点击不得自动打开工作区");
+      assert.equal(h.daemon.createdPayloads.length, 0, "回填后未点击不得后台补建");
+      assert.equal(h.opened.length, 0, "回填后未点击不得自动导航");
+      assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old");
+
+      // 阶段 3：用户手动重试点击 -> 首次在合格聊天区建主、改绑、导航并回填可见，旧区零写入
+      h.click(newSession);
+      await drain();
+      assert.equal(h.daemon.createdPayloads.length, 1);
+      const firstReq = h.daemon.createdPayloads[0]!;
+      assert.equal(firstReq.workspaceId, "chat-safe");
+      assert.equal((firstReq.metadata as Record<string, string>)["paseo.assistantRole"], "primary");
+      assert.equal(h.daemon.createdPayloads.filter(p => p.workspaceId === "work").length, 0, "旧工作区必须零写入");
+      const firstId = h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId;
+      assert.ok(firstId && firstId !== "old");
+      assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.workspaceId, "chat-safe");
+      assert.deepEqual(h.opened, [`a:${firstId}`]);
+
+      h.data.rawAgents = [
+        ...h.data.rawAgents,
+        makeRawAgent({ id: firstId, hostId: "a", workspaceId: "chat-safe", metadata: firstReq.metadata as Record<string, unknown> }),
+      ];
+      h.view.rerender();
+      assert.ok(
+        h.view.getNodes().some(n => n.props.testID === `sidebar-assistant-session-${firstId}`),
+        "回填后新建主会话必须在助理列表可见",
+      );
+
+      // 阶段 4：再次点击 -> 仅在安全聊天区建分支，主 ID 不变，旧区仍零写入
+      h.click(newSession);
+      await drain();
+      assert.equal(h.daemon.createdPayloads.length, 2);
+      const secondReq = h.daemon.createdPayloads[1]!;
+      assert.equal(secondReq.workspaceId, "chat-safe");
+      assert.equal((secondReq.metadata as Record<string, string>)["paseo.assistantRole"], "branch");
+      assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, firstId);
+      assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.workspaceId, "chat-safe");
+      assert.equal(h.opened.length, 2);
+      assert.equal(h.daemon.createdPayloads.filter(p => p.workspaceId === "work").length, 0, "全程旧工作区必须零写入");
+    });
+  }
+}
+
+test("P1-1-LATE-WS 对照：普通主绑定、异机同 ID、晚到回包与子会话状态计数均保持正常", async t => {
+  // 1) 普通主绑定对照（0.18.1 与 0.22.4）：同机干净工作区已确认，无额外等待直接建分支且主 ID 不变
+  for (const sdkVersion of ["0.18.1", "0.22.4"] as const) {
+    const h = await mountR2(t, { sdkVersion });
+    h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+    h.view.rerender();
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.createdPayloads.length, 1);
+    assert.equal(h.daemon.createdPayloads[0]!.workspaceId, "work");
+    assert.equal((h.daemon.createdPayloads[0]!.metadata as Record<string, string>)["paseo.assistantRole"], "branch");
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old");
+    assert.equal(h.opened.length, 1);
+    assert.equal(h.toasts.filter(item => item.message.includes("工作区正在加载")).length, 0);
+  }
+
+  // 2) 异机同 ID 对照：仅 host b 存在同名 work，host a 的 work 尚未到达时严禁借用 host b 放行
+  {
+    const h = await mountR2(t, { sdkVersion: "0.22.4" });
+    h.data.rawWorkspaces = [makeRawWorkspace({ id: "work", hostId: "b", directory: "/repos/remote-b", projectRootPath: "/repos/remote-b" })];
+    h.data.rawAgents = [makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", metadata: {} })];
+    h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+    h.view.rerender();
+
+    h.click(newSession);
+    await drain();
+    assert.equal(h.daemon.openedDirs.length, 0);
+    assert.equal(h.daemon.createdPayloads.length, 0);
+    assert.equal(h.opened.length, 0);
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old");
+    assert.ok(h.toasts.some(item => item.message.includes("工作区正在加载，请稍后重试")));
+  }
+
+  // 3) 晚到回包对照：创建挂起期间切换主机，晚回包不改绑定不抢导航
+  {
+    const gate = deferred();
+    const h = await mountR2(t, { sdkVersion: "0.22.4", gate });
+    h.store.setPersonalAssistantBinding("a", { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp });
+    h.view.rerender();
+    h.click(newSession);
+    await drain();
+    h.data.hostDirectoryData = directory("b");
+    h.view.rerender();
+    gate.release();
+    await drain();
+    assert.equal(h.store.getUiStoreSnapshot().personalAssistantBindingByHost.a?.agentId, "old");
+    assert.equal(h.opened.length, 0);
+  }
+
+  // 4) 子会话状态计数对照：同机 running + pending confirm 精准统计，异机同名子会话不混入
+  {
+    const { resolvePersonalAssistantState } = await import("../client/sidebar/personal-assistant-model");
+    const wsA = makeRawWorkspace({ id: "work", hostId: "a" });
+    const primary = makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", status: "running", metadata: { "paseo.assistantRole": "primary" } });
+    const childRunning = makeRawAgent({ id: "sub-run", hostId: "a", workspaceId: "work", parentAgentId: "old", status: "running" });
+    const childPending = makeRawAgent({ id: "sub-perm", hostId: "a", workspaceId: "work", parentAgentId: "old", status: "idle", requiresAttention: true, attentionReason: "permission" });
+    const crossHostChild = makeRawAgent({ id: "sub-b", hostId: "b", workspaceId: "work", parentAgentId: "old", status: "running" });
+    const state = resolvePersonalAssistantState({
+      agents: [primary, childRunning, childPending, crossHostChild],
+      workspaces: [wsA],
+      currentHostId: "a",
+      persistedBindingByHost: { a: { hostId: "a", agentId: "old", workspaceId: "work", boundAt: stamp } },
+    });
+    assert.equal(state.status, "bound");
+    assert.equal(state.runningCount, 1);
+    assert.equal(state.pendingConfirmCount, 1);
+    assert.equal(state.childActivity?.length, 2);
+  }
 });

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import type { BotEntry } from "../../shared/bots-teams";
 import {
   extractDchatUrgentDisplayRef,
   filterDchatTwinUrgentItems,
@@ -26,31 +25,27 @@ export interface TaskFlowSidebarProps {
   readonly model: TaskFlowModel;
   readonly activeWorkspaceKey: string | null;
   readonly activeAgentKey?: string | null;
-  readonly bots?: readonly BotEntry[];
-  readonly openingChat?: boolean;
   readonly palette: AtriumPalette;
   /** 提交极简需求描述，由外层直调 startAiSessionPlanningRpc 创建空多仓并进入新规划会话；返回是否成功。 */
   readonly onSubmitNewRequirement: (requirementText: string) => Promise<boolean>;
-  readonly onStartNewChat?: () => void;
-  readonly onStartWeeklyReport?: () => void;
-  readonly onNewBotSession?: (bot: BotEntry) => void;
-  readonly onOpenBotDrawer?: (bot: BotEntry) => void;
   readonly onOpenDailyItem?: (item: TaskFlowDailyItem) => void;
   readonly onOpenCard: (card: TaskFlowCard) => void;
   readonly onOpenSession?: (card: TaskFlowCard, session: TaskFlowSessionRow) => void;
   readonly onSwitchToRepos: () => void;
-  /** 可选：Work Hub D-Chat 数字分身跨插件只读摘要（缺失或 null 时 UI 100% 保持原样）。 */
+  /** 可选：Work Hub DChat 跨插件只读摘要（缺失或 null 时 UI 100% 保持原样）。 */
   readonly dchatTwinSummary?: DchatTwinSidebarSummary | null;
   /** 可选：点击 D-Chat 待拍板卡片或值守入口时跳转 Work Hub D-Chat 轨道。 */
   readonly onOpenDchatTwin?: (dchatItemId?: string) => void;
 }
 
-export const DEFAULT_DAILY_VISIBLE_COUNT = 3;
 export const DEFAULT_DCHAT_PREVIEW_COUNT = 3;
 
 function resolveDchatTwinSubtitle(summary: DchatTwinSidebarSummary): string {
   const parts: string[] = [];
-  if (summary.botBoundLabel) parts.push(summary.botBoundLabel);
+  if (summary.botBoundLabel) {
+    // 兼容刷新前的旧摘要，只替换固定状态文案。
+    parts.push(summary.botBoundLabel.replace(/ 分身(底座|未就绪)$/, " 智能助理$1"));
+  }
   if (summary.windowDays) parts.push(`近${summary.windowDays}天窗`);
   if (summary.aiAutoDraftEnabled) parts.push("AI自动预起草");
   if (parts.length > 0) return parts.join(" · ");
@@ -68,7 +63,7 @@ const DAILY_CATEGORY_LABEL: Readonly<Record<TaskFlowDailyItem["dailyCategory"], 
   weekly_report: "周报",
   quick_ask: "随手问",
   writing: "写作",
-  bot: "Bot",
+  bot: "历史会话",
   general: "日常",
 };
 
@@ -104,14 +99,8 @@ export function TaskFlowSidebar({
   model,
   activeWorkspaceKey,
   activeAgentKey = null,
-  bots = [],
-  openingChat = false,
   palette,
   onSubmitNewRequirement,
-  onStartNewChat,
-  onStartWeeklyReport,
-  onNewBotSession,
-  onOpenBotDrawer,
   onOpenDailyItem,
   onOpenCard,
   onOpenSession,
@@ -177,9 +166,6 @@ export function TaskFlowSidebar({
   }, [onSubmitNewRequirement, requirementText]);
 
   const [searchQuery, setSearchQuery] = useState("");
-  const [dailyCollapsed, setDailyCollapsed] = useState(false);
-  const [dailyShowAll, setDailyShowAll] = useState(false);
-  const [botsPickerOpen, setBotsPickerOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Readonly<Record<string, true>>>({});
   const [cooledExpanded, setCooledExpanded] = useState(false);
   const [collapsedMultiSessions, setCollapsedMultiSessions] = useState<
@@ -191,35 +177,11 @@ export function TaskFlowSidebar({
     () => filterTaskFlowModel(model, searchQuery),
     [model, searchQuery],
   );
-  const dchatSummary =
-    dchatTwinSummary &&
-    dchatTwinSummary.version === 1 &&
-    Array.isArray(dchatTwinSummary.urgentItems)
-      ? dchatTwinSummary
-      : null;
-  // 直接执行轻量过滤（条目上限 50），避免新增额外 hook 槽位影响既有单测渲染桩
-  const visibleDchatUrgentItems = dchatSummary
-    ? filterDchatTwinUrgentItems(dchatSummary.urgentItems, searchQuery)
+  const visibleDailyItems = hasSearchQuery
+    ? [...new Map(visibleModel.dailyItems.map(item => [makeScopedKey(item.hostId, item.agentId), item])).values()]
     : [];
-  const previewDchatUrgentItems = visibleDchatUrgentItems.slice(0, DEFAULT_DCHAT_PREVIEW_COUNT);
-  const showDchatTwinCard = Boolean(
-    dchatSummary &&
-      (dchatSummary.listening ||
-        dchatSummary.pendingCount > 0 ||
-        visibleDchatUrgentItems.length > 0),
-  );
   // 研发任务流与「等我处理」分组严格只统计研发任务，不再混入 D-Chat 分身条目
   const showEmptyRdState = visibleModel.totalTasks === 0;
-
-  const isDailyExpanded = hasSearchQuery || !dailyCollapsed;
-  const visibleDailyItems =
-    hasSearchQuery || dailyShowAll
-      ? visibleModel.dailyItems
-      : visibleModel.dailyItems.slice(0, DEFAULT_DAILY_VISIBLE_COUNT);
-  const hiddenDailyCount = Math.max(
-    0,
-    visibleModel.dailyItems.length - DEFAULT_DAILY_VISIBLE_COUNT,
-  );
 
   const toggleGroupCollapsed = (groupKey: TaskFlowGroup["key"]) => {
     setCollapsedGroups((prev) => {
@@ -241,127 +203,6 @@ export function TaskFlowSidebar({
       }
       return { ...prev, [cardKey]: true };
     });
-  };
-
-  const renderDchatUrgentCard = (item: DchatTwinSummaryUrgentItem) => {
-    const isStale = Boolean(dchatSummary?.stale);
-    const toneColor = isStale
-      ? palette.muted
-      : item.level === "L2"
-        ? palette.danger
-        : item.level === "L1"
-          ? palette.warning
-          : palette.accent;
-    const riskLabel =
-      item.level === "L2" ? "L2 红线" : item.level === "L1" ? "L1 复核" : "L0";
-    const rawRef =
-      item.displayRef ||
-      extractDchatUrgentDisplayRef(item) ||
-      item.linkedIssueIdentifier ||
-      null;
-    const refToken = rawRef ? rawRef.replace(/^#/, "") : "";
-    const titleHasRef = Boolean(
-      rawRef &&
-        (item.title.includes(rawRef) || (refToken.length >= 3 && item.title.includes(refToken))),
-    );
-    const rightRefTag = rawRef && !titleHasRef ? rawRef : null;
-    const senderPart = item.senderName.trim();
-    const relativeTime = formatDchatRelativeTime(item.updatedAt);
-    const metaLabel = [senderPart, relativeTime, isStale ? "待刷新" : ""]
-      .filter(Boolean)
-      .join(" · ");
-    // 仅展示真实 AI 研判/起草状态；idle 或缺省时严禁伪造 AI 标识
-    const aiStatusBadge =
-      item.aiDraftStatus === "ready"
-        ? { label: "✦ AI已研判", color: isStale ? palette.muted : palette.accent }
-        : item.aiDraftStatus === "generating"
-          ? { label: "⏳ AI起草中", color: isStale ? palette.muted : palette.warning }
-          : item.aiDraftStatus === "failed"
-            ? { label: "⚠ 待重试", color: isStale ? palette.muted : palette.danger }
-            : null;
-    const a11ySuffix = [rightRefTag, senderPart, aiStatusBadge?.label].filter(Boolean).join(" ");
-    return (
-      <View
-        key={`dchat-${item.id}`}
-        style={[
-          styles.dchatPreviewCard,
-          isStale ? styles.cardDimmed : null,
-          {
-            borderColor: palette.guide,
-            backgroundColor: palette.background,
-          },
-        ]}
-      >
-        <View style={[styles.cardAccentBar, { backgroundColor: toneColor }]} />
-        <Pressable
-          testID={`task-flow-dchat-urgent-${item.id}`}
-          accessibilityRole="button"
-          accessibilityLabel={`DChat ${riskLabel} ${item.title}${a11ySuffix ? ` ${a11ySuffix}` : ""}`}
-          onPress={() => onOpenDchatTwin?.(item.id)}
-          style={({ pressed }) => [
-            styles.dchatCardPress,
-            pressed ? { backgroundColor: palette.pressed } : null,
-          ]}
-        >
-          <View style={styles.cardTopRow}>
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              style={[styles.cardTitle, { color: palette.foreground }]}
-            >
-              {item.title}
-            </Text>
-            <View style={styles.dchatTopRight}>
-              {rightRefTag ? (
-                <Text
-                  testID={`task-flow-dchat-urgent-ref-${item.id}`}
-                  numberOfLines={1}
-                  style={[
-                    styles.dchatRefTag,
-                    {
-                      color:
-                        item.linkedIssueIdentifier && !item.displayRef
-                          ? palette.accent
-                          : palette.muted,
-                    },
-                  ]}
-                >
-                  {rightRefTag}
-                </Text>
-              ) : null}
-              <View
-                style={[
-                  styles.dchatRiskChip,
-                  { borderColor: toneColor, backgroundColor: palette.hover },
-                ]}
-              >
-                <Text numberOfLines={1} style={[styles.dchatRiskChipText, { color: toneColor }]}>
-                  {riskLabel}
-                </Text>
-              </View>
-            </View>
-          </View>
-          <View style={styles.dchatMetaRow}>
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              style={[styles.dchatMetaText, { color: palette.muted }]}
-            >
-              {metaLabel}
-            </Text>
-            {aiStatusBadge ? (
-              <Text
-                testID={`task-flow-dchat-urgent-ai-${item.id}`}
-                numberOfLines={1}
-                style={[styles.dchatAiStatusText, { color: aiStatusBadge.color }]}
-              >
-                {aiStatusBadge.label}
-              </Text>
-            ) : null}
-          </View>
-        </Pressable>
-      </View>
-    );
   };
 
   const renderRdCard = (card: TaskFlowCard, dimmed = false) => {
@@ -578,30 +419,6 @@ export function TaskFlowSidebar({
               新研发任务
             </Text>
           </Pressable>
-
-          <Pressable
-            testID="task-flow-new-chat-btn"
-            accessibilityRole="button"
-            accessibilityLabel="随手聊"
-            disabled={openingChat}
-            onPress={() => onStartNewChat?.()}
-            style={({ pressed }) => [
-              styles.secondaryCta,
-              {
-                borderColor: palette.guide,
-                backgroundColor: pressed ? palette.pressed : palette.hover,
-                opacity: openingChat ? 0.6 : 1,
-              },
-            ]}
-          >
-            <Icon name="MessageSquarePlus" size={13} color={palette.accent} />
-            <Text
-              numberOfLines={1}
-              style={[styles.secondaryCtaText, { color: palette.foreground }]}
-            >
-              随手聊
-            </Text>
-          </Pressable>
         </View>
 
         {composerOpen ? (
@@ -702,7 +519,8 @@ export function TaskFlowSidebar({
             testID="task-flow-search-input"
             value={searchQuery}
             onChangeText={setSearchQuery}
-            placeholder="搜索任务 / 单号 / 会话 / Bot"
+            accessibilityLabel="搜索任务、单号、会话或待办"
+            placeholder="搜索任务 / 单号 / 会话 / 待办"
             placeholderTextColor={palette.muted}
             style={[styles.searchInput, { color: palette.foreground }]}
           />
@@ -722,442 +540,88 @@ export function TaskFlowSidebar({
 
       <View testID="task-flow-scroll-region" style={styles.scrollRegion}>
         <ScrollView style={styles.listScroll} contentContainerStyle={styles.listContent}>
-        {/* 可折叠「快捷对话 · Bots」区 */}
-        <View
-          testID="task-flow-daily-section"
-          style={[
-            styles.dailySection,
-            { borderColor: palette.guide, backgroundColor: palette.background },
-          ]}
-        >
-          <Pressable
-            testID="task-flow-daily-toggle-btn"
-            accessibilityRole="button"
-            accessibilityLabel={`${isDailyExpanded ? "收起" : "展开"}快捷对话与 Bots`}
-            disabled={hasSearchQuery}
-            onPress={() => setDailyCollapsed((prev) => !prev)}
-            style={({ pressed }) => [
-              styles.sectionHeaderPress,
-              pressed ? { backgroundColor: palette.pressed } : null,
-            ]}
-          >
-            <View style={styles.groupHeaderLeft}>
-              <Icon
-                name={isDailyExpanded ? "ChevronDown" : "ChevronRight"}
-                size={12}
-                color={palette.muted}
-              />
-              <Icon name="Sparkles" size={12} color={palette.accent} />
-              <Text
-                numberOfLines={1}
-                style={[styles.groupTitle, { color: palette.foreground }]}
-              >
-                快捷对话 · Bots
-              </Text>
-              <View
-                style={[
-                  styles.countBadge,
-                  { backgroundColor: palette.hover, borderColor: palette.guide },
-                ]}
-              >
-                <Text style={[styles.countBadgeText, { color: palette.muted }]}>
-                  {visibleModel.dailyItems.length}
-                </Text>
-              </View>
-            </View>
-          </Pressable>
-
-          {isDailyExpanded ? (
-            <View style={styles.dailyBody}>
-              <View style={styles.quickChipRow}>
+        {hasSearchQuery && visibleDailyItems.length > 0 ? (
+          <View style={styles.dailyList}>
+            {visibleDailyItems.map((item) => {
+              const itemAgentKey = makeScopedKey(item.hostId, item.agentId);
+              const isItemSelected = activeAgentKey === itemAgentKey;
+              const itemToneColor = resolveToneColor(item.statusTone, palette);
+              const iconName =
+                item.dailyCategory === "bot"
+                  ? "Bot"
+                  : item.dailyCategory === "weekly_report"
+                    ? "SquarePen"
+                    : "MessageSquareText";
+              const metaTag =
+                item.status === "running" ||
+                item.status === "initializing" ||
+                item.status === "error" ||
+                item.statusTone === "danger" ||
+                item.statusTone === "warning"
+                  ? item.statusLabel
+                  : item.botName || DAILY_CATEGORY_LABEL[item.dailyCategory];
+              return (
                 <Pressable
-                  testID="task-flow-chip-weekly-report"
+                  key={item.key}
+                  testID={`task-flow-daily-item-${item.agentId}`}
                   accessibilityRole="button"
-                  accessibilityLabel="写周报"
-                  disabled={openingChat}
-                  onPress={() => (onStartWeeklyReport ? onStartWeeklyReport() : onStartNewChat?.())}
+                  accessibilityLabel={`${item.title}，${metaTag}`}
+                  onPress={() => onOpenDailyItem?.(item)}
                   style={({ pressed }) => [
-                    styles.quickChip,
-                    {
-                      borderColor: palette.guide,
-                      backgroundColor: pressed ? palette.pressed : palette.hover,
-                    },
+                    styles.dailyRow,
+                    isItemSelected
+                      ? { backgroundColor: palette.selected, borderColor: palette.accent }
+                      : pressed
+                        ? { backgroundColor: palette.pressed, borderColor: palette.guide }
+                        : { backgroundColor: palette.hover, borderColor: "transparent" },
                   ]}
                 >
-                  <Icon name="SquarePen" size={11} color={palette.accent} />
-                  <Text numberOfLines={1} style={[styles.quickChipText, { color: palette.foreground }]}>
-                    写周报
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  testID="task-flow-chip-quick-ask"
-                  accessibilityRole="button"
-                  accessibilityLabel="随手问"
-                  disabled={openingChat}
-                  onPress={() => onStartNewChat?.()}
-                  style={({ pressed }) => [
-                    styles.quickChip,
-                    {
-                      borderColor: palette.guide,
-                      backgroundColor: pressed ? palette.pressed : palette.hover,
-                    },
-                  ]}
-                >
-                  <Icon name="MessageSquareText" size={11} color={palette.accent} />
-                  <Text numberOfLines={1} style={[styles.quickChipText, { color: palette.foreground }]}>
-                    随手问
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  testID="task-flow-chip-bots"
-                  accessibilityRole="button"
-                  accessibilityLabel="展开 Bots 列表"
-                  onPress={() => setBotsPickerOpen((prev) => !prev)}
-                  style={({ pressed }) => [
-                    styles.quickChip,
-                    {
-                      borderColor: botsPickerOpen ? palette.accent : palette.guide,
-                      backgroundColor: botsPickerOpen
-                        ? palette.selected
-                        : pressed
-                          ? palette.pressed
-                          : palette.hover,
-                    },
-                  ]}
-                >
-                  <Icon name="Bot" size={11} color={palette.accent} />
-                  <Text numberOfLines={1} style={[styles.quickChipText, { color: palette.foreground }]}>
-                    Bots
-                  </Text>
-                  <Icon
-                    name={botsPickerOpen ? "ChevronDown" : "ChevronRight"}
-                    size={10}
-                    color={palette.muted}
-                  />
-                </Pressable>
-              </View>
-
-              {botsPickerOpen ? (
-                <View
-                  testID="task-flow-bots-list"
-                  style={[
-                    styles.botsDropdown,
-                    { borderColor: palette.guide, backgroundColor: palette.hover },
-                  ]}
-                >
-                  {bots.length === 0 ? (
-                    <Text style={[styles.dailyEmptyText, { color: palette.muted }]}>
-                      暂无可用 Bot
+                  <Icon name={iconName} size={12} color={itemToneColor} />
+                  <View style={styles.dailyRowContent}>
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={[styles.dailyRowTitle, { color: palette.foreground }]}
+                    >
+                      {item.title}
                     </Text>
-                  ) : (
-                    bots.map((bot) => (
-                      <View key={bot.id} style={styles.botItemShell}>
-                        <Pressable
-                          testID={`task-flow-bot-item-${bot.id}`}
-                          accessibilityRole="button"
-                          accessibilityLabel={`与 ${bot.name} 开启新会话`}
-                          disabled={openingChat}
-                          onPress={() => {
-                            setBotsPickerOpen(false);
-                            onNewBotSession?.(bot);
-                          }}
-                          style={({ pressed }) => [
-                            styles.botItemRow,
-                            pressed ? { backgroundColor: palette.pressed } : null,
-                          ]}
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={[styles.dailyRowMeta, { color: itemToneColor }]}
+                    >
+                      {metaTag}
+                    </Text>
+                  </View>
+                  {item.issueIdentifier || item.relativeTime ? (
+                    <View style={styles.dailyRowRight}>
+                      {item.issueIdentifier ? (
+                        <Text
+                          testID={`task-flow-daily-issue-${item.agentId}`}
+                          numberOfLines={1}
+                          ellipsizeMode="tail"
+                          style={[styles.dailyRowTime, { color: palette.muted }]}
                         >
-                          <Icon name="Bot" size={11} color={palette.accent} />
-                          <Text
-                            numberOfLines={1}
-                            ellipsizeMode="tail"
-                            style={[styles.botItemTitle, { color: palette.foreground }]}
-                          >
-                            {bot.name}
-                          </Text>
-                          {bot.defaultTrack === "rd" ? (
-                            <Text numberOfLines={1} style={[styles.botItemBadge, { color: palette.accent }]}>
-                              研发流
-                            </Text>
-                          ) : bot.badgeText ? (
-                            <Text numberOfLines={1} style={[styles.botItemBadge, { color: palette.muted }]}>
-                              {bot.badgeText}
-                            </Text>
-                          ) : null}
-                        </Pressable>
-                        {onOpenBotDrawer ? (
-                          <Pressable
-                            testID={`task-flow-bot-config-${bot.id}`}
-                            accessibilityRole="button"
-                            accessibilityLabel={`配置 ${bot.name} 归属轨道与详情`}
-                            hitSlop={6}
-                            onPress={() => {
-                              setBotsPickerOpen(false);
-                              onOpenBotDrawer(bot);
-                            }}
-                            style={({ pressed }) => [
-                              styles.botItemConfigBtn,
-                              pressed ? { backgroundColor: palette.pressed } : null,
-                            ]}
-                          >
-                            <Icon name="MoreHorizontal" size={11} color={palette.muted} />
-                          </Pressable>
-                        ) : null}
-                      </View>
-                    ))
-                  )}
-                </View>
-              ) : null}
-
-              {visibleDailyItems.length === 0 ? (
-                <Text style={[styles.dailyEmptyText, { color: palette.muted }]}>
-                  {hasSearchQuery ? "无匹配的快捷对话" : "暂无快捷对话，点上方快捷入口开聊"}
-                </Text>
-              ) : (
-                <View style={styles.dailyList}>
-                  {visibleDailyItems.map((item) => {
-                    const itemAgentKey = makeScopedKey(item.hostId, item.agentId);
-                    const isItemSelected = activeAgentKey === itemAgentKey;
-                    const itemToneColor = resolveToneColor(item.statusTone, palette);
-                    const iconName =
-                      item.dailyCategory === "bot"
-                        ? "Bot"
-                        : item.dailyCategory === "weekly_report"
-                          ? "SquarePen"
-                          : "MessageSquareText";
-                    const metaTag =
-                      item.status === "running" ||
-                      item.status === "initializing" ||
-                      item.status === "error" ||
-                      item.statusTone === "danger" ||
-                      item.statusTone === "warning"
-                        ? item.statusLabel
-                        : item.botName || DAILY_CATEGORY_LABEL[item.dailyCategory];
-                    return (
-                      <Pressable
-                        key={item.key}
-                        testID={`task-flow-daily-item-${item.agentId}`}
-                        accessibilityRole="button"
-                        accessibilityLabel={`${item.title}，${metaTag}`}
-                        onPress={() => onOpenDailyItem?.(item)}
-                        style={({ pressed }) => [
-                          styles.dailyRow,
-                          isItemSelected
-                            ? { backgroundColor: palette.selected, borderColor: palette.accent }
-                            : pressed
-                              ? { backgroundColor: palette.pressed, borderColor: palette.guide }
-                              : { backgroundColor: palette.hover, borderColor: "transparent" },
-                        ]}
-                      >
-                        <Icon name={iconName} size={12} color={itemToneColor} />
-                        <View style={styles.dailyRowContent}>
-                          <Text
-                            numberOfLines={1}
-                            ellipsizeMode="tail"
-                            style={[styles.dailyRowTitle, { color: palette.foreground }]}
-                          >
-                            {item.title}
-                          </Text>
-                          <Text
-                            numberOfLines={1}
-                            ellipsizeMode="tail"
-                            style={[styles.dailyRowMeta, { color: itemToneColor }]}
-                          >
-                            {metaTag}
-                          </Text>
-                        </View>
-                        {item.issueIdentifier || item.relativeTime ? (
-                          <View style={styles.dailyRowRight}>
-                            {item.issueIdentifier ? (
-                              <Text
-                                testID={`task-flow-daily-issue-${item.agentId}`}
-                                numberOfLines={1}
-                                ellipsizeMode="tail"
-                                style={[styles.dailyRowTime, { color: palette.muted }]}
-                              >
-                                {item.issueIdentifier}
-                              </Text>
-                            ) : null}
-                            {item.relativeTime ? (
-                              <Text
-                                testID={`task-flow-daily-time-${item.agentId}`}
-                                numberOfLines={1}
-                                style={[styles.dailyRowTime, { color: palette.muted }]}
-                              >
-                                {item.relativeTime}
-                              </Text>
-                            ) : null}
-                          </View>
-                        ) : null}
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              )}
-
-              {!hasSearchQuery && hiddenDailyCount > 0 ? (
-                <Pressable
-                  testID="task-flow-daily-expand-all-btn"
-                  accessibilityRole="button"
-                  accessibilityLabel={dailyShowAll ? "收起部分快捷对话" : "展开全部快捷对话"}
-                  onPress={() => setDailyShowAll((prev) => !prev)}
-                  style={({ pressed }) => [
-                    styles.inlineToggleBtn,
-                    pressed ? { backgroundColor: palette.pressed } : null,
-                  ]}
-                >
-                  <Icon
-                    name={dailyShowAll ? "ChevronDown" : "ChevronRight"}
-                    size={11}
-                    color={palette.muted}
-                  />
-                  <Text style={[styles.inlineToggleText, { color: palette.muted }]}>
-                    {dailyShowAll
-                      ? "收起快捷对话"
-                      : `展开全部（${visibleModel.dailyItems.length} 条）`}
-                  </Text>
+                          {item.issueIdentifier}
+                        </Text>
+                      ) : null}
+                      {item.relativeTime ? (
+                        <Text
+                          testID={`task-flow-daily-time-${item.agentId}`}
+                          numberOfLines={1}
+                          style={[styles.dailyRowTime, { color: palette.muted }]}
+                        >
+                          {item.relativeTime}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
                 </Pressable>
-              ) : null}
-            </View>
-          ) : null}
-
-        </View>
-
-        {/* 独立「个人数字分身」微卡片（从 Bots 卡片剥离，位于 Bots 与研发任务流之间） */}
-        {showDchatTwinCard && dchatSummary ? (
-          <View
-            testID="task-flow-dchat-twin-card"
-            style={[
-              styles.dchatTwinCard,
-              dchatSummary.stale ? styles.cardDimmed : null,
-              {
-                borderColor: palette.guide,
-                backgroundColor: palette.hover,
-              },
-            ]}
-          >
-            <Pressable
-              testID="task-flow-dchat-twin-entry"
-              accessibilityRole="button"
-              accessibilityLabel={`个人数字分身，${dchatSummary.stale ? "待刷新" : dchatSummary.listening ? "值守中" : "待拍板"}，未处理 ${dchatSummary.pendingCount} 项`}
-              onPress={() => onOpenDchatTwin?.()}
-              style={({ pressed }) => [
-                styles.dchatTwinHeader,
-                pressed ? { backgroundColor: palette.pressed } : null,
-              ]}
-            >
-              <View
-                style={[
-                  styles.dchatPulseRing,
-                  {
-                    borderColor: dchatSummary.stale
-                      ? palette.guide
-                      : dchatSummary.listening
-                        ? palette.success
-                        : palette.warning,
-                  },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.dchatPulseDot,
-                    {
-                      backgroundColor: dchatSummary.stale
-                        ? palette.muted
-                        : dchatSummary.listening
-                          ? palette.success
-                          : palette.warning,
-                    },
-                  ]}
-                />
-              </View>
-              <View style={styles.dchatTwinHeaderText}>
-                <Text
-                  numberOfLines={1}
-                  ellipsizeMode="tail"
-                  style={[
-                    styles.dchatTwinTitle,
-                    { color: dchatSummary.stale ? palette.muted : palette.foreground },
-                  ]}
-                >
-                  {dchatSummary.stale
-                    ? "✦ 个人数字分身 · 待刷新"
-                    : dchatSummary.listening
-                      ? "✦ 个人数字分身 · 值守中"
-                      : "✦ 个人数字分身 · 待拍板"}
-                </Text>
-                <Text
-                  testID="task-flow-dchat-twin-subtitle"
-                  numberOfLines={1}
-                  ellipsizeMode="tail"
-                  style={[styles.dchatTwinSubtitle, { color: palette.muted }]}
-                >
-                  {resolveDchatTwinSubtitle(dchatSummary)}
-                </Text>
-              </View>
-              {dchatSummary.pendingCount > 0 ? (
-                <View
-                  testID="task-flow-dchat-twin-badge"
-                  style={[
-                    styles.dchatEntryBadge,
-                    {
-                      backgroundColor: dchatSummary.stale
-                        ? palette.muted
-                        : palette.danger,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[styles.dchatEntryBadgeText, { color: palette.accentForeground }]}
-                  >
-                    {dchatSummary.pendingCount}
-                  </Text>
-                </View>
-              ) : null}
-              <Icon name="ChevronRight" size={12} color={palette.muted} />
-            </Pressable>
-
-            {previewDchatUrgentItems.length > 0 ? (
-              <View testID="task-flow-dchat-twin-preview-list" style={styles.dchatPreviewList}>
-                {previewDchatUrgentItems.map((item) => renderDchatUrgentCard(item))}
-              </View>
-            ) : null}
-
-            <Pressable
-              testID="task-flow-dchat-twin-footer"
-              accessibilityRole="button"
-              accessibilityLabel={`进入数字分身工作台，直达全部 ${dchatSummary.pendingCount} 项`}
-              onPress={() => onOpenDchatTwin?.()}
-              style={({ pressed }) => [
-                styles.dchatTwinFooter,
-                {
-                  borderTopColor: palette.guide,
-                  backgroundColor: pressed ? palette.pressed : palette.background,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={[styles.dchatTwinFooterLink, { color: palette.accent }]}
-              >
-                {dchatSummary.pendingCount > 0
-                  ? `进入数字分身工作台（直达全部 ${dchatSummary.pendingCount} 项）›`
-                  : "进入数字分身工作台 ›"}
-              </Text>
-              {typeof dchatSummary.archivedCount === "number" && dchatSummary.archivedCount > 0 ? (
-                <Text
-                  testID="task-flow-dchat-twin-archived"
-                  numberOfLines={1}
-                  style={[styles.dchatTwinArchived, { color: palette.muted }]}
-                >
-                  {`已归档 ${dchatSummary.archivedCount}`}
-                </Text>
-              ) : null}
-            </Pressable>
+              );
+            })}
           </View>
         ) : null}
+        {hasSearchQuery && dchatTwinSummary?.personalScope ? renderAssistantInbox({palette, dchatTwinSummary, onOpenDchatTwin}, searchQuery) : null}
 
         {/* 研发任务流 4 组（严格仅统计研发任务） */}
         <View style={styles.rdHeaderRow}>
@@ -1341,6 +805,266 @@ export function TaskFlowSidebar({
   );
 }
 
+/** 助理的按需详情和任务流搜索共用同一份只读待办行。 */
+export function renderAssistantInbox(
+  {palette, dchatTwinSummary, onOpenDchatTwin}: Pick<TaskFlowSidebarProps, "palette" | "dchatTwinSummary" | "onOpenDchatTwin">,
+  searchQuery = "",
+) {
+  const dchatSummary =
+    dchatTwinSummary &&
+    dchatTwinSummary.version === 1 &&
+    Array.isArray(dchatTwinSummary.urgentItems)
+      ? dchatTwinSummary
+      : null;
+  if(dchatSummary?.personalScope){
+    const hits=filterDchatTwinUrgentItems(dchatSummary.urgentItems,searchQuery);
+    return onOpenDchatTwin && hits.length ? <View>{hits.map(item=>
+      <Pressable key={item.id} accessibilityRole="button" onPress={()=>onOpenDchatTwin(item.id)}>
+        <Text style={{color:palette.foreground,fontSize:12,padding:6}}>{item.title}</Text>
+      </Pressable>)}</View>:null;
+  }
+  const visibleDchatUrgentItems = dchatSummary
+    ? filterDchatTwinUrgentItems(dchatSummary.urgentItems, searchQuery)
+    : [];
+  const previewDchatUrgentItems = visibleDchatUrgentItems.slice(0, DEFAULT_DCHAT_PREVIEW_COUNT);
+  const showDetails = Boolean(
+    dchatSummary &&
+      (dchatSummary.listening ||
+        dchatSummary.pendingCount > 0 ||
+        visibleDchatUrgentItems.length > 0),
+  );
+  const renderDchatUrgentCard = (item: DchatTwinSummaryUrgentItem) => {
+    const isStale = Boolean(dchatSummary?.stale);
+    const toneColor = isStale
+      ? palette.muted
+      : item.level === "L2"
+        ? palette.danger
+        : item.level === "L1"
+          ? palette.warning
+          : palette.accent;
+    const riskLabel =
+      item.level === "L2" ? "L2 红线" : item.level === "L1" ? "L1 复核" : "L0";
+    const rawRef =
+      item.displayRef ||
+      extractDchatUrgentDisplayRef(item) ||
+      item.linkedIssueIdentifier ||
+      null;
+    const refToken = rawRef ? rawRef.replace(/^#/, "") : "";
+    const titleHasRef = Boolean(
+      rawRef &&
+        (item.title.includes(rawRef) || (refToken.length >= 3 && item.title.includes(refToken))),
+    );
+    const rightRefTag = rawRef && !titleHasRef ? rawRef : null;
+    const senderPart = item.senderName.trim();
+    const relativeTime = formatDchatRelativeTime(item.updatedAt);
+    const metaLabel = [senderPart, relativeTime, isStale ? "待刷新" : ""]
+      .filter(Boolean)
+      .join(" · ");
+    // 仅展示真实 AI 研判/起草状态；idle 或缺省时严禁伪造 AI 标识
+    const aiStatusBadge =
+      item.aiDraftStatus === "ready"
+        ? { label: "✦ AI已研判", color: isStale ? palette.muted : palette.accent }
+        : item.aiDraftStatus === "generating"
+          ? { label: "⏳ AI起草中", color: isStale ? palette.muted : palette.warning }
+          : item.aiDraftStatus === "failed"
+            ? { label: "⚠ 待重试", color: isStale ? palette.muted : palette.danger }
+            : null;
+    const a11ySuffix = [rightRefTag, senderPart, aiStatusBadge?.label].filter(Boolean).join(" ");
+    return (
+      <View
+        key={`dchat-${item.id}`}
+        style={[
+          styles.dchatPreviewCard,
+          isStale ? styles.cardDimmed : null,
+          {
+            borderColor: palette.guide,
+            backgroundColor: palette.background,
+          },
+        ]}
+      >
+        <View style={[styles.cardAccentBar, { backgroundColor: toneColor }]} />
+        <Pressable
+          testID={`task-flow-dchat-urgent-${item.id}`}
+          accessibilityRole="button"
+          accessibilityLabel={`DChat ${riskLabel} ${item.title}${a11ySuffix ? ` ${a11ySuffix}` : ""}`}
+          onPress={() => onOpenDchatTwin?.(item.id)}
+          style={({ pressed }) => [
+            styles.dchatCardPress,
+            pressed ? { backgroundColor: palette.pressed } : null,
+          ]}
+        >
+          <View style={styles.cardTopRow}>
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[styles.cardTitle, { color: palette.foreground }]}
+            >
+              {item.title}
+            </Text>
+            <View style={styles.dchatTopRight}>
+              {rightRefTag ? (
+                <Text
+                  testID={`task-flow-dchat-urgent-ref-${item.id}`}
+                  numberOfLines={1}
+                  style={[
+                    styles.dchatRefTag,
+                    {
+                      color:
+                        item.linkedIssueIdentifier && !item.displayRef
+                          ? palette.accent
+                          : palette.muted,
+                    },
+                  ]}
+                >
+                  {rightRefTag}
+                </Text>
+              ) : null}
+              <View
+                style={[
+                  styles.dchatRiskChip,
+                  { borderColor: toneColor, backgroundColor: palette.hover },
+                ]}
+              >
+                <Text numberOfLines={1} style={[styles.dchatRiskChipText, { color: toneColor }]}>
+                  {riskLabel}
+                </Text>
+              </View>
+            </View>
+          </View>
+          <View style={styles.dchatMetaRow}>
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[styles.dchatMetaText, { color: palette.muted }]}
+            >
+              {metaLabel}
+            </Text>
+            {aiStatusBadge ? (
+              <Text
+                testID={`task-flow-dchat-urgent-ai-${item.id}`}
+                numberOfLines={1}
+                style={[styles.dchatAiStatusText, { color: aiStatusBadge.color }]}
+              >
+                {aiStatusBadge.label}
+              </Text>
+            ) : null}
+          </View>
+        </Pressable>
+      </View>
+    );
+  };
+
+  if (searchQuery.trim()) {
+    return visibleDchatUrgentItems.length
+      ? <View style={styles.dchatPreviewList}>{visibleDchatUrgentItems.map(renderDchatUrgentCard)}</View>
+      : null;
+  }
+  return showDetails && dchatSummary ? (
+    <View
+      testID="task-flow-dchat-twin-card"
+      style={[
+        styles.dchatTwinCard,
+        dchatSummary.stale ? styles.cardDimmed : null,
+        {
+          borderColor: palette.guide,
+          backgroundColor: palette.hover,
+        },
+      ]}
+    >
+      <View
+        testID="task-flow-dchat-twin-entry"
+        style={styles.dchatTwinHeader}
+        accessibilityLabel={dchatSummary.stale
+          ? "DChat 智能助理，待刷新"
+          : `DChat 智能助理，${dchatSummary.listening ? "值守中" : "未值守"}，未处理 ${dchatSummary.pendingCount} 项`}
+      >
+        <View
+          style={[
+            styles.dchatPulseRing,
+            {
+              borderColor: dchatSummary.stale
+                ? palette.guide
+                : dchatSummary.listening
+                  ? palette.success
+                  : palette.warning,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.dchatPulseDot,
+              {
+                backgroundColor: dchatSummary.stale
+                  ? palette.muted
+                  : dchatSummary.listening
+                    ? palette.success
+                    : palette.warning,
+              },
+            ]}
+          />
+        </View>
+        <View style={styles.dchatTwinHeaderText}>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={[
+              styles.dchatTwinTitle,
+              { color: dchatSummary.stale ? palette.muted : palette.foreground },
+            ]}
+          >
+            {dchatSummary.stale
+              ? "DChat 智能助理 · 待刷新"
+              : dchatSummary.listening
+                ? "DChat 智能助理 · 值守中"
+                : "DChat 智能助理 · 未值守"}
+          </Text>
+          <Text
+            testID="task-flow-dchat-twin-subtitle"
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={[styles.dchatTwinSubtitle, { color: palette.muted }]}
+          >
+            {resolveDchatTwinSubtitle(dchatSummary)}
+          </Text>
+        </View>
+        {!dchatSummary.stale && dchatSummary.pendingCount > 0 ? (
+          <View
+            testID="task-flow-dchat-twin-badge"
+            style={[
+              styles.dchatEntryBadge,
+              {
+                backgroundColor: dchatSummary.stale
+                  ? palette.muted
+                  : palette.danger,
+              },
+            ]}
+          >
+            <Text
+              style={[styles.dchatEntryBadgeText, { color: palette.accentForeground }]}
+            >
+              {dchatSummary.pendingCount}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+      {previewDchatUrgentItems.length > 0 ? (
+        <View testID="task-flow-dchat-twin-preview-list" style={styles.dchatPreviewList}>
+          {previewDchatUrgentItems.map((item) => renderDchatUrgentCard(item))}
+        </View>
+      ) : null}
+      {typeof dchatSummary.archivedCount === "number" && dchatSummary.archivedCount > 0 ? (
+        <Text
+          testID="task-flow-dchat-twin-archived"
+          numberOfLines={1}
+          style={[styles.dchatTwinArchived, { color: palette.muted }]}
+        >
+          {`已归档 ${dchatSummary.archivedCount}`}
+        </Text>
+      ) : null}
+    </View>
+  ) : null;
+}
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
@@ -1378,22 +1102,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
     flexShrink: 1,
-  },
-  secondaryCta: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 4,
-    minHeight: 38,
-    flexShrink: 0,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingVertical: 7,
-    paddingHorizontal: 9,
-  },
-  secondaryCtaText: {
-    fontSize: 12,
-    fontWeight: "600",
   },
   composerCard: {
     borderWidth: 1,
@@ -1479,90 +1187,6 @@ const styles = StyleSheet.create({
     paddingBottom: 14,
     gap: 9,
   },
-  dailySection: {
-    borderWidth: 1,
-    borderRadius: 8,
-    overflow: "hidden",
-    minWidth: 0,
-  },
-  sectionHeaderPress: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 7,
-    paddingVertical: 6,
-    minWidth: 0,
-  },
-  dailyBody: {
-    paddingHorizontal: 6,
-    paddingBottom: 6,
-    gap: 5,
-    minWidth: 0,
-  },
-  quickChipRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 5,
-    minWidth: 0,
-  },
-  quickChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 3,
-    minHeight: 28,
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    flexShrink: 0,
-  },
-  quickChipText: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  botsDropdown: {
-    borderWidth: 1,
-    borderRadius: 7,
-    padding: 4,
-    gap: 2,
-    minWidth: 0,
-  },
-  botItemShell: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 2,
-    minWidth: 0,
-  },
-  botItemRow: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    minHeight: 30,
-    borderRadius: 5,
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-    minWidth: 0,
-  },
-  botItemConfigBtn: {
-    width: 24,
-    height: 24,
-    borderRadius: 5,
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-  },
-  botItemTitle: {
-    flex: 1,
-    minWidth: 0,
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  botItemBadge: {
-    fontSize: 10,
-    flexShrink: 0,
-  },
   dailyList: {
     gap: 4,
     minWidth: 0,
@@ -1601,24 +1225,6 @@ const styles = StyleSheet.create({
     fontSize: 10,
     maxWidth: "100%",
     flexShrink: 1,
-  },
-  dailyEmptyText: {
-    fontSize: 11,
-    paddingHorizontal: 4,
-    paddingVertical: 4,
-  },
-  inlineToggleBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 3,
-    minHeight: 26,
-    borderRadius: 5,
-    paddingVertical: 3,
-  },
-  inlineToggleText: {
-    fontSize: 10,
-    fontWeight: "600",
   },
   rdHeaderRow: {
     flexDirection: "row",
@@ -1989,24 +1595,9 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     flexShrink: 0,
   },
-  dchatTwinFooter: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 6,
-    minHeight: 28,
-    borderTopWidth: 1,
+  dchatTwinArchived: {
     paddingHorizontal: 8,
     paddingVertical: 4,
-    minWidth: 0,
-  },
-  dchatTwinFooterLink: {
-    flex: 1,
-    minWidth: 0,
-    fontSize: 10,
-    fontWeight: "600",
-  },
-  dchatTwinArchived: {
     fontSize: 9.5,
     flexShrink: 0,
   },

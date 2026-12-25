@@ -502,6 +502,10 @@ export const DchatTwinSummaryUrgentItemInputSchema = z.object({
 });
 
 export const DchatTwinSidebarSummaryInputSchema = z.object({
+  personalScope:z.literal("dchat-local").optional(),
+  verified:z.boolean().optional(),
+  lastApprovalAt:z.string().datetime({offset:true}).optional(),
+  lastReceiveAt:z.string().datetime({offset:true}).optional(),
   version: z.literal(1),
   updatedAt: z.string().trim().min(1).max(64),
   listening: z.boolean(),

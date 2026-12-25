@@ -72,7 +72,7 @@ export function openDchatTwinScreen(
           : null;
   const externalUrl = buildDchatTwinExternalUrl(rawHostId, dchatItemId, options?.navSeq);
   if (!externalUrl) {
-    throw new Error("缺少有效 hostId，无法构造跨插件 D-Chat 分身直达链接");
+    throw new Error("缺少有效 hostId，无法构造跨插件 DChat 智能助理收件箱直达链接");
   }
   const hostOpenExternalUrl = host.openExternalUrl;
   const moduleOpenExternalUrl = (pluginClient as { readonly openExternalUrl?: unknown })
@@ -213,9 +213,10 @@ export default function contribute(client: PluginClientContext) {
         // Web 端保留跨插件 URL/pending-intent 分支，绝不盲调硬绑定本插件的 client.openScreen
         onOpenDchatTwin={
           !hasWebDom(props.layout) && hasOpenExternalUrl
-            ? (dchatItemId) =>
+            ? (dchatItemId, summaryHostId) =>
                 openDchatTwinScreen(client, dchatItemId, {
                   hostId:
+                    summaryHostId ??
                     props.active?.workspace?.hostId ??
                     props.active?.agent?.hostId ??
                     readClientExplicitHostId(),
@@ -278,7 +279,7 @@ export default function contribute(client: PluginClientContext) {
   const disposeSidebarView = client.addSidebarView({
     id: MULTI_REPO_SIDEBAR_VIEW_ID,
     title: "Workspaces (Multi-Repo)",
-    description: "单仓与多仓统一工作区列表（含固定对话/Bots、repo 新建会话与子会话默认折叠）",
+    description: "个人助理、研发任务流与仓库树，支持搜索会话、单号和待办",
     Component: MultiRepoSidebarView,
   });
 

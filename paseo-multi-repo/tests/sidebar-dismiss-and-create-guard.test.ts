@@ -534,6 +534,18 @@ function findButtonsByLabel(nodes: RenderedNode[], labelSubstring: string): Rend
   );
 }
 
+function openLegacyManager(view:{getNodes():RenderedNode[]}):void {
+  if(!findButtonByExactLabel(view.getNodes(),"快捷操作")){
+    (view.getNodes().find(n=>n.props.testID==="sidebar-personal-assistant-manage-toggle")!.props.onPress as ()=>void)();
+  }
+  const more=findButtonByExactLabel(view.getNodes(),"快捷操作");
+  assert.ok(more);
+  (more.props.onPress as ()=>void)();
+  const manager=findButtonByExactLabel(view.getNodes(),"旧 Bot 管理");
+  assert.ok(manager);
+  (manager.props.onPress as ()=>void)();
+}
+
 function findButtonByExactLabel(nodes: RenderedNode[], exactLabel: string): RenderedNode | undefined {
   return nodes.find(
     (n) =>
@@ -1099,17 +1111,8 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         assertNavOrder("openScreen:default", "#1 极小 + 手动新建多仓");
         resetCounts();
 
-        // #3: 单层「个人助理」默认收起会话管理；点击右侧独立箭头展开后可完整访问旧「总控调度台」新建会话入口
-        assert.equal(
-          mounted.getNodes().find((n) => n.props.testID === "sidebar-personal-assistant-management-panel"),
-          undefined,
-          "个人助理会话管理面板默认必须收起",
-        );
-        const expandAssistantManageBtn = mounted.getNodes().find(
-          (n) => n.type === "Pressable" && n.props.testID === "sidebar-personal-assistant-manage-toggle",
-        );
-        assert.ok(expandAssistantManageBtn, "必须渲染个人助理右侧独立展开箭头");
-        (expandAssistantManageBtn.props.onPress as (e: unknown) => void)({ stopPropagation() {} });
+        assert.ok(mounted.getNodes().find(n=>n.props.testID==="sidebar-personal-assistant-management-panel"));
+        openLegacyManager(mounted);
         const newBotSessionBtn = findButtonByExactLabel(mounted.getNodes(), "为 总控调度台 新建会话");
         assert.ok(newBotSessionBtn, "展开会话管理后 Bots 面板必须渲染「为 总控调度台 新建会话」按钮");
         await (newBotSessionBtn.props.onPress as () => Promise<void> | void)();
@@ -1172,6 +1175,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         assert.ok(collapseChildBtn, "#10 展开后必须切换为折叠下级会话箭头");
         (collapseChildBtn.props.onPress as (e: unknown) => void)({ stopPropagation() {} });
 
+        openLegacyManager(mounted);
         (findButtonByExactLabel(mounted.getNodes(), "会话 自由对话一")!.props.onPress as () => void)();
         assert.deepEqual(openedAgents, ["ag-chat-1"], "#10 自由对话权威 agentId");
         assertNavOrder("openAgent:ag-chat-1", "#10 自由对话");
@@ -1183,6 +1187,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
           undefined,
           "V4 统一工作台已移除 sidebar-tab-bots Tab",
         );
+        openLegacyManager(mounted);
         const botSessionBtn = findButtonByExactLabel(mounted.getNodes(), "会话 值守机器人 · 机器人会话");
         assert.ok(botSessionBtn, "展开会话管理后必须渲染「会话 值守机器人 · 机器人会话」");
         (botSessionBtn.props.onPress as () => void)();
@@ -1320,6 +1325,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         );
         assert.ok(fallbackExpandBtn, "缺少 chat/bots project 时仍必须渲染个人助理展开箭头");
         (fallbackExpandBtn.props.onPress as (e: unknown) => void)({ stopPropagation() {} });
+        openLegacyManager(wsFallbackMounted);
         const fallbackNewBotBtn = findButtonByExactLabel(wsFallbackMounted.getNodes(), "为 总控调度台 新建会话");
         assert.ok(fallbackNewBotBtn, "缺少 chat/bots project 时展开会话管理后仍必须渲染「为 总控调度台 新建会话」");
         await (fallbackNewBotBtn.props.onPress as () => Promise<void> | void)();
@@ -3283,6 +3289,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       assert.ok(toggle, "应能展开个人助理会话管理以访问 Alpha Bot");
       (toggle.props.onPress as () => void)();
       // 1) hosts.list 抛错：必须报错 1 次、0 创建、0 导航（严禁字面量 "local"），且释放防重入锁
+      openLegacyManager(mounted);
       const btn1 = findButtonByExactLabel(mounted.getNodes(), "为 Alpha Bot 新建会话");
       assert.ok(btn1, "必须渲染 Alpha Bot 的 + 新建会话按钮");
       await (btn1.props.onPress as () => Promise<void> | void)();
@@ -3294,6 +3301,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       assert.equal(workspaceOpenCalls, 0, "身份未明不得回退本地打开工作区");
       assert.equal(directAgentCreateCalls, 0, "身份未明不得回退本地直建会话");
       assert.deepEqual(openedAgents, [], "身份未明不得以 local 触发导航");
+        openLegacyManager(mounted);
       const btnAfterFail = findButtonByExactLabel(mounted.getNodes(), "为 Alpha Bot 新建会话");
       assert.equal(Boolean(btnAfterFail?.props.disabled), false, "失败后必须释放按钮禁用锁");
 
@@ -3308,6 +3316,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
 
       // 3) hosts.list 恢复后第三次点击：走统一 RPC 并按真实 srv-local-1 导航
       hostsMode = "ok";
+        openLegacyManager(mounted);
       const btnBeforeRecover = findButtonByExactLabel(mounted.getNodes(), "为 Alpha Bot 新建会话");
       await (btnBeforeRecover!.props.onPress as () => Promise<void> | void)();
       await flushMicrotasks();
@@ -3379,6 +3388,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       );
       assert.ok(toggle, "应能展开个人助理会话管理以访问 Alpha Bot");
       (toggle.props.onPress as () => void)();
+      openLegacyManager(legacyMounted);
       const legacyBtn = findButtonByExactLabel(legacyMounted.getNodes(), "为 Alpha Bot 新建会话");
       assert.ok(legacyBtn);
       await (legacyBtn.props.onPress as () => Promise<void> | void)();

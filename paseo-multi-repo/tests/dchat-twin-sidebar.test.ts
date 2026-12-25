@@ -566,7 +566,12 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     await fs.rm(stubDir, { recursive: true, force: true });
   });
 
-  const { TaskFlowSidebar } = await import("../client/sidebar/TaskFlowSidebar");
+  const { TaskFlowSidebar, renderAssistantInbox } = await import("../client/sidebar/TaskFlowSidebar");
+  const renderBoth = (props: Parameters<typeof TaskFlowSidebar>[0]) => {
+    const tasks = TaskFlowSidebar(props);
+    assert.equal(walkVTree(tasks,n => n.props.testID === "task-flow-dchat-twin-card").length, 0);
+    return [tasks, renderAssistantInbox(props)];
+  };
   const { createAtriumPalette } = await import("../client/sidebar/atrium-primitives");
   const palette = createAtriumPalette({
     surface0: "#ffffff",
@@ -590,7 +595,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
   });
 
   // 5a. dchatTwinSummary = null：零额外 D-Chat 节点
-  const treeNull = TaskFlowSidebar({
+  const treeNull = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -609,7 +614,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
   );
 
   // 5b. listening=false 且 pendingCount=0 且 urgentItems=[]：仍不展示入口行或卡片
-  const treeIdle = TaskFlowSidebar({
+  const treeIdle = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -625,7 +630,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
 
   // 5c. 无 RD 任务但有 D-Chat 高优项与值守中状态：独立分身卡片位于 Bots 卡片之外，研发任务流仍展示空态且不混入 needs_me
   const openedIds: Array<string | undefined> = [];
-  const treeWithSummary = TaskFlowSidebar({
+  const treeWithSummary = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -640,16 +645,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     }),
     onOpenDchatTwin: (id) => openedIds.push(id),
   });
-  // 已从 Bots 卡片底部剥离
-  const dailySection = walkVTree(
-    treeWithSummary,
-    (n) => n.props.testID === "task-flow-daily-section",
-  )[0];
-  assert.ok(dailySection);
-  assert.equal(
-    walkVTree(dailySection, (n) => n.props.testID === "task-flow-dchat-twin-entry").length,
-    0,
-  );
+  assert.equal(walkVTree(treeWithSummary,n => n.props.testID === "task-flow-daily-section").length,0);
 
   const twinCard = walkVTree(
     treeWithSummary,
@@ -670,12 +666,13 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     (n) => n.props.testID === "task-flow-dchat-twin-entry",
   );
   assert.equal(entryNodes.length, 1);
-  assert.ok(extractText(entryNodes[0]).includes("✦ 个人数字分身 · 值守中"));
+  assert.equal(entryNodes[0].props.accessibilityLabel, "DChat 智能助理，值守中，未处理 3 项");
+  assert.ok(extractText(entryNodes[0]).includes("DChat 智能助理 · 值守中"));
   assert.equal(
     extractText(
       walkVTree(twinCard, (n) => n.props.testID === "task-flow-dchat-twin-subtitle")[0],
     ),
-    "V0.4 分身底座 · 近7天窗 · AI自动预起草",
+    "V0.4 智能助理底座 · 近7天窗 · AI自动预起草",
   );
   assert.equal(
     extractText(
@@ -687,7 +684,9 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     twinCard,
     (n) => n.props.testID === "task-flow-dchat-twin-footer",
   )[0];
-  assert.ok(extractText(footerNode).includes("进入数字分身工作台（直达全部 3 项）›"));
+  assert.equal(footerNode, undefined);
+  assert.equal(entryNodes[0]!.props.onPress, undefined);
+  assert.ok(twinPressables.every(n => String(n.props.testID).startsWith("task-flow-dchat-urgent-")));
   assert.equal(
     extractText(
       walkVTree(twinCard, (n) => n.props.testID === "task-flow-dchat-twin-archived")[0],
@@ -723,9 +722,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
   assert.equal(urgentText.includes("AI"), false);
 
   (urgentNodes[0]!.props.onPress as () => void)();
-  (entryNodes[0]!.props.onPress as () => void)();
-  (footerNode!.props.onPress as () => void)();
-  assert.deepEqual(openedIds, ["dc-1001", undefined, undefined]);
+  assert.deepEqual(openedIds, ["dc-1001"]);
 
   // 5d. 既有 needs_me 含 RD 卡片时：D-Chat 高优项不混入 needs_me，研发总数与等我处理数 100% 一致
   const rdModel = buildTaskFlowModel({
@@ -759,7 +756,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     multiRepoByWorkspaceKey: new Map(),
     nowMs: NOW_MS,
   });
-  const treeMerged = TaskFlowSidebar({
+  const treeMerged = renderBoth({
     model: rdModel,
     activeWorkspaceKey: null,
     palette,
@@ -811,7 +808,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
   );
 
   // 5e. 过期摘要 / 非 listening 摘要状态文案
-  const treeStale = TaskFlowSidebar({
+  const treeStale = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -824,13 +821,14 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     treeStale,
     (n) => n.props.testID === "task-flow-dchat-twin-entry",
   )[0];
-  assert.ok(extractText(staleEntry).includes("待刷新"));
+  assert.ok(extractText(staleEntry).includes("智能助理 · 待刷新"));
   assert.ok(
     extractText(
       walkVTree(treeStale, (n) => n.props.testID === "task-flow-dchat-urgent-dc-1001")[0],
     ).includes("待刷新"),
   );
-  const treePaused = TaskFlowSidebar({
+  assert.equal(walkVTree(treeStale, n => n.props.testID === "task-flow-dchat-twin-badge").length, 0);
+  const treePaused = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -842,7 +840,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
   assert.ok(
     extractText(
       walkVTree(treePaused, (n) => n.props.testID === "task-flow-dchat-twin-entry")[0],
-    ).includes("待拍板"),
+    ).includes("智能助理 · 未值守"),
   );
 
   // 5f. 有 ai_working 研发任务、needs_me 无 RD 卡片且有 D-Chat 高优项时：needs_me 不出现，D-Chat 仅渲染在独立分身卡内
@@ -875,7 +873,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     multiRepoByWorkspaceKey: new Map(),
     nowMs: NOW_MS,
   });
-  const treeWorkingAndDchat = TaskFlowSidebar({
+  const treeWorkingAndDchat = renderBoth({
     model: aiWorkingOnlyModel,
     activeWorkspaceKey: null,
     palette,
@@ -904,7 +902,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
   );
 
   // 5g. AI 状态微标真实渲染且 idle/缺省绝不伪造 AI 标识；标题含单号不重复追加
-  const treeAiStates = TaskFlowSidebar({
+  const treeAiStates = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -977,7 +975,7 @@ test("5. TaskFlowSidebar 集成：无摘要零侵入 vs 有摘要透出高优卡
     "⚠ 待重试",
   );
 
-  const treeIdleAi = TaskFlowSidebar({
+  const treeIdleAi = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -1122,7 +1120,7 @@ test("7. P0 回归：index.client.tsx openDchatTwinScreen 走 openExternalUrl(pa
     dismiss: () => {},
   });
   const nativeCb = nativeNode.props.onOpenDchatTwin as
-    | ((id?: string) => Promise<void> | void)
+    | ((id?: string, summaryHost?: string) => Promise<void> | void)
     | undefined;
   assert.equal(typeof nativeCb, "function");
   const nativePromise = nativeCb!("dc-native-1");
@@ -1182,6 +1180,12 @@ test("7. P0 回归：index.client.tsx openDchatTwinScreen 走 openExternalUrl(pa
     ),
   );
   assert.equal(openExternalCalls.length, 3);
+
+  // 摘要来自插件所在主机，查看其他主机的研发会话不能改变待办目标。
+  await nativeCb!(undefined, "summary-host");
+  const all = new URL(openExternalCalls[3]!);
+  assert.equal(all.pathname, "/summary-host/plugin/melos-hub/surface/melos-board");
+  assert.equal(all.searchParams.has("param.dchatItemId"), false);
 
   // 同步抛错必须原样同步抛出，保留正确 this
   let syncErrThis: unknown = null;
@@ -1336,9 +1340,9 @@ test("6. 服务端与客户端关键接线静态守卫（零 HTML DOM + fail-ope
   assert.match(readerSrc, /O_NOFOLLOW/);
   assert.match(readerSrc, /SAFE_DCHAT_ITEM_ID_RE/);
   assert.match(sidebarSrc, /useRpc\(\s*getDchatTwinSidebarSummaryRpc\s*\)/);
-  assert.match(sidebarSrc, /enabled:\s*uiState\.sidebarViewMode === "tasks"/);
+  assert.doesNotMatch(sidebarSrc, /enabled:\s*uiState\.sidebarViewMode === "tasks"/);
   assert.match(sidebarSrc, /staleTime:\s*30_000/);
-  assert.match(sidebarSrc, /refetchInterval:\s*uiState\.sidebarViewMode === "tasks"\s*\?\s*30_000\s*:\s*false/);
+  assert.match(sidebarSrc, /refetchInterval:\s*30_000/);
   assert.match(sidebarSrc, /dchatTwinSummary=\{dchatTwinSummaryQuery\.data \?\? null\}/);
   assert.match(sidebarSrc, /writePendingDchatTwinNav\(g,\s*dchatItemId\)/);
   assert.doesNotMatch(sidebarSrc, /handleSelectExternalNavItem\(workHubNavItem\)/);
@@ -1688,7 +1692,12 @@ test("9. BUG-1/BUG-3 回归：跨插件一次性意图握手与侧栏卡片单�
     await fs.rm(stubDir, { recursive: true, force: true });
   });
 
-  const { TaskFlowSidebar } = await import("../client/sidebar/TaskFlowSidebar");
+  const { TaskFlowSidebar, renderAssistantInbox } = await import("../client/sidebar/TaskFlowSidebar");
+  const renderBoth = (props: Parameters<typeof TaskFlowSidebar>[0]) => {
+    const tasks = TaskFlowSidebar(props);
+    assert.equal(walkVTree(tasks,n => n.props.testID === "task-flow-dchat-twin-card").length, 0);
+    return [tasks, renderAssistantInbox(props)];
+  };
   const { createAtriumPalette } = await import("../client/sidebar/atrium-primitives");
   const palette = createAtriumPalette({
     surface0: "#ffffff",
@@ -1709,7 +1718,7 @@ test("9. BUG-1/BUG-3 回归：跨插件一次性意图握手与侧栏卡片单�
     multiRepoByWorkspaceKey: new Map(),
     nowMs: NOW_MS,
   });
-  const tree = TaskFlowSidebar({
+  const tree = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -1720,6 +1729,9 @@ test("9. BUG-1/BUG-3 回归：跨插件一次性意图握手与侧栏卡片单�
     onOpenDchatTwin: () => {},
   });
 
+  const duplicate = realUrgentItems[5]!;
+  const hits = renderAssistantInbox({palette, dchatTwinSummary: makeSummary({urgentItems:[...realUrgentItems, duplicate]})}, duplicate.id);
+  assert.equal(walkVTree(hits, n => n.props.testID === `task-flow-dchat-urgent-${duplicate.id}`).length, 1);
   const expectedPreview: Array<[string, string, string]> = [
     [realUrgentItems[0]!.id, "#1557500", "747282"],
     [realUrgentItems[1]!.id, "#824026", "165768"],
@@ -1739,11 +1751,7 @@ test("9. BUG-1/BUG-3 回归：跨插件一次性意图握手与侧栏卡片单�
     extractText(walkVTree(tree, (n) => n.props.testID === "task-flow-dchat-twin-badge")[0]),
     "7",
   );
-  assert.ok(
-    extractText(walkVTree(tree, (n) => n.props.testID === "task-flow-dchat-twin-footer")[0]).includes(
-      "直达全部 7 项",
-    ),
-  );
+  assert.equal(walkVTree(tree, n => n.props.testID === "task-flow-dchat-twin-footer").length, 0);
   for (const [id, ref, sender] of expectedPreview) {
     const cardNode = walkVTree(tree, (n) => n.props.testID === `task-flow-dchat-urgent-${id}`)[0];
     assert.ok(cardNode, `missing card ${id}`);
@@ -1755,7 +1763,7 @@ test("9. BUG-1/BUG-3 回归：跨插件一次性意图握手与侧栏卡片单�
   }
 
   // 无单号普通消息单独验证：展示发件人赵工且无 # 单号角标
-  const treeNoRef = TaskFlowSidebar({
+  const treeNoRef = renderBoth({
     model: emptyModel,
     activeWorkspaceKey: null,
     palette,
@@ -2327,7 +2335,7 @@ test("11. 原生端 openDchatTwinScreen 模块回退 this 绑定 + MultiRepoSide
         assert.equal(toasts[0].options?.variant, "error");
         assert.match(toasts[0].message, /Work Hub/);
         assert.match(toasts[0].message, /任务/);
-        assert.match(toasts[0].message, /D-Chat 分身/);
+        assert.match(toasts[0].message, /任务流 → DChat 智能助理收件箱/);
         assert.doesNotMatch(toasts[0].message, /已打开|成功/);
         mounted.unmount();
       }
@@ -2351,7 +2359,7 @@ test("11. 原生端 openDchatTwinScreen 模块回退 this 绑定 + MultiRepoSide
         assert.equal(toasts.length, 1);
         assert.equal(toasts[0].options?.variant, "error");
         assert.match(toasts[0].message, /Work Hub/);
-        assert.match(toasts[0].message, /D-Chat 分身/);
+        assert.match(toasts[0].message, /任务流 → DChat 智能助理收件箱/);
         mounted.unmount();
 
         const noCbToasts = [];
@@ -2370,7 +2378,7 @@ test("11. 原生端 openDchatTwinScreen 模块回退 this 绑定 + MultiRepoSide
         assert.equal(noCbToasts.length, 1);
         assert.equal(noCbToasts[0].options?.variant, "error");
         assert.match(noCbToasts[0].message, /Work Hub/);
-        assert.match(noCbToasts[0].message, /D-Chat 分身/);
+        assert.match(noCbToasts[0].message, /任务流 → DChat 智能助理收件箱/);
         mountedNoCb.unmount();
       }
 
@@ -2558,8 +2566,8 @@ test("11. 原生端 openDchatTwinScreen 模块回退 this 绑定 + MultiRepoSide
 
         delete g[DCHAT_TWIN_PENDING_NAV_KEY];
         g.__DCHAT_TWIN_T11_NAV_ITEMS__ = [];
-        g.location = { pathname: "/desktop-no-host" };
-        g.history = { pushState: () => { throw new Error("push-denied"); } };
+        g.location = { pathname: "/h/srv_web_1/workspaces/current" };
+        g.history = { pushState: (_state, _title, url) => pushUrls.push(url) };
         const mountedWebFail = mountSidebar({
           theme: baseTheme,
           layout: { platform: "web", compact: false },
