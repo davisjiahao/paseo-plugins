@@ -1,5 +1,6 @@
 // 引入无 shell 子进程执行器，用于在盘中防穿仓触发时调用 paseo agent stop 纯取消当前回合（不发新 USER_INPUT）；业务背景：消除 activeTurnBehavior: "interrupt" 触发 cr=0 与 activeTurn 抢跑；影响范围：cancelActiveTurnForMidTurn。
 import { execFile as nodeExecFile } from "node:child_process";
+import { createHash } from "node:crypto";
 // 引入异步文件读取，用于按需读取 Paseo config.json 中的 daemon.agentProfiles；业务背景：支持 [rd]/[fe] 子 Agent 同 Provider 模型对齐；影响范围：loadDevWorkerProfile。
 import { readFile } from "node:fs/promises";
 // 引入本地 HTTP 客户端，用于对控制中心 127.0.0.1:3460 执行 <=300ms 低开销探活；影响范围：defaultProbeControlCenter。
@@ -137,6 +138,7 @@ export interface AgentTextAttachmentLike {
 }
 
 export interface AgentRefLike {
+  readonly address?: { serverId: string; agentId: string };
   readonly archivedAt: string | null;
   readonly activeTurn: unknown;
   readonly lastUsage: { contextWindowUsedTokens?: number | null } | null;
@@ -2379,6 +2381,27 @@ function stripMarkdownInlineDecorations(text: string): string {
   return text.replace(/\*\*|__|`/g, "");
 }
 
+// 只用本轮叙述判定交付。引用的旧断点、代码样例和可选建议不代表当前还有工作。
+function deliveryText(text: string): string {
+  let fence = "";
+  const lines = text.split("\n").filter(line => {
+    const marker = line.trimStart().match(/^(?:```+|~~~+)/)?.[0];
+    if (fence) {
+      if (marker?.startsWith(fence)) fence = "";
+      return false;
+    }
+    if (marker) fence = marker;
+    return !marker && !/^\s*(?:>|历史(?:记录|引用)[：:]|上轮原文[：:])/.test(line);
+  });
+  return stripMarkdownInlineDecorations(lines.join("\n"))
+    .replace(/(?:此前|上轮|历史|引用)[^。！？\n「“]{0,12}[「“][^」”\n]*[」”]/g, "")
+    .replace(/(?:没有|不存在|已无|无)(?:任何)?未完成(?:的)?(?:事项|任务|工作|待办|项)/g, "")
+    .replace(/(?:无需|不需|不用|不必)等待(?:用户|主控|人工)(?:明确)?(?:授权|批准|确认|审批)/g, "");
+}
+
+const WAIT_FOR_USER = /(?:按|依照)?用户(?:已)?要求(?:停止|暂停|终止)|(?:等待|待|须经|需经)(?:用户|主控|人工)(?:明确)?(?:授权|批准|确认|审批)|未经(?:用户)?授权不得继续/;
+const OUTSTANDING_DELIVERY = /(?:尚|仍|并|还)?未(?:宣称|宣布|表示)?(?:全部)?(?:完结|做完|交付完毕|收口|完成)|还没(?:做完|完成)|(?:接力|交接|下一棒|续接)(?:直接|请|者)?(?:从断点)?(?:继续|接手|推进|待续)|(?:等待|待)(?:自动|手动|[、或/])*(?:接力|交接|续接|下一棒)|续接(?:快照|断点)|(?:任务|交接|工作)待续|留给下一棒/;
+
 /**
  * 判定子 Agent 末轮是否已明确完成任务并交付最终结果（仅用于 role === "subagent" 且 outcome.kind === "completed"）：
  * 1) 若该回合最新 todo 列表中仍有未完成项，禁止跳过（防止半途中断漏接）；
@@ -2426,9 +2449,12 @@ export function isSubagentFinalDeliveryCompleted(
   if (assistantTexts.length === 0) return false;
   // 合并末轮助手输出文本，并仅在匹配副本上剥离 Markdown 行内装饰符（原文本不改）；影响范围：信号匹配。
   const combinedText = assistantTexts.join("\n");
-  const normalizedText = stripMarkdownInlineDecorations(combinedText);
+  const normalizedText = deliveryText(combinedText);
+  // 仅可选的新任务不构成当前待办。一般建议只跳过本分句，保留逗号后的未完说明。
+  const currentWork = normalizedText.replace(/(?:可选建议|如有需要)[^。！？\n]*|建议[^，。！？；,;\n]*/g,
+    clause => /尚未完成|未宣称完成|仍未完成/.test(clause) ? clause : "");
   // 若包含未完待续、超限交接、待修失败、进行中排查或暂停信号，一律禁止跳过接力；影响范围：负向安全门控。
-  if (SUBAGENT_INCOMPLETE_OR_HANDOFF_RE.test(normalizedText)) return false;
+  if (OUTSTANDING_DELIVERY.test(currentWork) || SUBAGENT_INCOMPLETE_OR_HANDOFF_RE.test(currentWork)) return false;
   // 仅当明确命中终审/全部完成/最终交付落盘/PASS 或 WARN 结论等正向信号时才判定已交付完结；影响范围：正向完结门控。
   return SUBAGENT_FINAL_DELIVERY_POSITIVE_RE.test(normalizedText);
 }
@@ -2947,6 +2973,16 @@ async function completeInitialPromptDelivery(params: {
   await deps.store.clearPendingInitialPrompt(oldAgentId);
   if (!valid()) return { archivedOldNow: false };
 
+  return finishPromptDelivery({ deps, oldAgentId, oldSession, pending, paseo, logger, valid, successorSession, sourceReady });
+}
+
+async function finishPromptDelivery(params: {
+  deps: HandoffEngineDeps; oldAgentId: string; oldSession: AgentRefLike; pending: PendingInitialPromptRecord;
+  paseo: PaseoServerLike; logger: HandoffLoggerLike; valid: () => boolean;
+  successorSession: AgentRefLike; fallback?: NativeFallback; sourceReady?: () => Promise<boolean>;
+}): Promise<{ archivedOldNow: boolean }> {
+  const { deps, oldAgentId, oldSession, pending, paseo, logger, valid, successorSession, fallback } = params;
+  const scheduler = getScheduler(deps);
   // 初始化本轮是否完成立即归档的标志；影响范围：父会话通知与反向通知 archivedOld 字段。
   let archivedOldNow = false;
   // 从持久化投递上下文还原立即归档与延迟归档策略，避免受恢复时刻配置变化影响；影响范围：旧会话归档与通知文案。
@@ -2956,7 +2992,13 @@ async function completeInitialPromptDelivery(params: {
   // 修复 5：主会话正向通知必须在立即归档前追加，避免宿主归档关闭实时会话后 timeline.append 被拒绝；影响范围：主会话时间线正向通知。
   if (
     pending.role === "main" &&
-    await canAppendTimeline(oldSession, oldAgentId, logger, () => !!deps.ledgerStore?.isArchived(oldAgentId)) && valid()
+    await canAppendTimeline(
+      oldSession,
+      oldAgentId,
+      logger,
+      () => !!deps.ledgerStore?.isArchived(oldAgentId),
+      fallback ? deps : undefined,
+    ) && valid()
   ) {
     const noticeData: HandoffNoticeData = {
       sourceAgentId: oldAgentId,
@@ -2988,7 +3030,7 @@ async function completeInitialPromptDelivery(params: {
   }
 
   // 执行立即归档（delay=0 路径）；放在旧主会话正向通知之后，并在父会话与接力会话通知之前得出真实归档结果；影响范围：archivedOldNow 与后续通知描述。
-  if (shouldImmediateArchive && valid() && await sourceReady() && valid()) {
+  if (!fallback && shouldImmediateArchive && valid() && await params.sourceReady?.() && valid()) {
     try {
       await oldSession.archive();
       archivedOldNow = true;
@@ -3003,9 +3045,21 @@ async function completeInitialPromptDelivery(params: {
     // 子 Agent 自动 Handoff 后通知未归档的父 Agent，按实际归档结果写明成功/失败/延迟策略；影响范围：父会话通知文案。
     try {
       const parentSession = paseo.agents.ref(pending.parentId);
-      const parentSnap = await parentSession.refresh();
-      if (!scheduler.isDisposed() && parentSnap?.agent?.id === pending.parentId &&
-          !parentSnap.agent.archivedAt && parentSnap.agent.status !== "closed" &&
+      const directParentSnap = (await parentSession.refresh())?.agent ?? null;
+      // 仅降级路径允许直取为空后经公开快照兜底（下游具备完整队列/权限/同宿主校验）；普通非降级路径恢复 B2 行为，避免绕过校验发父通知。
+      const parentSnap = fallback
+        ? (
+            await resolveAgentSnapshotWithFallback(
+              deps,
+              pending.parentId,
+              directParentSnap,
+              logger,
+              "finishPromptDelivery.parent",
+            )
+          ).snapshot
+        : directParentSnap;
+      if (!scheduler.isDisposed() && parentSnap?.id === pending.parentId &&
+          !parentSnap.archivedAt && parentSnap.status !== "closed" &&
           !parentSession.archivedAt && !deps.ledgerStore?.isArchived(pending.parentId)) {
         const roleTag = pending.rolePrefix ? `${pending.rolePrefix} ` : "";
         const archivePolicyLine = shouldDelayArchive
@@ -3021,16 +3075,28 @@ async function completeInitialPromptDelivery(params: {
           `- 目标模型: \`${pending.resolvedProviderModel}\`${pending.modelAlignmentNote ? `（${pending.modelAlignmentNote}）` : ""}`,
           `- 交接记录文件: \`${pending.handoffFilePath}\``,
           archivePolicyLine,
+          ...(fallback ? [`原回合 ${pending.turnId}，关联消息 ${fallback.messageId}。仅通知，未建立父级订阅。`] : []),
           `请后续通过 \`${pending.successorId}\` 跟进该子任务进度与结果。`,
         ].join("\n");
+        if (fallback) {
+          const queue = await parentSession.queue?.list();
+          if (queue?.held !== false || queue.items.length || hasPendingPermissions(parentSnap, parentSession) ||
+              switchIdentity(parentSession, pending.parentId)?.serverId !== fallback.serverId) {
+            throw new Error("无法安全通知父级");
+          }
+        }
         await parentSession.send(parentNotice, {
           // 传入触发 Handoff 的子 Agent ID，满足 @getpaseo/client 对 queue 投递的来源校验；业务背景：修复子 Agent 通知父 Agent 100% 报错；影响范围：仅子 Agent 接力通知父会话
           sourceAgentId: oldAgentId,
           messageId: `context-handoff-notify:${oldAgentId}:${pending.turnId}`,
           activeTurnBehavior: "queue",
         });
+        if (fallback) await recordParentNotice(deps, oldSession, oldAgentId, fallback, "notified");
+      } else if (fallback) {
+        throw new Error("父级已失效，未通知");
       }
     } catch (err) {
+      if (fallback) await recordParentNotice(deps, oldSession, oldAgentId, fallback, "unknown");
       logger.warn(`[context-handoff] 通知父 Agent ${pending.parentId} 失败:`, errorText(err));
     }
   }
@@ -3050,7 +3116,7 @@ async function completeInitialPromptDelivery(params: {
   };
   if (
     !scheduler.isDisposed() && await canAppendTimeline(successorSession, pending.successorId, logger,
-      () => !!deps.ledgerStore?.isArchived(pending.successorId)) && !scheduler.isDisposed()
+      () => !!deps.ledgerStore?.isArchived(pending.successorId), fallback ? deps : undefined) && !scheduler.isDisposed()
   ) {
     await successorSession.timeline
       .append({
@@ -3110,7 +3176,8 @@ async function completeInitialPromptDelivery(params: {
 }
 
 async function appendInPlaceNotice(
-  deps: HandoffEngineDeps, session: AgentRefLike, id: string, pending: PendingInPlaceCompactRecord,
+  deps: HandoffEngineDeps, session: AgentRefLike, id: string,
+  pending: NonNullable<AgentHandoffRecord["nativeFallback"]>["notice"],
   mode: InPlaceHandoffNoticeData["mode"], status: InPlaceHandoffNoticeData["status"],
   reason: string, postCompactTokens?: number, idSuffix?: string,
 ): Promise<void> {
@@ -3165,35 +3232,201 @@ function buildPendingNoticeFromSilent(
   };
 }
 
+/** 将未重放的拦截消息合并入私有人工核实记录；空输入原样返回早前记录不覆写元数据，非空输入为每条消息补齐各自代次归属并保留去重上限。 */
+function appendUnreplayedSilentIntercept(
+  prevRecord: AgentHandoffRecord["unreplayedSilentIntercept"],
+  params: {
+    sourceTurnId: string;
+    reason: "missing_identity" | "existing_handoff" | "superseded_late_reject";
+    handoffFilePath: string;
+    newMessages: ReadonlyArray<RetainedInterceptedMessage>;
+    recordedAt: string;
+  },
+): AgentHandoffRecord["unreplayedSilentIntercept"] {
+  const normalizedIncoming = mergeRetainedInterceptedMessages(
+    params.newMessages.map((msg) => ({
+      ...msg,
+      sourceTurnId: msg.sourceTurnId ?? params.sourceTurnId,
+    })),
+    undefined,
+  );
+  if (normalizedIncoming.length === 0) {
+    return prevRecord;
+  }
+  const prevMessages = (prevRecord?.messages ?? []).map((msg) => ({
+    ...msg,
+    ...(msg.sourceTurnId
+      ? { sourceTurnId: msg.sourceTurnId }
+      : prevRecord?.sourceTurnId
+        ? { sourceTurnId: prevRecord.sourceTurnId }
+        : {}),
+  }));
+  const mergedMessages = mergeRetainedInterceptedMessages(
+    [...prevMessages, ...normalizedIncoming],
+    undefined,
+  );
+  return {
+    sourceTurnId: params.sourceTurnId,
+    reason: params.reason,
+    handoffFilePath: params.handoffFilePath,
+    messages: mergedMessages,
+    recordedAt: params.recordedAt,
+  };
+}
+
+function nativeConflictErrorText(kind: "missing_identity" | "existing_handoff"): string {
+  return kind === "missing_identity"
+    ? "无法确认宿主身份，已停止本次静默原地切换，请人工核实，勿重复投递。"
+    : "检测到已有接力记录，已停止本次静默原地切换，请人工核实原后继，勿重复投递。";
+}
+
+function hasNativeOwnershipConflict(
+  deps: HandoffEngineDeps,
+  agentId: string,
+  pendingSourceTurnId: string,
+  state: AgentHandoffRecord,
+  scheduler: ArchiveScheduler,
+): boolean {
+  return Boolean(
+    state.handoffTargetAgentId ||
+      state.nativeFallback ||
+      state.pendingInitialPrompt ||
+      state.pendingInPlaceSwitch ||
+      state.pendingInPlaceCompact ||
+      (state.pendingSilentInPlace && state.pendingSilentInPlace.sourceTurnId !== pendingSourceTurnId) ||
+      state.lastSwitchReceipt?.sourceTurnId === pendingSourceTurnId ||
+      deps.hasActiveModelRouteSwitch?.(agentId) ||
+      scheduler.hasInPlace(agentId),
+  );
+}
+
 /**
  * 在解除 pending 与 silent-hooks marker 且未持有 agent 锁时，做单次 best-effort 幂等回送原会话：
+ * - native_switch 路径在 refresh 前后及每次 send 前均复核原始宿主 serverId 与最新持久化归属，失配/缺失/新接力时仅保存未发消息至私有记录；
  * - 回送前核对目标会话实时状态与 liveProvider === sourceProvider，绝不向已归档会话或新 Provider 错投旧消息；
  * - 任意发送失败仅记录告警并追加时间线失败提醒卡，绝不把回执留盘。
  */
 async function replayInterceptedMessagesToSession(params: {
   deps: HandoffEngineDeps;
+  paseo?: PaseoServerLike;
   session: AgentRefLike;
   agentId: string;
   pending: PendingSilentInPlaceRecord;
   messages: ReadonlyArray<RetainedInterceptedMessage>;
   reason: string;
   noticeIdSuffix?: string;
-}): Promise<{ allSent: boolean; sentCount: number; failedCount: number }> {
+  expectedServerId?: string;
+  skipNativeGuardNotice?: boolean;
+}): Promise<{
+  allSent: boolean;
+  sentCount: number;
+  failedCount: number;
+  blockedByNativeGuard?: "missing_identity" | "existing_handoff";
+}> {
   const logger = params.deps.logger ?? console;
-  const nowMs = (params.deps.now ? params.deps.now() : new Date()).getTime();
+  const nowDate = params.deps.now ? params.deps.now() : new Date();
+  const nowMs = nowDate.getTime();
+  const isNativeSwitch = params.pending.mode === "native_switch";
+  const scheduler = getScheduler(params.deps);
+  const resolveLiveRef = () =>
+    params.paseo ? params.paseo.agents.ref(params.agentId) : params.session;
+
+  const matchesOrigin = (ref: AgentRefLike) =>
+    Boolean(params.expectedServerId && switchIdentity(ref, params.agentId)?.serverId === params.expectedServerId);
+
+  const retainUnsent = async (
+    ref: AgentRefLike,
+    kind: "missing_identity" | "existing_handoff",
+    nextIndex: number,
+    sentCountSoFar: number,
+    failedCountSoFar: number,
+    reason = nativeConflictErrorText(kind),
+  ) => {
+    const unsent = params.messages.slice(nextIndex);
+    const recordedAt = (params.deps.now ? params.deps.now() : new Date()).toISOString();
+    if (unsent.length > 0) {
+      await params.deps.store.updateAgentState(params.agentId, (prev) => {
+        const updated = appendUnreplayedSilentIntercept(prev.unreplayedSilentIntercept, {
+          sourceTurnId: params.pending.sourceTurnId,
+          reason: kind,
+          handoffFilePath: params.pending.handoffFilePath,
+          newMessages: unsent,
+          recordedAt,
+        });
+        return updated ? { ...prev, unreplayedSilentIntercept: updated } : prev;
+      });
+    }
+    await params.deps.store.clearSilentInterceptReceipt?.(
+      params.agentId,
+      params.pending.sourceTurnId,
+    );
+    logger.warn(
+      `[context-handoff] ${params.agentId} 停止回送未发消息 (kind=${kind}, sent=${sentCountSoFar}, unsent=${unsent.length}, reason=${redactSecrets(params.reason)})`,
+    );
+    if (!params.skipNativeGuardNotice) {
+      await appendInPlaceNotice(
+        params.deps,
+        ref,
+        params.agentId,
+        buildPendingNoticeFromSilent(params.pending, nowMs),
+        params.pending.mode,
+        "unconfirmed",
+        `${reason} 已停止自动回送未发消息，原消息已保留供人工核实，请勿重复投递。`,
+        undefined,
+        params.noticeIdSuffix ?? `replay-${kind}`,
+      ).catch((err) => {
+        logger.warn(
+          `[context-handoff] ${params.agentId} 追加停止回送提示卡异常:`,
+          redactSecrets(errorText(err)),
+        );
+      });
+    }
+    return {
+      allSent: false,
+      sentCount: sentCountSoFar,
+      failedCount: failedCountSoFar,
+      blockedByNativeGuard: kind,
+    };
+  };
+
+  const verifyNativeBeforeStep = async (nextIndex: number, sent: number, failed: number) => {
+    if (!isNativeSwitch) return { ref: params.session, blocked: undefined };
+    // 读状态可能跨越重连。前后都核实宿主，不能拿旧地址给新连接放行。
+    const matchedBeforeRead = matchesOrigin(resolveLiveRef());
+    const liveState = await params.deps.store.getAgentState(params.agentId);
+    const ref = resolveLiveRef();
+    const kind = !matchedBeforeRead || !matchesOrigin(ref)
+      ? "missing_identity"
+      : hasNativeOwnershipConflict(params.deps, params.agentId, params.pending.sourceTurnId, liveState, scheduler)
+        ? "existing_handoff"
+        : undefined;
+    return { ref, blocked: kind ? await retainUnsent(ref, kind, nextIndex, sent, failed) : undefined };
+  };
+
+  const preRefresh = await verifyNativeBeforeStep(0, 0, 0);
+  if (preRefresh.blocked) return preRefresh.blocked;
   const refreshed =
-    typeof params.session.refresh === "function"
-      ? await params.session.refresh().catch(() => null)
+    typeof preRefresh.ref.refresh === "function"
+      ? await preRefresh.ref.refresh().catch(() => null)
       : null;
-  const liveSnap =
-    refreshed?.agent ??
-    (typeof params.session.current === "function" ? params.session.current() : null);
+  const postRefresh = await verifyNativeBeforeStep(0, 0, 0);
+  if (postRefresh.blocked) return postRefresh.blocked;
+  const activeSession = postRefresh.ref;
+  const readCurrent = (ref: AgentRefLike) => {
+    try {
+      return ref.current?.() ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const liveSnap = refreshed?.agent ?? readCurrent(activeSession);
   if (
     liveSnap?.archivedAt ||
-    params.session.archivedAt ||
+    activeSession.archivedAt ||
     liveSnap?.status === "closed" ||
     params.deps.ledgerStore?.isArchived(params.agentId)
   ) {
+    if (isNativeSwitch) return retainUnsent(activeSession, "missing_identity", 0, 0, 0, "会话已归档或关闭。");
     logger.warn(
       `[context-handoff] ${params.agentId} 跳过回送 ${params.messages.length} 条被拦截消息：目标会话已归档或关闭 (reason=${params.reason})`,
     );
@@ -3201,18 +3434,23 @@ async function replayInterceptedMessagesToSession(params: {
   }
   const expectedProvider = normalizeProviderId(params.pending.sourceProvider);
   const liveProvider = liveSnap ? normalizeProviderId(liveSnap.provider) : undefined;
-  const blockedByUnknownState = !liveSnap;
+  const blockedByUnknownState = !liveSnap || (isNativeSwitch && liveSnap.id !== params.agentId);
   const blockedByProviderChange = Boolean(
     liveProvider && expectedProvider && liveProvider !== expectedProvider,
   );
+  const providerChangedReason = "目标会话 Provider 已变更，未污染新会话。";
   if (blockedByUnknownState || blockedByProviderChange) {
+    if (isNativeSwitch) {
+      return retainUnsent(activeSession, "missing_identity", 0, 0, 0,
+        blockedByProviderChange ? providerChangedReason : "无法核实会话状态。");
+    }
     const skipReason = blockedByProviderChange
       ? `${params.reason}，目标会话 Provider 已变更 (${expectedProvider} -> ${liveProvider})，已跳过回送 ${params.messages.length} 条旧消息（未污染新会话），请按需手动重发。`
       : `${params.reason}，无法核实目标会话实时状态，已跳过回送 ${params.messages.length} 条被拦截消息，请按需手动重发。`;
     logger.warn(`[context-handoff] ${params.agentId} ${skipReason}`);
     await appendInPlaceNotice(
       params.deps,
-      params.session,
+      activeSession,
       params.agentId,
       buildPendingNoticeFromSilent(params.pending, nowMs),
       params.pending.mode,
@@ -3233,9 +3471,43 @@ async function replayInterceptedMessagesToSession(params: {
   let sentCount = 0;
   let failedCount = 0;
   let firstError = "";
-  for (const item of params.messages) {
+  for (let i = 0; i < params.messages.length; i += 1) {
+    const item = params.messages[i]!;
+    let sendRef = activeSession;
+    if (i > 0) {
+      const preSend = await verifyNativeBeforeStep(i, sentCount, failedCount);
+      if (preSend.blocked) return preSend.blocked;
+      sendRef = preSend.ref;
+    }
+    // 首条也要读当前句柄，不能用异步读盘前的 refresh 副本覆盖实时变更。
+    if (isNativeSwitch || i > 0) {
+      const midSnap = readCurrent(sendRef);
+      const midProvider = normalizeProviderId(midSnap?.provider);
+      const changed = Boolean(midProvider && expectedProvider && midProvider !== expectedProvider);
+      if (
+        sendRef.archivedAt ||
+        midSnap?.archivedAt ||
+        midSnap?.status === "closed" ||
+        params.deps.ledgerStore?.isArchived(params.agentId) ||
+        changed ||
+        (isNativeSwitch && (!midProvider || !expectedProvider || midSnap?.id !== params.agentId))
+      ) {
+        if (isNativeSwitch) {
+          return retainUnsent(sendRef, "missing_identity", i, sentCount, failedCount,
+            changed ? providerChangedReason : "无法核实原会话仍可接收消息。");
+        }
+        logger.warn(
+          `[context-handoff] ${params.agentId} 回送中途会话归档或 Provider 变化，终止剩余 ${params.messages.length - i} 条发送`,
+        );
+        return { allSent: false, sentCount, failedCount };
+      }
+    }
+    // 此处到 send 之间不让出执行权，防止宿主在上次等待期间切换。
+    if (isNativeSwitch && !matchesOrigin(sendRef)) {
+      return retainUnsent(sendRef, "missing_identity", i, sentCount, failedCount);
+    }
     try {
-      await params.session.send(item.userMessage, {
+      await sendRef.send(item.userMessage, {
         activeTurnBehavior: "queue",
         messageId: `context-handoff-replay:${params.agentId}:${item.id}`,
       });
@@ -3256,7 +3528,7 @@ async function replayInterceptedMessagesToSession(params: {
   );
   await appendInPlaceNotice(
     params.deps,
-    params.session,
+    activeSession,
     params.agentId,
     buildPendingNoticeFromSilent(params.pending, nowMs),
     params.pending.mode,
@@ -3487,20 +3759,71 @@ async function switchSessionId(deps: HandoffEngineDeps, snap: AgentSnapshotLike)
   return sessionIdOf(raw);
 }
 
+function switchIdentity(session: AgentRefLike, id: string): PendingInPlaceSwitchRecord["recovery"] {
+  let address: AgentRefLike["address"];
+  try {
+    address = session.address;
+  } catch {
+    // 公开句柄在连接尚未建立时会抛出，不能因此假定本机身份。
+    return;
+  }
+  if (address?.agentId === id && address.serverId?.trim()) {
+    return { serverId: address.serverId, sourceAgentId: id, status: "pending" };
+  }
+}
+
 function armSwitchReview(
   deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, pending: PendingInPlaceSwitchRecord,
 ): void {
   const now = deps.now?.().getTime() ?? Date.now();
   const due = Math.min(pending.deadlineAtMs, now + (deps.inPlaceCompactPollIntervalMs ?? 2_500));
-  getScheduler(deps).scheduleInPlace(id, due, () => deps.store.withAgentLock(id, () => reviewSwitch(deps, paseo, id)));
+  getScheduler(deps).scheduleInPlace(id, due, () => reviewPendingSwitch(deps, paseo, id));
+}
+
+// 终态可先于消息可见。未绑定的回执只按候选保留，不能作为首轮成功证据。
+type SwitchReviewRecord = PendingInPlaceSwitchRecord & {
+  earlyOutcomes?: NonNullable<PendingInPlaceSwitchRecord["firstOutcome"]>[];
+  readCheckpoint?: string;
+};
+
+// 只有原子消费旧回执的调用方能在本次检查中复核首轮。该资格不落盘，不允许旧回调重放。
+interface ResumeReview {
+  turnId: string;
+  sessionId: string;
+  snap: AgentSnapshotLike;
+  pending: PendingInPlaceSwitchRecord;
+  readCheckpoint?: string;
+}
+
+// wholeTurns 不保证包含前置切换标记或更早的来源轮。复核查到基线，发送前辨认重放则查到对应旧轮。
+async function switchHistory(
+  session: AgentRefLike, page: TimelinePageLike, cursor: { epoch: string; seq: number }, replayTurnId?: string,
+) {
+  if (page.staleCursor || page.reset || page.epoch !== cursor.epoch) return;
+  let head = page;
+  let entries = page.entries;
+  for (let pages = 1; head.hasOlder && !head.entries.some(e => e.seqStart <= cursor.seq &&
+      (!replayTurnId || (e.turnId === replayTurnId && e.item.type !== "plugin"))); pages++) {
+    const before = head.startCursor;
+    if (pages >= MAX_PROVIDER_SWITCH_SCAN_PAGES || !before || before.epoch !== cursor.epoch ||
+        !Number.isFinite(before.seq) || before.seq !== head.entries[0]?.seqStart) return;
+    head = await session.timeline.refetch({ direction: "before", cursor: before, limit: 128 });
+    if (head.reset || head.staleCursor || head.epoch !== cursor.epoch || !head.entries.length ||
+        head.entries.some(e => e.seqStart >= before.seq || (e.seqEnd ?? e.seqStart) >= before.seq) ||
+        head.activeSegmentStartSeq !== page.activeSegmentStartSeq) return;
+    entries = [...head.entries, ...entries];
+  }
+  return entries;
 }
 
 async function inspectSwitch(
-  deps: HandoffEngineDeps, session: AgentRefLike, id: string, pending: PendingInPlaceSwitchRecord,
+  deps: HandoffEngineDeps, session: AgentRefLike, id: string, pending: SwitchReviewRecord,
   event?: TurnAfterEvent,
-): Promise<"completed" | "failed" | "superseded" | undefined> {
+): Promise<"completed" | "failed" | "superseded" | ResumeReview | undefined> {
   const cursor = pending.baselineCursor;
   if (!cursor) return;
+  // 发送校验的 refresh 也会触发兼容 remove。无终态可核实时避免反向刷新打断 canSend，仍由外层续挂复核。
+  if (!event && !pending.firstOutcome && !pending.earlyOutcomes?.length && deps.hasActiveModelRouteSwitch?.(id)) return;
   const snapResolved = await resolveAgentSnapshotWithFallback(
     deps,
     id,
@@ -3514,8 +3837,16 @@ async function inspectSwitch(
   const page = await tail();
   if (page.staleCursor || page.reset || !page.epoch?.trim()) return;
   const sameEpoch = page.epoch === cursor.epoch;
-  const rows = page.entries.filter(e => (!sameEpoch || e.seqStart > cursor.seq) && e.item.type !== "plugin");
+  const entries = sameEpoch ? await switchHistory(session, page, cursor) : page.entries;
+  if (!entries) return;
+  const rows = entries.filter(e => (!sameEpoch || e.seqStart > cursor.seq) && e.item.type !== "plugin");
   const users = rows.filter(e => e.item.type === "user_message");
+  const observation = pending.recovery;
+  if (observation && users.filter(e => e.item.type === "user_message" &&
+      (e.item.clientMessageId || e.item.messageId) === pending.resumeMessageId).length > 1 && sameEpoch) {
+    observation.status = "conflict";
+    return;
+  }
   const message = users[0];
   const item = message?.item;
   if (item?.type !== "user_message") return;
@@ -3546,7 +3877,9 @@ async function inspectSwitch(
     if (empty === true && !session.activeTurn && !session.archivedAt) return "superseded";
     return;
   }
-  if (!turnId || turnId === pending.sourceTurnId || pending.firstOutcome?.turnId !== turnId) return;
+  // 其他回合不能抢走已就绪的对账结果，交给匹配回调或 update/timer/恢复路径。
+  if (!turnId || turnId === pending.sourceTurnId || (event &&
+      (event.turnId !== turnId || event.agent.provider !== pending.targetProvider))) return;
   const markers = rows.filter(e => (e.item as { type: string }).type === "provider_switch");
   const marker = markers[0]?.item as { fromProvider?: string; toProvider?: string; fromSessionId?: string;
     toSessionId?: string; toModel?: string } | undefined;
@@ -3556,11 +3889,32 @@ async function inspectSwitch(
       (marker.fromSessionId && marker.fromSessionId !== pending.sourceSessionId) ||
       (marker.toModel && marker.toModel !== pending.targetModel)))) return;
   if ((page.activeSegmentStartSeq ?? 0) > message.seqStart ||
-      (page.hasOlder && !marker && !page.entries.some(e => e.seqStart <= cursor.seq))) return;
-  if (snap.provider !== pending.targetProvider) return;
+      (page.activeSegmentStartSeq && page.activeSegmentStartSeq > cursor.seq &&
+        page.activeSegmentStartSeq !== markers[0]?.seqStart) || snap.provider !== pending.targetProvider) return;
+  if (observation) {
+    if ((observation.receivedTurnId && observation.receivedTurnId !== turnId) ||
+        (pending.firstOutcome && pending.firstOutcome.turnId !== turnId)) {
+      observation.status = "conflict";
+      return;
+    }
+    observation.receivedTurnId = turnId;
+    const active = (snap.activeTurn ?? session.activeTurn) as { turnId?: string } | null;
+    observation.status = active?.turnId === turnId ? "running" : "received";
+  }
+  // 先证明新消息、代次、来源与目标身份，再绑定一次终态。冲突回执不改变已绑定结果。
+  const firstOutcome = pending.firstOutcome ?? pending.earlyOutcomes?.find(o => o.turnId === turnId);
+  if (firstOutcome?.turnId !== turnId || (event && event.outcome.kind !== firstOutcome.kind)) return;
+  if (!pending.firstOutcome) {
+    const { earlyOutcomes, ...bound } = pending;
+    const saved = await deps.store.updateAgentState(id, prev =>
+      prev.pendingInPlaceSwitch?.resumeMessageId === pending.resumeMessageId && !prev.pendingInPlaceSwitch.firstOutcome
+        ? { ...prev, pendingInPlaceSwitch: { ...bound, firstOutcome } } : prev);
+    if (saved.pendingInPlaceSwitch?.resumeMessageId !== pending.resumeMessageId ||
+        saved.pendingInPlaceSwitch.firstOutcome?.turnId !== turnId) return;
+  }
   const turn = rows.filter(e => e.turnId === turnId && e.seqStart > message.seqStart);
   const reply = findLastNonEmptyAssistantText(turn, turnId);
-  if (pending.firstOutcome.kind !== "completed" || snap.status === "error" || snap.lastError ||
+  if (firstOutcome.kind !== "completed" || snap.status === "error" || snap.lastError ||
       rows.some(e => e.item.type === "error" || (e.item.type === "notification" && e.item.level === "error")) ||
       (reply && (classifyCompletionError(reply) !== "none" || /^(?:⚠️?\s*)?(?:codex\s+)?(?:system error|error:|unexpected status [45]\d\d|stream disconnected|reconnecting\.\.\.)/i.test(reply.trim())))) {
     return "failed";
@@ -3571,73 +3925,243 @@ async function inspectSwitch(
       (pending.targetThinkingOptionId && (snap.effectiveThinkingOptionId ?? snap.thinkingOptionId) !== pending.targetThinkingOptionId)) return;
   const sessionId = await switchSessionId(deps, snap);
   if (!sessionId || sessionId === pending.sourceSessionId || (marker?.toSessionId && marker.toSessionId !== sessionId)) return;
-  return "completed";
+  // 句柄切换不意味着用量已刷新。旧读数、仅确认接手和非当前轮都只结清上一棒。
+  const used = snap.lastUsage?.contextWindowUsedTokens;
+  if (!used || !Number.isFinite(used) || used <= 0 || used === pending.preCompactTokens ||
+      !isLatestCompletedTurnInTail(rows, turnId) || isCompactionTurn(rows, turnId) ||
+      !turn.some(e => e.item.type === "tool_call" && e.item.status === "completed")) return "completed";
+  // 仅拦相邻两棒重复读取相同对象且断点、待办均不变的空转，不以跳数或 token 差值截断进展。
+  const tools = turn.map(e => e.item).filter(item => item.type === "tool_call");
+  let readCheckpoint: string | undefined;
+  if (tools.every(tool => tool.name === "read" && tool.status === "completed")) {
+    const todo = turn.findLast(e => e.item.type === "todo")?.item;
+    readCheckpoint = createHash("sha256").update(JSON.stringify([reply.trim(), todo, tools.map(t => t.detail)])).digest("hex");
+    if (readCheckpoint === pending.readCheckpoint) return "completed";
+  }
+  return { turnId, sessionId, snap, pending, readCheckpoint };
 }
 
 /** 调用方持有 agent 锁。先保存首轮终态以容忍 SDK 时间线、底层句柄滞后和进程重启。 */
 async function reviewSwitch(
-  deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, event?: TurnAfterEvent,
-): Promise<void> {
-  let pending = (await deps.store.getAgentState(id)).pendingInPlaceSwitch;
-  if (!pending || pending.phase === "prepared") return;
+  deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, pending: SwitchReviewRecord, event?: TurnAfterEvent,
+): Promise<ResumeReview | undefined> {
+  if (pending.phase === "prepared") return;
   const scheduler = getScheduler(deps);
   const reviewStartInvalidationSeq = scheduler.getInvalidationSeq(id);
   const signal = scheduler.trackInPlace(id);
   if (signal.aborted) return;
   scheduler.pauseInPlaceTimer(id);
   const session = paseo.agents.ref(id);
-  if (event?.turnId && event.turnId !== pending.sourceTurnId && event.agent.provider === pending.targetProvider &&
-      (event.outcome.kind === "completed" || event.outcome.kind === "failed" || event.outcome.kind === "canceled")) {
-    const firstOutcome = { turnId: event.turnId, kind: event.outcome.kind };
-    const current = pending;
-    pending = (await deps.store.updateAgentState(id, prev => prev.pendingInPlaceSwitch?.resumeMessageId === current.resumeMessageId
-      ? { ...prev, pendingInPlaceSwitch: { ...current, firstOutcome } } : prev)).pendingInPlaceSwitch;
-    if (!pending || signal.aborted) return;
+  // 保留原始绑定，禁止把别的宿主的回调带回本机对账。
+  const pendingBeforeReview = pending.recovery;
+  const observation = pending.recovery && { ...pending.recovery };
+  if (observation) {
+    pending = { ...pending, recovery: observation };
+    if (observation.sourceAgentId !== id || observation.serverId !== switchIdentity(session, id)?.serverId) {
+      // 不向另一宿主写入原交接文件路径。回到原宿主后再发一次本地告警。
+      if (observation.status !== "conflict") {
+        observation.status = "conflict";
+        await deps.store.updateAgentState(id, prev => prev.pendingInPlaceSwitch?.resumeMessageId === pending.resumeMessageId
+          ? { ...prev, pendingInPlaceSwitch: { ...prev.pendingInPlaceSwitch, recovery: observation } } : prev);
+      }
+      if (!signal.aborted) scheduler.waitForSwitchUpdate(id);
+      return;
+    }
   }
+  // 终态先于时间线且互相矛盾时，禁止任取其一绑定。已绑定终态沿用既有防重规则。
+  if (observation && event?.turnId && event.agent.provider === pending.targetProvider &&
+      pending.earlyOutcomes?.some(o => o.turnId === event.turnId && o.kind !== event.outcome.kind)) {
+    observation.status = "conflict";
+  }
+  if (observation?.status !== "conflict" && event?.turnId && event.turnId !== pending.sourceTurnId && event.agent.provider === pending.targetProvider &&
+      !pending.firstOutcome && !pending.earlyOutcomes?.some(o => o.turnId === event.turnId)) {
+    const earlyOutcomes = [...(pending.earlyOutcomes ?? []), { turnId: event.turnId, kind: event.outcome.kind }].slice(-8);
+    const current = { ...pending, earlyOutcomes };
+    const updated = (await deps.store.updateAgentState(id, prev => prev.pendingInPlaceSwitch?.resumeMessageId === current.resumeMessageId
+      ? { ...prev, pendingInPlaceSwitch: current } : prev)).pendingInPlaceSwitch;
+    if (updated?.resumeMessageId !== current.resumeMessageId || signal.aborted) return;
+    pending = { ...updated, recovery: observation };
+  }
+  const expired = pending.phase === "unconfirmed" || (deps.now?.().getTime() ?? Date.now()) >= pending.deadlineAtMs;
   let result: Awaited<ReturnType<typeof inspectSwitch>>;
+  let queueUnavailable = false;
   try {
-    result = await inspectSwitch(deps, session, id, pending, event);
+    let queued = false;
+    // 关闭旧句柄的 RPC 可能比本地观察期限更慢。只更新诊断，不向正在发送的路由反向刷新。
+    if (expired && observation?.status === "pending") observation.status = "unknown";
+    if (observation && observation.status !== "conflict" && !deps.hasActiveModelRouteSwitch?.(id)) {
+      observation.status = observation.receivedTurnId ? "received" : observation.rpcRejected ? "rpc_rejected" :
+        expired ? "unknown" : "pending";
+      // 队列故障不抹掉时间线实收与终态，只禁止沿此次对账继续派发。
+      let queue;
+      try {
+        queue = await session.queue?.list();
+      } catch {
+        queueUnavailable = true;
+      }
+      const items = queue?.items as { id: string; held?: boolean; state?: string; providerSwitch?: { provider: string } }[] | undefined;
+      const own = items?.filter(item => item.id === pending.resumeMessageId) ?? [];
+      if (own.length) {
+        queued = true;
+        const item = own[0];
+        if (own.length !== 1 || observation.receivedTurnId ||
+            (item.providerSwitch && item.providerSwitch.provider !== pending.targetProvider)) observation.status = "conflict";
+        else if (item.state === "dispatching") observation.status = "dispatching";
+        else if (queue?.held || item.held) observation.status = "paused";
+      }
+    }
+    if (!queued && observation?.status !== "conflict") result = await inspectSwitch(deps, session, id, pending, event);
   } catch (error) {
     (deps.logger ?? console).warn(`[context-handoff] ${id} 切换复核失败`, redactSecrets(errorText(error)));
   }
   if (signal.aborted) return;
   if (!result) {
-    if (pending.phase !== "unconfirmed" && (deps.now?.().getTime() ?? Date.now()) < pending.deadlineAtMs) {
+    const blocked = expired || observation?.status === "paused" || observation?.status === "conflict" ||
+      observation?.status === "rpc_rejected";
+    const correction = observation?.status === "running" && !observation.corrected && pending.phase === "unconfirmed";
+    const alert = blocked && pending.phase !== "unconfirmed";
+    if (observation?.status === "running" && blocked) observation.corrected = true;
+    if (alert || JSON.stringify(observation) !== JSON.stringify(pendingBeforeReview)) {
+      const updated = await deps.store.updateAgentState(id, prev => {
+        const current = prev.pendingInPlaceSwitch;
+        return current?.resumeMessageId === pending.resumeMessageId
+          ? { ...prev, pendingInPlaceSwitch: { ...current, recovery: observation, phase: blocked ? "unconfirmed" : current.phase } }
+          : prev;
+      });
+      if (signal.aborted || updated.pendingInPlaceSwitch?.resumeMessageId !== pending.resumeMessageId) return;
+    }
+    if (!blocked) {
       armSwitchReview(deps, paseo, id, pending);
       return;
     }
-    // 持久化和通知也可能触发更新，全部结束后才重新允许事件唤醒。
     try {
-      if (pending.phase !== "unconfirmed") {
-        const current = pending;
-        await deps.store.updateAgentState(id, prev => prev.pendingInPlaceSwitch?.resumeMessageId === current.resumeMessageId
-          ? { ...prev, pendingInPlaceSwitch: { ...current, phase: "unconfirmed" } } : prev);
-        await appendInPlaceNotice(deps, session, id, pending, "native_switch", "unconfirmed", "切换超时，保留摘要等待核实，不重复投递。");
+      if (alert || correction) {
+        const reason = observation?.status === "paused" ? "宿主暂停了原消息，无法判定暂停来源，普通输入可能放行。" :
+          observation?.status === "rpc_rejected" ? "切换接口返回拒绝，无法确认原消息是否仍可启动。" :
+          observation?.status === "conflict" ? "宿主或消息身份冲突。" :
+          observation?.status === "dispatching" ? "原消息仍在派发。" :
+          observation?.receivedTurnId ? "原消息已实收，终态仍待核实。" : "原消息结果未知。";
+        await appendInPlaceNotice(deps, session, id, pending, "native_switch", "unconfirmed",
+          observation?.status === "running" ? "原消息已实收并运行，等待首轮终态，无需另投。" :
+            reason + "请人工核对原消息队列及回合，勿重复投递或解暂停。", undefined, correction ? "running" : undefined);
       }
     } finally {
       if (!signal.aborted) scheduler.waitForSwitchUpdate(id);
     }
     return;
   }
-  const provider = result === "superseded" ? undefined : pending.targetProvider;
-  const claimed = await deps.store.finishInPlaceSwitch(id, pending.resumeMessageId, provider);
+  const status = typeof result === "string" ? result : "completed";
+  const provider = status === "superseded" ? undefined : pending.targetProvider;
+  const claimed = await deps.store.finishInPlaceSwitch(id, pending.resumeMessageId, provider, status);
   if (!claimed || signal.aborted) return;
   scheduler.cancelInPlace(id);
+  if (status === "superseded" && event?.turnId) {
+    // 独立用户轮仅做去重，不冒充旧交接的首轮回执。
+    await deps.store.updateAgentState(id, prev => ({ ...prev, lastInPlaceResumeTurnId: event.turnId! }));
+  }
   if (getSwitchIntentMap(deps).get(id)?.targetProvider === pending.targetProvider) getSwitchIntentMap(deps).delete(id);
   await appendInPlaceNotice(deps, session, id, pending, "native_switch",
-    result === "superseded" ? "unconfirmed" : result, result === "completed"
+    status === "superseded" ? "unconfirmed" : status, status === "completed"
       ? "已在原会话开启新上下文，交接首轮已完成。"
-      : result === "failed" ? "交接首轮失败或已取消，已保留摘要。" : "检测到其他用户消息，停止本次交接。");
+      : status === "failed" ? "交接首轮失败或已取消，已保留摘要。" : "检测到其他用户消息，停止本次交接。");
+  if (!queueUnavailable && pending.recovery && typeof result !== "string" && scheduler.getInvalidationSeq(id) === reviewStartInvalidationSeq) return result;
+}
+
+// 调用方持有 agent 锁。等待更新会中止旧定时器的 signal，但不能丢弃同代 RPC 的迟到诊断。
+async function reconcileRejectedSwitch(
+  deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, sent: PendingInPlaceSwitchRecord,
+  scheduler: ArchiveScheduler,
+): Promise<boolean> {
+  if (scheduler.isDisposed() || scheduler !== getScheduler(deps) || !sent.recovery) return false;
+  let rejected: PendingInPlaceSwitchRecord | undefined;
+  await deps.store.updateAgentState(id, prev => {
+    const live = prev.pendingInPlaceSwitch;
+    if (scheduler.isDisposed() || !live?.recovery || live.resumeMessageId !== sent.resumeMessageId ||
+        live.sourceTurnId !== sent.sourceTurnId || live.sourceSessionId !== sent.sourceSessionId ||
+        live.sentAt !== sent.sentAt || live.recovery.sourceAgentId !== id ||
+        live.recovery.serverId !== sent.recovery?.serverId || live.recovery.rpcRejected ||
+        switchIdentity(paseo.agents.ref(id), id)?.serverId !== live.recovery.serverId) return prev;
+    rejected = { ...live, recovery: { ...live.recovery, rpcRejected: true } };
+    return { ...prev, pendingInPlaceSwitch: rejected };
+  });
+  if (!rejected || scheduler.isDisposed()) return false;
+  await reviewSwitch(deps, paseo, id, rejected);
+  return !scheduler.isDisposed();
+}
+
+/** 句柄或时间线迟于 turn.after 时，定时器、更新和恢复共用一次对账，释放锁后才检查新水位。 */
+async function reviewPendingSwitch(
+  deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, wake?: "restore" | PaseoAgentUpdateLike,
+): Promise<void> {
+  const review = await deps.store.withAgentLock(id, async () => {
+    const pending = (await deps.store.getAgentState(id)).pendingInPlaceSwitch;
+    if (!pending) {
+      if (wake && wake !== "restore") await reviewCompact(deps, paseo, id, wake);
+      return;
+    }
+    if (wake === "restore" && pending.phase === "prepared") {
+      if (await deps.store.finishInPlaceSwitch(id, pending.resumeMessageId)) {
+        await appendInPlaceNotice(deps, paseo.agents.ref(id), id, pending, "native_switch", "failed",
+          "切换前插件重载，保留摘要，不重复投递。");
+      }
+      return;
+    }
+    return reviewSwitch(deps, paseo, id, pending);
+  });
+  if (!review) return;
+  const { snap, turnId, pending } = review;
+  await runAgentTurnAfter(deps, {
+    agent: { id, provider: snap.provider, title: snap.title, cwd: snap.cwd, workspaceId: snap.workspaceId ?? null,
+      parentAgentId: snap.parentAgentId ?? pending.parentId, labels: snap.labels, background: Boolean(snap.background),
+      metadata: snap.metadata ?? {} },
+    turnId, outcome: { kind: "completed" },
+  }, paseo, "normal", review);
+}
+
+type NativeFallback = NonNullable<AgentHandoffRecord["nativeFallback"]>;
+
+// 父级通知没有订阅语义。发送结果丢失或重载中断只在源会话提示，不再向父级注入。
+async function recordParentNotice(deps: HandoffEngineDeps, session: AgentRefLike, id: string,
+  attempt: NativeFallback, parentNotice: "notified" | "unknown") {
+  if (switchIdentity(session, id)?.serverId !== attempt.serverId) return;
+  let claimed = false;
+  const saved = await deps.store.updateAgentState(id, prev => {
+    const current = prev.nativeFallback;
+    if (current?.messageId !== attempt.messageId || current.parentNotice !== "pending") return prev;
+    claimed = true;
+    return { ...prev, nativeFallback: { ...current, parentNotice } };
+  });
+  if (claimed && parentNotice === "unknown") await appendInPlaceNotice(deps, session, id, attempt.notice,
+    "native_switch", "unconfirmed", `后继 ${saved.nativeFallback?.successorId} 已投递，父级通知未确认，请人工跟踪，勿重派。`);
+}
+
+// 创建或发送可能已经生效。崩溃恢复和当场失败共用一次告警，绝不切换幂等键或重新发信。
+async function freezeFallback(deps: HandoffEngineDeps, session: AgentRefLike, id: string, attempt: NativeFallback) {
+  if (switchIdentity(session, id)?.serverId !== attempt.serverId) return;
+  let claimed = false;
+  const saved = await deps.store.updateAgentState(id, prev => {
+    const current = prev.nativeFallback;
+    if (!current || current.messageId !== attempt.messageId || current.serverId !== attempt.serverId ||
+        current.phase === "sent" || current.phase === "blocked") return prev;
+    claimed = true;
+    return { ...prev, nativeFallback: { ...current, phase: "blocked" } };
+  });
+  if (claimed) {
+    const target = saved.nativeFallback?.successorId;
+    await appendInPlaceNotice(deps, session, id, attempt.notice, "native_switch", "unconfirmed",
+      "接力创建或投递未确认，已停止自动操作。请人工核实" + (target ? "后继 " + target : "是否已有后继") + "，勿重派。");
+  }
 }
 
 /** 与普通路由共用权限白名单和队列守卫。只有确认 RPC 尚未发出才允许 auto 新建。 */
 async function startNativeSwitch(
   deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, pending: PendingInPlaceCompactRecord,
   config: AgentCreateConfig, provider: string, model: string | null,
-  createSuccessor: (guard?: () => Promise<boolean>) => Promise<void>,
+  createSuccessor: (guard?: () => Promise<boolean>, attempt?: NativeFallback) => Promise<void>,
 ): Promise<void> {
   const session = paseo.agents.ref(id);
   const scheduler = getScheduler(deps);
+  const identity = switchIdentity(session, id);
   const execute = deps.executeInPlaceSwitch;
   const modeId = resolveSafeTargetMode(pending.sourceProvider, pending.sourceModeId, provider);
   const signature = buildInPlaceConfigSignature({
@@ -3651,6 +4175,17 @@ async function startNativeSwitch(
   });
   const notice = (status: "failed" | "unconfirmed", reason: string) =>
     appendInPlaceNotice(deps, session, id, pending, "native_switch", status, reason);
+  // 身份或已有接力检查必须早于任何替换原交接路径、回合或熔断标记的写入。
+  const existing = await deps.store.getAgentState(id);
+  const invalidAddress = execute && "address" in session && !identity;
+  if (invalidAddress || existing.handoffTargetAgentId || existing.nativeFallback) {
+    if (existing.lastSwitchRefusalTurnId !== pending.sourceTurnId) {
+      await deps.store.updateAgentState(id, prev => ({ ...prev, lastSwitchRefusalTurnId: pending.sourceTurnId }));
+      await notice("unconfirmed", invalidAddress ? "无法确认宿主身份，已停止切换，请人工核实。" :
+        "检测到已有接力记录，请人工核实原后继，勿重复派发。");
+    }
+    return;
+  }
   const recordCircuitBreaker = async (reason: string) => {
     const recordedAt = (deps.now ? deps.now() : new Date()).toISOString();
     await deps.store.updateAgentState(id, prev => ({
@@ -3685,7 +4220,8 @@ async function startNativeSwitch(
     if (scheduler.hasPendingRemove(id)) await scheduler.waitForPendingRemove(id);
     if (!isSwitchCycleAlive()) return false;
     const state = await deps.store.getAgentState(id);
-    return isSwitchCycleAlive() && !state.pendingInitialPrompt && !state.pendingInPlaceCompact &&
+    return isSwitchCycleAlive() && (!identity || switchIdentity(paseo.agents.ref(id), id)?.serverId === identity.serverId) &&
+      !state.pendingSilentInPlace && !state.pendingSilentNewSession && !state.pendingInitialPrompt && !state.pendingInPlaceCompact &&
       state.lastInPlaceHandoffTurnId === pending.sourceTurnId &&
       Boolean(await inspectSource(deps, paseo, id, pending, "switch")) &&
       isSwitchCycleAlive() && !scheduler.hasPendingRemove(id);
@@ -3704,8 +4240,26 @@ async function startNativeSwitch(
       );
     };
     if (allowFallback && pending.strategy === "auto" && await safeFallback()) {
-      (deps.logger ?? console).info(`[context-handoff] ${id} ${reason}，回退新建会话`);
-      await createSuccessor(safeFallback);
+      // 没有原生执行器的嵌入方沿用原有新建策略，不存在可恢复的切换请求。
+      if (!execute) return createSuccessor(safeFallback);
+      const live = (await resolveAgentSnapshotWithFallback(deps, id, session.current(),
+        deps.logger ?? console, "fallback.origin")).snapshot;
+      if (!identity || !live || live.id !== id || sourceChanged(live, pending) || live.labels?.["context-handoff.native-fallback"] ||
+          (pending.role === "subagent" && (!pending.parentId || live.parentAgentId !== pending.parentId)) ||
+          !sessionIdOf(live) || !pending.baselineCursor) {
+        await notice("unconfirmed", "无法确认原宿主、父链或交接归属，请人工核实，勿重派。");
+        return;
+      }
+      const { sourceTurnId, role, strategy, resolvedProviderModel, handoffFilePath, preCompactTokens } = pending;
+      const attempt: NativeFallback = { serverId: identity.serverId, sourceTurnId, messageId: pending.resumeMessageId,
+        phase: "creating", notice: { role, strategy, resolvedProviderModel, handoffFilePath, preCompactTokens, sourceTurnId } };
+      try {
+        await createSuccessor(safeFallback, attempt);
+      } catch (error) {
+        (deps.logger ?? console).warn(`[context-handoff] ${id} 降级未确认`, redactSecrets(errorText(error)));
+      } finally {
+        if (!scheduler.isDisposed()) await freezeFallback(deps, session, id, attempt);
+      }
     } else {
       // 确定性不可恢复失败且不会回退新建会话时落盘熔断标记，阻断后续回合反复强停与红卡刷屏。
       if (deterministic && !(allowFallback && pending.strategy === "auto")) {
@@ -3716,11 +4270,10 @@ async function startNativeSwitch(
   };
   let scheduled = false;
   try {
-    await deps.store.updateAgentState(id, prev => ({
-      ...prev, handoffDone: false, handoffTargetAgentId: undefined, handoffFilePath: pending.handoffFilePath,
-      lastInPlaceHandoffTurnId: pending.sourceTurnId,
+    const initial = await deps.store.updateAgentState(id, prev => prev.handoffTargetAgentId || prev.nativeFallback ? prev : ({
+      ...prev, handoffFilePath: pending.handoffFilePath, lastInPlaceHandoffTurnId: pending.sourceTurnId,
     }));
-    if (signal.aborted) return;
+    if (signal.aborted || initial.handoffTargetAgentId || initial.nativeFallback) return;
     if (!execute || !model || provider === pending.sourceProvider || !paseo.providers?.listAvailable) {
       return await failBeforeDispatch("缺少切换能力、目标模型或可用 Provider 清单", true, true);
     }
@@ -3756,7 +4309,7 @@ async function startNativeSwitch(
     const sourceSessionId = await switchSessionId(deps, snap);
     if (!sourceSessionId) return await failBeforeDispatch("无法核实源会话的 session ID");
     const record: PendingInPlaceSwitchRecord = {
-      ...pending, sourceSessionId, targetProvider: provider, targetModeId: modeId, targetModel: model,
+      ...pending, recovery: identity, sourceSessionId, targetProvider: provider, targetModeId: modeId, targetModel: model,
       targetThinkingOptionId: config.thinkingOptionId, phase: "prepared",
     };
     pending = record;
@@ -3844,13 +4397,19 @@ async function startNativeSwitch(
         const result = await execute(id, {
           provider, model, modeId, thinkingOptionId: record.targetThinkingOptionId,
           messageId: record.resumeMessageId, activeTurnBehavior: "queue", text: record.resumePrompt,
-        }, { fromProvider: record.sourceProvider, sourceTurnId: record.sourceTurnId, canDispatch, canSend, canSendSync });
+        }, { serverId: identity?.serverId, fromProvider: record.sourceProvider, sourceTurnId: record.sourceTurnId, canDispatch, canSend, canSendSync });
+        if (!result.ok && result.code === "switch_rpc_rejected") {
+          if (scheduler.getInvalidationSeq(id) === switchStartInvalidationSeq) {
+            await deps.store.withAgentLock(id, () => reconcileRejectedSwitch(deps, paseo, id, record, scheduler));
+          }
+          return;
+        }
         if (signal.aborted) return;
         if (!result.ok && result.kind === "confirmed_failure") {
           await deps.store.withAgentLock(id, async () => {
             if (signal.aborted || !await deps.store.finishInPlaceSwitch(id, record.resumeMessageId)) return;
             try {
-              await failBeforeDispatch(result.code === "source_changed" ? "源会话已变化" : "切换前连接失败", result.code !== "source_changed");
+              await failBeforeDispatch(result.code === "source_changed" ? "源会话已变化" : "切换前连接失败", result.code === "connect_or_config_failed");
             } finally {
               scheduler.cancelInPlace(id);
             }
@@ -3878,7 +4437,7 @@ async function startNativeSwitch(
 /** 返回 false 仅表示 auto 已确认原地能力不可用，可以沿用原建会话路径。 */
 async function startInPlace(
   deps: HandoffEngineDeps, paseo: PaseoServerLike, id: string, pending: PendingInPlaceCompactRecord,
-  config: AgentCreateConfig, createSuccessor: (guard?: () => Promise<boolean>) => Promise<void>,
+  config: AgentCreateConfig, createSuccessor: (guard?: () => Promise<boolean>, attempt?: NativeFallback) => Promise<void>,
 ): Promise<boolean> {
   const session = paseo.agents.ref(id);
   const scheduler = getScheduler(deps);
@@ -4399,19 +4958,15 @@ export async function restorePendingArchives(
     }
   }
   for (const [id, state] of Object.entries(persistedState.agents)) {
+    if (state.nativeFallback?.parentNotice === "pending") {
+      const attempt = state.nativeFallback;
+      await deps.store.withAgentLock(id, () => recordParentNotice(deps, paseo.agents.ref(id), id, attempt, "unknown"));
+    }
+    if (state.nativeFallback && !["sent", "blocked"].includes(state.nativeFallback.phase)) {
+      await deps.store.withAgentLock(id, () => freezeFallback(deps, paseo.agents.ref(id), id, state.nativeFallback!));
+    }
     if (!state.pendingInPlaceSwitch || scheduler.hasInPlace(id)) continue;
-    await deps.store.withAgentLock(id, async () => {
-      const pending = (await deps.store.getAgentState(id)).pendingInPlaceSwitch;
-      if (!pending) return;
-      if (pending.phase === "prepared") {
-        if (await deps.store.finishInPlaceSwitch(id, pending.resumeMessageId)) {
-          await appendInPlaceNotice(deps, paseo.agents.ref(id), id, pending, "native_switch", "failed",
-            "切换前插件重载，保留摘要，不重复投递。");
-        }
-        return;
-      }
-      await reviewSwitch(deps, paseo, id);
-    });
+    await reviewPendingSwitch(deps, paseo, id, "restore");
   }
   for (const { agentId } of await deps.store.listPendingInPlaceCompacts()) {
     await deps.store.withAgentLock(agentId, () => reviewCompact(deps, paseo, agentId));
@@ -4446,6 +5001,7 @@ export async function restorePendingArchives(
     pending: PendingSilentInPlaceRecord;
     messages: RetainedInterceptedMessage[];
     reason: string;
+    expectedServerId?: string;
   }> = [];
   try {
     const persistedSilent = await deps.store.listPendingSilentInPlace();
@@ -4466,6 +5022,10 @@ export async function restorePendingArchives(
           skipMarkerAgents.add(silentAgentId);
           return;
         }
+        // refresh、扫描尾页或消费回执都可能跨越重连，不能用清理后的地址作为原宿主。
+        const restoreServerId = silentPending.mode === "native_switch"
+          ? switchIdentity(ref, silentAgentId)?.serverId
+          : undefined;
         let refreshFailed = false;
         const refreshed =
           typeof ref.refresh === "function"
@@ -4534,6 +5094,7 @@ export async function restorePendingArchives(
                 pending: silentPending,
                 messages: replayMessages,
                 reason: reasonText,
+                expectedServerId: restoreServerId,
               });
             }
           }
@@ -4607,6 +5168,7 @@ export async function restorePendingArchives(
                   pending: silentPending,
                   messages: replayMessages,
                   reason: "会话已推进新回合，原冷缓存待切已取消",
+                  expectedServerId: restoreServerId,
                 });
               }
               return;
@@ -4661,11 +5223,13 @@ export async function restorePendingArchives(
   for (const replay of pendingReplays) {
     await replayInterceptedMessagesToSession({
       deps,
+      paseo,
       session: replay.session,
       agentId: replay.agentId,
       pending: replay.pending,
       messages: replay.messages,
       reason: replay.reason,
+      expectedServerId: replay.expectedServerId,
     });
   }
 }
@@ -4816,6 +5380,7 @@ async function runAgentTurnAfter(
   event: TurnAfterEvent,
   paseo: PaseoServerLike,
   mode: TurnAfterRunMode,
+  resumeReview?: ResumeReview,
 ): Promise<void> {
   const logger = deps.logger ?? console;
   const scheduler = getScheduler(deps);
@@ -4911,6 +5476,7 @@ async function runAgentTurnAfter(
       expectedTurnId: string;
       interceptedAtMs: number;
       pending: PendingSilentInPlaceRecord;
+      expectedServerId?: string | null;
     } | null;
     replay: {
       agentId: string;
@@ -4918,6 +5484,7 @@ async function runAgentTurnAfter(
       pending: PendingSilentInPlaceRecord;
       messages: RetainedInterceptedMessage[];
       reason: string;
+      expectedServerId?: string;
     } | null;
     recordedHookNoticeTs: boolean;
   } = { dispatch: null, replay: null, recordedHookNoticeTs: false };
@@ -4926,17 +5493,26 @@ async function runAgentTurnAfter(
     if (!(await checkValid("after_lock"))) return;
     // 空闲补检进入锁后先核对待补检标记是否仍在，若已被并发抵达的 turn.after 消费则直接退出避免重复评估。
     if (mode === "idle_deferred" && !scheduler.hasDeferredActiveTurnCheck(agent.id)) return;
-    const state = await deps.store.getAgentState(agent.id);
+    let state = await deps.store.getAgentState(agent.id);
     if (!(await checkValid("after_get_state"))) return;
+    if (state.nativeFallback && state.nativeFallback.phase !== "sent") return;
+    if (resumeReview && state.pendingInPlaceSwitch) return;
     if (state.pendingInPlaceSwitch) {
       const liveSession = paseo.agents.ref(agent.id);
+      const pending = state.pendingInPlaceSwitch;
       const liveCurrent = liveSession.current();
       const eventAgentMeta = agent as { status?: string; archivedAt?: string | null };
-      const isSameSourceTurnRepeat =
+      // 多棒时更早的回合也可能迟到。仅凭同代游标内的历史记录判为重放，不能忽略新回合。
+      const cursor = pending.baselineCursor;
+      let replay = turnId?.trim() === pending.sourceTurnId;
+      if (!replay && hasValidTurnId && cursor &&
+          (pending.phase === "prepared" || deps.hasActiveModelRouteSwitch?.(agent.id))) {
+        const page = await liveSession.timeline.refetch({ direction: "tail", limit: 128, wholeTurns: true });
+        const history = await switchHistory(liveSession, page, cursor, turnId!);
+        replay = history?.some(e => e.turnId === turnId && e.item.type !== "plugin" && e.seqStart <= cursor.seq) === true;
+      }
+      const canKeepCycle =
         hasValidTurnId &&
-        turnId!.trim() === state.pendingInPlaceSwitch.sourceTurnId &&
-        (state.pendingInPlaceSwitch.phase === "prepared" ||
-          (state.pendingInPlaceSwitch.phase === "dispatched" && !state.pendingInPlaceSwitch.firstOutcome)) &&
         eventAgentMeta.status !== "closed" &&
         !eventAgentMeta.archivedAt &&
         liveCurrent?.status !== "closed" &&
@@ -4945,16 +5521,23 @@ async function runAgentTurnAfter(
         !deps.ledgerStore?.isArchived(agent.id) &&
         !hasPendingPermissions(agent) &&
         !hasPendingPermissions(liveSession);
-      if (isSameSourceTurnRepeat) {
-        // 同来源回合重复 turn.after 在切换真正发出前仅做幂等清理，不清空 turnCycle 代次亦不提前干扰在途发送。
+      if (canKeepCycle && replay) {
+        // 旧来源回调既不能中止在途发送，也不能抢先消费句柄迟到的首轮回执。
         scheduler.cancelActiveTurnRecheck(agent.id);
         scheduler.clearDeferredActiveTurnCheck(agent.id);
         return;
       }
-      scheduler.clearActiveTurnState(agent.id);
-      if (mode !== "idle_deferred") await reviewSwitch(deps, paseo, agent.id, event);
-      return;
+      // 复用本轮生命周期和锁，不能提前清除 turnCycle，也不能重入 turn.after。
+      resumeReview = mode === "idle_deferred" ? undefined : await reviewSwitch(deps, paseo, agent.id, pending, event);
+      if (!resumeReview || resumeReview.turnId !== turnId || outcome.kind !== "completed") {
+        scheduler.clearActiveTurnState(agent.id);
+        return;
+      }
+      state = await deps.store.getAgentState(agent.id);
+      if (!valid()) return;
     }
+    if (resumeReview && (state.lastInPlaceResumeTurnId !== turnId || state.pendingInPlaceSwitch ||
+        state.pendingInitialPrompt || state.pendingInPlaceCompact || state.pendingSilentInPlace || state.handoffDone)) return;
     if (state.pendingInPlaceCompact) {
       scheduler.clearActiveTurnState(agent.id);
       if (mode !== "idle_deferred") await reviewCompact(deps, paseo, agent.id);
@@ -5006,6 +5589,10 @@ async function runAgentTurnAfter(
     const logTurnId = hasValidTurnId ? turnId! : (activePendingMidTurn?.turnId ?? "unknown");
 
     const session = paseo.agents.ref(agent.id);
+    // 先绑定 Hook 来源，再刷新快照。入口缺失的身份不能用稍后的重连地址补认。
+    const hookSourceServerId = state.pendingSilentInPlace?.mode === "native_switch"
+      ? switchIdentity(session, agent.id)?.serverId
+      : undefined;
     // 归档前置守卫：若账本墓碑或句柄已标归档，直接清理盘中与复检状态并退出，避免已归档会话再发起 refresh/复检。
     if (session.archivedAt || deps.ledgerStore?.isArchived(agent.id)) {
       deps.midTurnTracker?.clearPending(agent.id);
@@ -5184,7 +5771,16 @@ async function runAgentTurnAfter(
           isColdIntercept &&
           coldConfig.enabled &&
           state.pendingSilentInPlace.usedTokens < coldConfig.thresholdTokens;
-        if (isColdIntercept && (!coldConfig.enabled || coldThresholdRaised)) {
+        const hookObservedServerId =
+          state.pendingSilentInPlace.mode === "native_switch"
+            ? (hookSourceServerId && switchIdentity(session, agent.id)?.serverId === hookSourceServerId
+                ? hookSourceServerId : null)
+            : undefined;
+        const hasNativeInterceptConflict =
+          state.pendingSilentInPlace.mode === "native_switch" &&
+          (hookObservedServerId === null ||
+            Boolean(state.handoffTargetAgentId || state.nativeFallback || state.pendingInitialPrompt));
+        if (!hasNativeInterceptConflict && isColdIntercept && (!coldConfig.enabled || coldThresholdRaised)) {
           const reasonKey = !coldConfig.enabled ? "cold_handoff_disabled" : "cold_threshold_raised";
           const reasonText = !coldConfig.enabled ? "冷缓存原地交接已关闭" : "冷缓存阈值已抬高不再适用";
           const replayMessages = mergeRetainedInterceptedMessages(
@@ -5208,6 +5804,7 @@ async function runAgentTurnAfter(
             pending: state.pendingSilentInPlace,
             messages: replayMessages,
             reason: reasonText,
+            expectedServerId: hookObservedServerId ?? undefined,
           };
           logger.warn(
             `[context-handoff] ${agent.id} 忽略 AGY Hook 冷缓存拦截回执，先撤 marker 并回送原会话 (reason=${reasonKey})`,
@@ -5220,6 +5817,7 @@ async function runAgentTurnAfter(
         } else {
           const currentProviderForIntercept = normalizeProviderId(snapshot.provider || agent.provider);
           if (
+            hasNativeInterceptConflict ||
             !currentProviderForIntercept ||
             currentProviderForIntercept === normalizeProviderId(state.pendingSilentInPlace.sourceProvider)
           ) {
@@ -5248,6 +5846,7 @@ async function runAgentTurnAfter(
               expectedTurnId: state.pendingSilentInPlace.sourceTurnId,
               interceptedAtMs: receipt.interceptedAtMs,
               pending: state.pendingSilentInPlace,
+              expectedServerId: hookObservedServerId,
             };
             return;
           }
@@ -5272,6 +5871,7 @@ async function runAgentTurnAfter(
             pending: state.pendingSilentInPlace,
             messages: replayMessages,
             reason: `会话 Provider 已变更 (${state.pendingSilentInPlace.sourceProvider} -> ${currentProviderForIntercept})`,
+            expectedServerId: hookObservedServerId ?? undefined,
           };
           logger.warn(
             `[context-handoff] ${agent.id} 忽略 AGY Hook 拦截回执并清理过期 pendingSilentInPlace (reason=provider_changed, from=${state.pendingSilentInPlace.sourceProvider}, current=${currentProviderForIntercept})`,
@@ -5479,7 +6079,26 @@ async function runAgentTurnAfter(
     if (!valid()) return;
     if (idleOnly && agentState.pendingInitialPrompt) return;
     if (!agentState.pendingInitialPrompt && (agentState.lastInPlaceHandoffTurnId === effectiveTurnId ||
-        agentState.lastInPlaceResumeTurnId === effectiveTurnId)) return;
+        (agentState.lastInPlaceResumeTurnId === effectiveTurnId && !resumeReview))) return;
+    if (resumeReview) {
+      const { pending, sessionId } = resumeReview;
+      // 二次刷新只认同一新句柄的实时用量，不回退到 session 缓存，也不把后来的用户输入纳入新基线。
+      const cursor = pending.baselineCursor;
+      const updatedAt = parseIsoTimestampMs(snapshot.updatedAt);
+      if (idleOnly || wasCompaction || effectiveTurnId !== resumeReview.turnId || role !== pending.role ||
+          (updatedAt !== null && updatedAt < Date.parse(pending.sentAt)) ||
+          (role === "subagent" && parentId !== pending.parentId) ||
+          (role === "subagent" ? currentSettings.subHandoffStrategy : currentSettings.mainHandoffStrategy) === "new-session" ||
+          snapshot.provider !== pending.targetProvider || snapshot.model !== pending.targetModel ||
+          snapshot.currentModeId !== pending.targetModeId || snapshot.lastError || (snapshot.status && snapshot.status !== "idle") ||
+          (pending.targetThinkingOptionId && (snapshot.effectiveThinkingOptionId ?? snapshot.thinkingOptionId) !== pending.targetThinkingOptionId) ||
+          snapshot.lastUsage?.contextWindowUsedTokens !== usedTokens || !Number.isFinite(usedTokens) ||
+          usedTokens === pending.preCompactTokens || usedTokens < handoffThreshold ||
+          !cursor || tailScan.epoch !== cursor.epoch ||
+          tailScan.matchedEntries.some(e => e.seqStart > cursor.seq && e.item.type === "user_message" &&
+            (e.item.clientMessageId || e.item.messageId) !== pending.resumeMessageId) ||
+          await switchSessionId(deps, snapshot) !== sessionId || !valid()) return;
+    }
     // 提取当前回合所在会话的有效 provider 标识，供执行期原生切换兜底校验与状态追踪；影响范围：隐患 B 兜底与 lastProvider 持久化。
     const currentProvider = normalizeProviderId(snapshot.provider || agent.provider);
 
@@ -5844,6 +6463,14 @@ async function runAgentTurnAfter(
       return;
     }
 
+    // 等授权和明确停止不能按“交付完成”写标记，也不应自动恢复执行。
+    if (role === "subagent" && outcome.kind === "completed" && usedTokens >= handoffThreshold &&
+        WAIT_FOR_USER.test(deliveryText(tailScan.matchedEntries.flatMap(e =>
+          e.turnId === effectiveTurnId && e.item.type === "assistant_message" ? [e.item.text] : []).join("\n"))
+          .replace(/(?:可选建议|如有需要)[^。！？\n]*/g, ""))) {
+      deps.midTurnTracker?.clearPending(agent.id);
+      return;
+    }
     // 仅针对已正常完成（completed）的子 Agent 增加末轮交付完结门控：若末轮输出已明确任务完结且无未完/接力/暂停信号，跳过无意义的晚到接力与 /compact；业务背景：避免 31 个已交付子 Agent 被建早夭后继；影响范围：子 Agent 末轮门控。
     if (
       role === "subagent" &&
@@ -6067,8 +6694,70 @@ async function runAgentTurnAfter(
           }
         }
 
-        const createSuccessor = async (guard?: () => Promise<boolean>) => {
+        const createSuccessor = async (guard?: () => Promise<boolean>, attempt?: NativeFallback) => {
           if (!await sourceReady() || !valid()) return;
+          const verifyOrigin = async (successorId?: string, claimed = false) => {
+            if (!attempt || !guard || !valid()) return false;
+            const state = await deps.store.getAgentState(agent.id);
+            const owner = state.nativeFallback;
+            if (claimed || successorId) {
+              if (owner?.phase !== (successorId ? "sending" : "creating") || owner.messageId !== attempt.messageId ||
+                  owner.serverId !== attempt.serverId || owner.successorId !== successorId) return false;
+            } else if (owner) return false;
+            if (state.pendingInPlaceSwitch || state.pendingInitialPrompt || state.handoffTargetAgentId !== successorId ||
+                state.handoffFilePath !== handoffFilePath ||
+                await readFile(handoffFilePath, "utf8") !== extracted.transcriptMarkdown ||
+                (fullTranscriptPath && await readFile(fullTranscriptPath, "utf8") !== extracted.fullTranscriptMarkdown)) return false;
+            if (role === "subagent" && parentId) {
+              const parent = paseo.agents.ref(parentId);
+              const queue = await parent.queue?.list();
+              const parentSnap = (
+                await resolveAgentSnapshotWithFallback(
+                  deps,
+                  parentId,
+                  (await parent.refresh())?.agent,
+                  logger,
+                  "fallback.verifyOrigin.parent",
+                )
+              ).snapshot;
+              if (switchIdentity(parent, parentId)?.serverId !== attempt.serverId || parentSnap?.id !== parentId ||
+                  parentSnap.archivedAt || parentSnap.activeTurn || parent.activeTurn ||
+                  parentSnap.status === "closed" || hasPendingPermissions(parent, parentSnap) ||
+                  queue?.held !== false || queue.items.length) return false;
+            }
+            const live = (await resolveAgentSnapshotWithFallback(deps, agent.id, session.current(),
+              logger, "fallback.verifyOrigin")).snapshot;
+            return !!live && live.id === agent.id && !live.archivedAt && !live.activeTurn &&
+              !hasPendingPermissions(live) && !live.labels?.["context-handoff.native-fallback"] &&
+              !!sessionIdOf(live) && live.cwd === cwd &&
+              (live.workspaceId ?? null) === (workspaceId ?? null) && sessionIdOf(live) === sessionIdOf(snapshot) &&
+              (role !== "subagent" || live.parentAgentId === parentId) && !live.lastError &&
+              (!live.status || live.status === "idle") && !deps.hasPendingModelRoute?.(agent.id) && await guard() && valid();
+          };
+          if (attempt) {
+            if (!await verifyOrigin()) return;
+            // 所有可能抛错的前置核验都在占位之前。占位后才允许一次创建。
+            let claimed = false;
+            await deps.store.updateAgentState(agent.id, prev => {
+              if (!valid() || prev.nativeFallback || prev.handoffTargetAgentId || prev.pendingInitialPrompt ||
+                  prev.pendingInPlaceSwitch || prev.pendingInPlaceCompact || prev.pendingSilentInPlace ||
+                  prev.lastInPlaceHandoffTurnId !== effectiveTurnId || prev.handoffFilePath !== handoffFilePath) return prev;
+              claimed = true;
+              return { ...prev, nativeFallback: attempt };
+            });
+            if (!claimed) return;
+            // 写盘让出执行权后再核一次。明确从未调用创建时，仅释放本次未使用的占位。
+            let ready = false;
+            try {
+              ready = await verifyOrigin(undefined, true);
+            } finally {
+              if (!ready) await deps.store.updateAgentState(agent.id, prev =>
+                prev.nativeFallback?.phase === "creating" && prev.nativeFallback.messageId === attempt.messageId &&
+                prev.nativeFallback.serverId === attempt.serverId ? { ...prev, nativeFallback: undefined } : prev);
+            }
+            if (!ready) return;
+            labels["context-handoff.native-fallback"] = attempt.messageId;
+          }
           const carriedMetadata = copyCarriedMetadata(snapshot.metadata, agent.metadata);
           // 修复 2：先创建不带 prompt 的接力会话，避免首轮完成回调早于待办写入；保留 thinkingOptionId 失败重试语义。影响范围：接力创建与投递顺序。
           const created = await createAgentWithThinkingFallback(
@@ -6084,8 +6773,14 @@ async function runAgentTurnAfter(
               ...(role === "subagent" && parentId ? { parent: parentId } : {}),
             },
             logger,
-            sourceReady,
+            attempt ? async () => false : sourceReady,
           );
+          if (attempt) {
+            if (!created.id || created.id === agent.id || created.id === parentId || !valid()) return;
+            await deps.store.updateAgentState(agent.id, prev => prev.nativeFallback?.messageId === attempt.messageId &&
+              prev.nativeFallback.phase === "creating"
+              ? { ...prev, nativeFallback: { ...attempt, successorId: created.id, phase: "created" } } : prev);
+          }
 
           // createAgent 返回后（约 6.5s 异步窗口）再次 refresh() 核查原会话与父会话是否已被归档/关闭，若已归档则立即清理新建孤儿会话并中止投递；业务背景：根治 6.5s 异步窗口竞态；影响范围：建后继后置门控。
           if (scheduler.hasPendingRemove(agent.id)) await scheduler.waitForPendingRemove(agent.id);
@@ -6110,6 +6805,7 @@ async function runAgentTurnAfter(
             return false;
           })));
           if (!valid() || oldInactiveAfterCreate || parentInactiveAfterCreate || stale) {
+            if (attempt) return;
             if (valid()) deps.midTurnTracker?.clearPending(agent.id);
             // 立即归档多余孤儿后继会话；影响范围：孤儿会话清理。
             await cleanupAbortedSuccessor({
@@ -6125,7 +6821,7 @@ async function runAgentTurnAfter(
             return;
           }
 
-          const delayMinutes = currentSettings.archiveDelayMinutes;
+          const delayMinutes = attempt ? -1 : currentSettings.archiveDelayMinutes;
           // 仅当对应 archiveOld* 开关开启时应用 archiveDelayMinutes；0=立即归档，>0=successor 首轮后延迟归档，-1=永不自动归档；影响范围：旧会话归档策略与双向通知文案。
           const shouldDelayArchive = archiveOld && delayMinutes > 0;
           const shouldImmediateArchive = archiveOld && delayMinutes === 0;
@@ -6360,6 +7056,53 @@ async function runAgentTurnAfter(
             createdAt: handoffCreatedIso,
           };
 
+          // 降级单独占位，不进入普通 new-session 的可恢复重投队列。
+          if (attempt) {
+            const successor = paseo.agents.ref(created.id);
+            let sending = false;
+            await deps.store.updateAgentState(agent.id, prev => {
+              const current = prev.nativeFallback;
+              if (current?.phase !== "created" || current.successorId !== created.id ||
+                  current.messageId !== attempt.messageId || prev.handoffTargetAgentId) return prev;
+              sending = true;
+              return { ...prev, handoffTargetAgentId: created.id, nativeFallback: { ...current, phase: "sending" } };
+            });
+            if (!sending || !valid()) return;
+            const snap = (
+              await resolveAgentSnapshotWithFallback(
+                deps,
+                created.id,
+                (await successor.refresh())?.agent,
+                logger,
+                "fallback.successor",
+              )
+            ).snapshot;
+            const queue = await successor.queue?.list();
+            const page = await successor.timeline.refetch({ direction: "tail", limit: 1 });
+            const target = parseProviderModel(config.provider);
+            if (!snap || snap.id !== created.id || switchIdentity(successor, created.id)?.serverId !== attempt.serverId ||
+                snap.labels?.["context-handoff.native-fallback"] !== attempt.messageId ||
+                snap.labels["context-handoff.from-agent"] !== agent.id || snap.labels[SESSION_ROLE_LABEL] !== role ||
+                snap.cwd !== cwd || (snap.workspaceId ?? null) !== (workspaceId ?? null) ||
+                (snap.parentAgentId ?? null) !== pendingPromptRecord.parentId ||
+                snap.provider !== target.provider || snap.model !== target.model || !config.modeId ||
+                snap.currentModeId !== config.modeId || snap.archivedAt || snap.activeTurn || snap.lastError ||
+                (snap.status && snap.status !== "idle") || hasPendingPermissions(snap, successor) ||
+                queue?.held !== false || queue.items.length || page.staleCursor || page.reset || page.hasOlder ||
+                page.entries.length || !await verifyOrigin(created.id) || successor.activeTurn || successor.archivedAt ||
+                hasPendingPermissions(successor, successor.current())) return;
+            await successor.send(pendingPromptRecord.prompt + "\n仅继续已授权工作。先核实断点与既有执行结果，不得重放结果未知的外部动作。",
+              { messageId: initialMessageId, activeTurnBehavior: "queue" });
+            if (!valid()) return;
+            await deps.store.updateAgentState(agent.id, prev => prev.nativeFallback?.phase === "sending" &&
+              prev.nativeFallback.successorId === created.id
+              ? { ...prev, handoffDone: true, nativeFallback: { ...prev.nativeFallback, phase: "sent",
+                parentNotice: pendingPromptRecord.parentId ? "pending" : undefined } } : prev);
+            await finishPromptDelivery({ deps, oldAgentId: agent.id, oldSession: session, pending: pendingPromptRecord,
+              paseo, logger, valid, successorSession: successor, fallback: attempt });
+            return;
+          }
+
           // 在同一次 state.json 写入中登记 handoffDone、pendingInitialPrompt 与待归档记录，确保投递首条 prompt 前全部恢复状态已原子落盘；影响范围：state.json 原子落盘。
           await deps.store.withArchiveLock(agent.id, async () => {
             if (!valid()) return;
@@ -6420,6 +7163,7 @@ async function runAgentTurnAfter(
             compactMessageId: `context-handoff-compact:${agent.id}:${effectiveTurnId}`,
             resumeMessageId: `context-handoff-resume:${agent.id}:${effectiveTurnId}`,
             resumePrompt: promptFor(true), preCompactTokens: usedTokens, handoffThreshold,
+            ...(resumeReview?.readCheckpoint ? { readCheckpoint: resumeReview.readCheckpoint } : {}),
             handoffFilePath, resolvedProviderModel, baselineCursor,
             sourceProvider: snapshot.provider, sourceModel: snapshot.model, sourceModeId: snapshot.currentModeId,
             sourceRequestedThinkingOptionId: snapshot.thinkingOptionId ?? null,
@@ -6693,16 +7437,19 @@ async function runAgentTurnAfter(
       const replay = hookInterceptIntent.replay;
       await replayInterceptedMessagesToSession({
         deps,
+        paseo,
         session: replay.session,
         agentId: replay.agentId,
         pending: replay.pending,
         messages: replay.messages,
         reason: replay.reason,
+        expectedServerId: replay.expectedServerId,
       });
       return;
     }
     if (hookInterceptIntent.dispatch && valid()) {
       const dispatch = hookInterceptIntent.dispatch;
+      let hookNoticeControl: { mode: "suppress" | "manual_verify"; status?: "unconfirmed" | "failed" } | null = null;
       const interceptResult = await executeSilentInPlaceHandoff(
         deps,
         {
@@ -6711,6 +7458,10 @@ async function runAgentTurnAfter(
           expectedTurnId: dispatch.expectedTurnId,
           hookIntercepted: true,
           interceptedAtMs: dispatch.interceptedAtMs,
+          expectedServerId: dispatch.expectedServerId,
+          onHookNoticeControl: (control) => {
+            hookNoticeControl = control;
+          },
         },
         paseo,
       );
@@ -6718,7 +7469,10 @@ async function runAgentTurnAfter(
         logger.warn(
           `[context-handoff] ${agent.id} Hook 接管执行静默原地交接失败 (${interceptResult.code}): ${interceptResult.error}`,
         );
-        if (interceptResult.code !== "archived") {
+        const noticeControl = hookNoticeControl as
+          | { mode: "suppress" | "manual_verify"; status?: "unconfirmed" | "failed" }
+          | null;
+        if (interceptResult.code !== "archived" && noticeControl?.mode !== "suppress") {
           const pendingNotice = buildPendingNoticeFromSilent(dispatch.pending, now.getTime());
           const reasonDetail = interceptResult.error.trim().replace(/[。！；]+$/, "");
           const latestAfterIntercept = await deps.store.getAgentState(agent.id).catch(() => null);
@@ -6726,16 +7480,21 @@ async function runAgentTurnAfter(
             latestAfterIntercept?.pendingSilentInPlace &&
               latestAfterIntercept.pendingSilentInPlace.sourceTurnId === dispatch.pending.sourceTurnId,
           );
-          const noticeText = stillArmed
-            ? `${reasonDetail}。上条消息已被拦截未发出，请重发消息或点击输入框底栏「立即切换」。`
-            : `${reasonDetail}。已自动解除静默原地切换拦截，请调整权限模式、目标配置或新开会话后继续。`;
+          const noticeStatus = noticeControl?.mode === "manual_verify"
+            ? (noticeControl.status ?? "unconfirmed")
+            : "failed";
+          const noticeText = noticeControl?.mode === "manual_verify"
+            ? `${reasonDetail}。已停止本代静默拦截，原消息未自动重放，请人工核实后再决定后续操作。`
+            : stillArmed
+              ? `${reasonDetail}。上条消息已被拦截未发出，请重发消息或点击输入框底栏「立即切换」。`
+              : `${reasonDetail}。已自动解除静默原地切换拦截，请调整权限模式、目标配置或新开会话后继续。`;
           await appendInPlaceNotice(
             deps,
             paseo.agents.ref(agent.id),
             agent.id,
             pendingNotice,
             dispatch.pending.mode,
-            "failed",
+            noticeStatus,
             noticeText,
           ).catch((err) => {
             logger.warn(
@@ -6852,10 +7611,7 @@ async function wakeInPlaceReviewIfNeeded(
   if (!scheduler.hasInPlace(id)) return false;
   // 带外 /compact 没有普通回合，使用实时更新唤醒；刷新可能再次触发更新，锁内复核并去重。
   if (scheduler.pauseInPlaceTimer(id)) {
-    await deps.store.withAgentLock(id, async () => {
-      if ((await deps.store.getAgentState(id)).pendingInPlaceSwitch) await reviewSwitch(deps, paseo, id);
-      else await reviewCompact(deps, paseo, id, effectiveUpdate);
-    });
+    await reviewPendingSwitch(deps, paseo, id, effectiveUpdate);
   }
   return true;
 }
@@ -8373,6 +9129,8 @@ export async function executeSilentInPlaceHandoff(
     expectedTurnId?: string;
     hookIntercepted?: boolean;
     interceptedAtMs?: number;
+    expectedServerId?: string | null;
+    onHookNoticeControl?: (control: { mode: "suppress" | "manual_verify"; status?: "unconfirmed" | "failed" }) => void;
   },
   paseo: PaseoServerLike,
 ): Promise<
@@ -8411,8 +9169,11 @@ export async function executeSilentInPlaceHandoff(
     pending: PendingSilentInPlaceRecord;
     messages: RetainedInterceptedMessage[];
     reason: string;
+    expectedServerId?: string;
   };
   let preparedNative: PreparedNativeDispatch | null = null;
+  let earlyNativeServerId: string | undefined;
+  let nativeConflictBlocked: { ok: false; code: "route_conflict"; error: string } | null = null;
   // 标记本轮前置校验是否已明确解除静默原地待切与 marker；为 true 时严禁再调 syncSilentHookMarkerForAgent 重建 marker。
   let disarmedInPhase1 = false;
   // 记录解除拦截后需在锁外幂等回送原会话的拦截消息（含通道 B 通知）。
@@ -8431,6 +9192,74 @@ export async function executeSilentInPlaceHandoff(
       id: `${pending.sourceTurnId}:${ts}`,
       userMessage: rawUserMessage,
       interceptedAtMs: ts,
+    };
+  };
+
+  /**
+   * native_switch 冲突守卫：检测宿主身份缺失/漂移或已有接力记录时，立即停止本代静默拦截与 marker，
+   * 严禁复用带自动重放的 disarmSilentInPlace，也绝不改写既有接力字段。
+   */
+  const guardNativeConflict = async (
+    pending: PendingSilentInPlaceRecord,
+    session: AgentRefLike,
+    liveState: AgentHandoffRecord,
+    expectedServerId?: string,
+    forceIdentityInvalid = false,
+  ): Promise<
+    | { recovery: NonNullable<ReturnType<typeof switchIdentity>>; blocked: null }
+    | { recovery: null; blocked: { ok: false; code: "route_conflict"; error: string } }
+  > => {
+    const recovery = switchIdentity(session, agentId);
+    const identityInvalid =
+      forceIdentityInvalid ||
+      !recovery ||
+      (expectedServerId !== undefined && recovery.serverId !== expectedServerId);
+    if (
+      !identityInvalid &&
+      !liveState.handoffTargetAgentId &&
+      !liveState.nativeFallback &&
+      !liveState.pendingInitialPrompt
+    ) {
+      return { recovery, blocked: null };
+    }
+    const conflictKind = identityInvalid ? "missing_identity" : "existing_handoff";
+    const reason = nativeConflictErrorText(conflictKind);
+    const incoming = buildIncomingIntercept(pending);
+    const recordedAt = (deps.now ? deps.now() : new Date()).toISOString();
+    let retainedCount = 0;
+    disarmedInPhase1 = true;
+    await deps.store.updateAgentState(agentId, (prev) => {
+      const next: AgentHandoffRecord = { ...prev };
+      const cur = next.pendingSilentInPlace;
+      const currentRetained = cur?.sourceTurnId === pending.sourceTurnId
+        ? mergeRetainedInterceptedMessages(cur.retainedInterceptedMessages, incoming)
+        : mergeRetainedInterceptedMessages(pending.retainedInterceptedMessages, incoming);
+      if (cur?.sourceTurnId === pending.sourceTurnId) {
+        delete next.pendingSilentInPlace;
+      }
+      retainedCount = currentRetained.length;
+      const updatedUnreplayed = appendUnreplayedSilentIntercept(prev.unreplayedSilentIntercept, {
+        sourceTurnId: pending.sourceTurnId,
+        reason: conflictKind,
+        handoffFilePath: pending.handoffFilePath,
+        newMessages: currentRetained,
+        recordedAt,
+      });
+      if (updatedUnreplayed) {
+        next.unreplayedSilentIntercept = updatedUnreplayed;
+      }
+      return next;
+    });
+    await deps.store.clearSilentInterceptReceipt?.(agentId, pending.sourceTurnId);
+    deps.onSilentHandoffStateChange?.();
+    logFailure(
+      "route_conflict",
+      `kind=${conflictKind}, hasRecovery=${Boolean(recovery)}, serverDrifted=${Boolean(recovery && expectedServerId !== undefined && recovery.serverId !== expectedServerId)}, target=${Boolean(liveState.handoffTargetAgentId)}, fallback=${Boolean(liveState.nativeFallback)}, pendingInitial=${Boolean(liveState.pendingInitialPrompt)}, retainedCount=${retainedCount}`,
+    );
+    input.onHookNoticeControl?.({ mode: "manual_verify", status: "unconfirmed" });
+    return {
+      recovery: null,
+      blocked: { ok: false as const, code: "route_conflict" as const, error: reason },
     };
   };
 
@@ -8458,23 +9287,34 @@ export async function executeSilentInPlaceHandoff(
       };
     });
     if (incoming) {
-      await deps.store.clearSilentInterceptReceipt?.(agentId);
+      await deps.store.clearSilentInterceptReceipt?.(agentId, pending.sourceTurnId);
     }
   };
 
-  /** 确定性失败或瞬态重试超限时：原子清理 pendingSilentInPlace（同步删 marker），有待回送消息且会话存活时留待锁外回送。 */
+  /** 确定性失败或瞬态重试超限时：原子清理 pendingSilentInPlace（同步删 marker），native_switch 复核宿主与归属不通过时仅私有留存不回送。 */
   const disarmSilentInPlace = async (
     pending: PendingSilentInPlaceRecord,
     options?: {
       circuitBreakerReason?: string;
       replayReason?: string;
       allowReplay?: boolean;
+      expectedServerId?: string;
     },
   ): Promise<void> => {
     disarmedInPhase1 = true;
     const allowReplay = options?.allowReplay ?? true;
     const incoming = buildIncomingIntercept(pending);
+    const boundServerId = options?.expectedServerId ?? earlyNativeServerId;
+    const liveIdentity =
+      pending.mode === "native_switch"
+        ? switchIdentity(paseo.agents.ref(agentId), agentId)
+        : undefined;
+    const identityInvalid =
+      pending.mode === "native_switch" &&
+      (!liveIdentity || !boundServerId || liveIdentity.serverId !== boundServerId);
     let messagesToReplay: RetainedInterceptedMessage[] = [];
+    let blockedKind: "missing_identity" | "existing_handoff" | null = null;
+    let hasNewerPending = false;
     const signature = buildInPlaceConfigSignature({
       sourceProvider: pending.sourceProvider,
       sourceModeId: pending.sourceModeId,
@@ -8488,6 +9328,7 @@ export async function executeSilentInPlaceHandoff(
     await deps.store.updateAgentState(agentId, (prev) => {
       const next: AgentHandoffRecord = { ...prev };
       const cur = next.pendingSilentInPlace;
+      hasNewerPending = Boolean(cur && cur.sourceTurnId !== pending.sourceTurnId);
       if (cur?.sourceTurnId === pending.sourceTurnId) {
         messagesToReplay = mergeRetainedInterceptedMessages(cur.retainedInterceptedMessages, incoming);
         delete next.pendingSilentInPlace;
@@ -8496,6 +9337,23 @@ export async function executeSilentInPlaceHandoff(
           pending.retainedInterceptedMessages,
           incoming,
         );
+      }
+      const ownershipConflict =
+        pending.mode === "native_switch" &&
+        hasNativeOwnershipConflict(deps, agentId, pending.sourceTurnId, prev, scheduler);
+      if (pending.mode === "native_switch" && (identityInvalid || ownershipConflict)) {
+        blockedKind = identityInvalid ? "missing_identity" : "existing_handoff";
+        const updatedUnreplayed = appendUnreplayedSilentIntercept(prev.unreplayedSilentIntercept, {
+          sourceTurnId: pending.sourceTurnId,
+          reason: blockedKind,
+          handoffFilePath: pending.handoffFilePath,
+          newMessages: messagesToReplay,
+          recordedAt,
+        });
+        if (updatedUnreplayed) {
+          next.unreplayedSilentIntercept = updatedUnreplayed;
+        }
+        return next;
       }
       if (options?.circuitBreakerReason) {
         next.inPlaceCircuitBreaker = {
@@ -8507,12 +9365,30 @@ export async function executeSilentInPlaceHandoff(
       }
       return next;
     });
+    if (blockedKind) {
+      await deps.store.clearSilentInterceptReceipt?.(agentId, pending.sourceTurnId);
+      deps.onSilentHandoffStateChange?.();
+      logFailure(
+        "route_conflict",
+        `kind=${blockedKind}, disarmBlocked=true, retainedCount=${messagesToReplay.length}`,
+      );
+      input.onHookNoticeControl?.({ mode: "manual_verify", status: "unconfirmed" });
+      nativeConflictBlocked = {
+        ok: false as const,
+        code: "route_conflict" as const,
+        error: nativeConflictErrorText(blockedKind),
+      };
+      return;
+    }
     if (allowReplay && messagesToReplay.length > 0) {
       replayHolder.value = {
         pending,
         messages: messagesToReplay,
         reason: options?.replayReason ?? options?.circuitBreakerReason ?? "原地切换已解除拦截",
+        expectedServerId: pending.mode === "native_switch" ? boundServerId : undefined,
       };
+    } else if (hasNewerPending) {
+      await deps.store.clearSilentInterceptReceipt?.(agentId, pending.sourceTurnId);
     } else {
       await deps.store.clearSilentInterceptReceipt?.(agentId);
     }
@@ -8545,21 +9421,69 @@ export async function executeSilentInPlaceHandoff(
       logFailure("stale_turn", `expectedTurnId=${input.expectedTurnId} != sourceTurnId=${pending.sourceTurnId}`);
       return { ok: false as const, code: "stale_turn" as const, error: "交接状态已更新到最新回合，请重新点击按钮" };
     }
-    if (
+    const session = paseo.agents.ref(agentId);
+    const entryIdentity =
+      pending.mode === "native_switch" ? switchIdentity(session, agentId) : undefined;
+    earlyNativeServerId = entryIdentity?.serverId;
+    const entryIdentityInvalid =
+      pending.mode === "native_switch" &&
+      (!entryIdentity ||
+        input.expectedServerId === null ||
+        (typeof input.expectedServerId === "string" &&
+          entryIdentity.serverId !== input.expectedServerId));
+    const hasEntryExistingHandoff =
+      pending.mode === "native_switch" &&
+      Boolean(state.handoffTargetAgentId || state.nativeFallback || state.pendingInitialPrompt);
+    const hadInitialInFlightMutex = Boolean(
       deps.hasActiveModelRouteSwitch?.(agentId) ||
-      scheduler.hasInPlace(agentId) ||
-      state.pendingInPlaceSwitch ||
-      state.pendingInPlaceCompact
-    ) {
+        scheduler.hasInPlace(agentId) ||
+        state.pendingInPlaceSwitch ||
+        state.pendingInPlaceCompact,
+    );
+
+    const refreshed = await session.refresh().catch(() => null);
+    const latestAfterRefresh = await deps.store.getAgentState(agentId);
+    const hasInFlightMutex = Boolean(
+      hadInitialInFlightMutex ||
+        deps.hasActiveModelRouteSwitch?.(agentId) ||
+        scheduler.hasInPlace(agentId) ||
+        latestAfterRefresh.pendingInPlaceSwitch ||
+        latestAfterRefresh.pendingInPlaceCompact,
+    );
+    if (hasInFlightMutex) {
       logFailure(
         "route_conflict",
-        `route=${Boolean(deps.hasActiveModelRouteSwitch?.(agentId))}, inPlace=${scheduler.hasInPlace(agentId)}, pendingSwitch=${Boolean(state.pendingInPlaceSwitch)}, pendingCompact=${Boolean(state.pendingInPlaceCompact)}`,
+        `route=${Boolean(deps.hasActiveModelRouteSwitch?.(agentId))}, inPlace=${scheduler.hasInPlace(agentId)}, pendingSwitch=${Boolean(state.pendingInPlaceSwitch || latestAfterRefresh.pendingInPlaceSwitch)}, pendingCompact=${Boolean(state.pendingInPlaceCompact || latestAfterRefresh.pendingInPlaceCompact)}`,
       );
+      if (entryIdentityInvalid || hasEntryExistingHandoff) {
+        // 身份不明或已有接力叠加在途互斥：绝不覆盖/取消首笔、不重武装 marker、不自动回送；Hook 新消息仅私有留存。
+        const conflictKind = entryIdentityInvalid ? "missing_identity" : "existing_handoff";
+        const incoming = buildIncomingIntercept(pending);
+        disarmedInPhase1 = true;
+        if (incoming) {
+          const recordedAt = (deps.now ? deps.now() : new Date()).toISOString();
+          await deps.store.updateAgentState(agentId, (prev) => {
+            const updated = appendUnreplayedSilentIntercept(prev.unreplayedSilentIntercept, {
+              sourceTurnId: pending.sourceTurnId,
+              reason: conflictKind,
+              handoffFilePath: pending.handoffFilePath,
+              newMessages: [incoming],
+              recordedAt,
+            });
+            return updated ? { ...prev, unreplayedSilentIntercept: updated } : prev;
+          });
+          await deps.store.clearSilentInterceptReceipt?.(agentId, pending.sourceTurnId);
+        }
+        input.onHookNoticeControl?.({ mode: "manual_verify", status: "unconfirmed" });
+        return {
+          ok: false as const,
+          code: "route_conflict" as const,
+          error: nativeConflictErrorText(conflictKind),
+        };
+      }
       return bumpPhase1Transient(pending, "route_conflict", "当前会话已有进行中的切换或路由任务，请稍后再试");
     }
 
-    const session = paseo.agents.ref(agentId);
-    const refreshed = await session.refresh().catch(() => null);
     const snap = (
       await resolveAgentSnapshotWithFallback(
         deps,
@@ -8583,6 +9507,19 @@ export async function executeSilentInPlaceHandoff(
       deps.onSilentHandoffStateChange?.();
       logFailure("archived", !snap ? "snapshot 缺失" : `status=${snap.status ?? "unknown"}`);
       return { ok: false as const, code: "archived" as const, error: "当前会话已归档或关闭" };
+    }
+
+    // native_switch 身份缺失或已有接力守卫前移至任何可能回送/重试分支之前，且入口身份不明即使 refresh 后恢复也绝不放行。
+    if (pending.mode === "native_switch") {
+      const earlyGuard = await guardNativeConflict(
+        pending,
+        session,
+        latestAfterRefresh,
+        entryIdentity?.serverId,
+        entryIdentityInvalid,
+      );
+      if (earlyGuard.blocked) return earlyGuard.blocked;
+      earlyNativeServerId = earlyGuard.recovery.serverId;
     }
 
     // 优先于 activeTurn / queue 核验 Provider 与模型配置是否已变化：已手动切换 Provider 时即使新回合正在运行也必须立即清理过期 pending，防止反复卡在 active_turn。
@@ -8827,8 +9764,14 @@ export async function executeSilentInPlaceHandoff(
       logFailure("failed", "无法核实源会话 sourceSessionId");
       return { ok: false as const, code: "failed" as const, error: reason };
     }
+    // 临发前重读最新持久化状态并复核宿主身份同源约束，防止异步预检期间出现接力记录或宿主漂移。
+    const latestState = await deps.store.getAgentState(agentId);
+    const lateGuard = await guardNativeConflict(pending, session, latestState, earlyNativeServerId);
+    if (lateGuard.blocked) return lateGuard.blocked;
+    const recovery = lateGuard.recovery;
     const switchRecord: PendingInPlaceSwitchRecord = {
       ...compactRecord,
+      recovery,
       sourceSessionId,
       targetProvider: pending.targetProvider,
       targetModel: pending.targetModel,
@@ -8852,19 +9795,30 @@ export async function executeSilentInPlaceHandoff(
   if (phase1Result !== null) {
     if (replayHolder.value) {
       const replay = replayHolder.value;
-      await replayInterceptedMessagesToSession({
+      const replayRes = await replayInterceptedMessagesToSession({
         deps,
+        paseo,
         session: paseo.agents.ref(agentId),
         agentId,
         pending: replay.pending,
         messages: replay.messages,
         reason: replay.reason,
+        expectedServerId: replay.expectedServerId,
+        skipNativeGuardNotice: true,
       });
+      if (replayRes.blockedByNativeGuard) {
+        input.onHookNoticeControl?.({ mode: "manual_verify", status: "unconfirmed" });
+        return {
+          ok: false as const,
+          code: "route_conflict" as const,
+          error: nativeConflictErrorText(replayRes.blockedByNativeGuard),
+        };
+      }
     } else if (input.hookIntercepted && !disarmedInPhase1) {
       // 仅当未发生确定性解除且 pendingSilentInPlace 仍为可重试状态时，才补写已被 Hook 消费的 marker；确定性失败严禁重武装。
       await deps.store.syncSilentHookMarkerForAgent(agentId).catch(() => undefined);
     }
-    return phase1Result;
+    return nativeConflictBlocked ?? phase1Result;
   }
 
   const dispatch = preparedNative!;
@@ -8873,7 +9827,8 @@ export async function executeSilentInPlaceHandoff(
     const state = await deps.store.getAgentState(agentId);
     // 仅检查外部 context_route 待执行路由锁（hasPendingModelRoute），避免误命中 ModelRouter 本次自身 inFlightAgents 导致自锁。
     return (
-      !dispatch.signal.aborted &&
+      !dispatch.signal.aborted && !state.handoffTargetAgentId && !state.nativeFallback && !state.pendingInitialPrompt &&
+      switchIdentity(paseo.agents.ref(agentId), agentId)?.serverId === dispatch.switchRecord.recovery?.serverId &&
       !deps.hasPendingModelRoute?.(agentId) &&
       state.pendingInPlaceSwitch?.resumeMessageId === dispatch.switchRecord.resumeMessageId
     );
@@ -8893,6 +9848,7 @@ export async function executeSilentInPlaceHandoff(
         text: dispatch.finalPrompt,
       },
       {
+        serverId: dispatch.switchRecord.recovery?.serverId,
         fromProvider: dispatch.switchRecord.sourceProvider,
         sourceTurnId: dispatch.switchRecord.sourceTurnId,
         canDispatch,
@@ -8921,6 +9877,77 @@ export async function executeSilentInPlaceHandoff(
           !deps.ledgerStore?.isArchived(agentId),
       );
     };
+    if (!switchResult.ok && switchResult.code === "switch_rpc_rejected") {
+      input.onHookNoticeControl?.({ mode: "suppress" });
+      const expectedServerId = dispatch.switchRecord.recovery?.serverId;
+      const isSameHost = () =>
+        Boolean(expectedServerId && switchIdentity(paseo.agents.ref(agentId), agentId)?.serverId === expectedServerId);
+      const sameScheduler = !scheduler.isDisposed() && scheduler === getScheduler(deps);
+      const sameHostBefore = isSameHost();
+      const recordedRejected = sameScheduler && sameHostBefore
+        ? await reconcileRejectedSwitch(deps, paseo, agentId, dispatch.switchRecord, scheduler)
+        : false;
+      const stillValid = !scheduler.isDisposed() && scheduler === getScheduler(deps) && isSameHost();
+      let clearedSilent = false;
+      let retainedSupersededCount = 0;
+      if (stillValid) {
+        const incoming = buildIncomingIntercept(dispatch.pending);
+        const recordedAt = (deps.now ? deps.now() : new Date()).toISOString();
+        await deps.store.updateAgentState(agentId, (prev) => {
+          const matchesPending = prev.pendingSilentInPlace?.sourceTurnId === dispatch.pending.sourceTurnId;
+          // 仅在同代消息 ID/源回合/宿主一致、确为 superseded 且未确认投递时，将暂存与当前 Hook 原文随同次原子更新写入人工核实记录；
+          // 单纯 completed/failed/canceled 绝不误判，且完整保留既有终态与新代记录。
+          const isSameSupersededUnconfirmed =
+            !recordedRejected &&
+            !prev.pendingInPlaceSwitch &&
+            prev.lastSwitchReceipt?.status === "superseded" &&
+            !prev.lastSwitchReceipt.turnId &&
+            prev.lastSwitchReceipt.messageId === dispatch.switchRecord.resumeMessageId &&
+            prev.lastSwitchReceipt.sourceTurnId === dispatch.switchRecord.sourceTurnId &&
+            prev.lastSwitchReceipt.sourceAgentId === agentId &&
+            prev.lastSwitchReceipt.serverId === expectedServerId;
+          const supersededMessages = isSameSupersededUnconfirmed
+            ? mergeRetainedInterceptedMessages(
+                matchesPending
+                  ? prev.pendingSilentInPlace?.retainedInterceptedMessages
+                  : dispatch.pending.retainedInterceptedMessages,
+                incoming,
+              )
+            : [];
+          if (!matchesPending && supersededMessages.length === 0) {
+            return prev;
+          }
+          const next: AgentHandoffRecord = { ...prev };
+          if (matchesPending) {
+            delete next.pendingSilentInPlace;
+            clearedSilent = true;
+          }
+          if (supersededMessages.length > 0) {
+            const updatedUnreplayed = appendUnreplayedSilentIntercept(prev.unreplayedSilentIntercept, {
+              sourceTurnId: dispatch.pending.sourceTurnId,
+              reason: "superseded_late_reject",
+              handoffFilePath: dispatch.pending.handoffFilePath,
+              newMessages: supersededMessages,
+              recordedAt,
+            });
+            if (updatedUnreplayed) {
+              next.unreplayedSilentIntercept = updatedUnreplayed;
+              retainedSupersededCount = supersededMessages.length;
+            }
+          }
+          return next;
+        });
+        await deps.store.clearSilentInterceptReceipt?.(agentId, dispatch.pending.sourceTurnId);
+        if (clearedSilent) {
+          deps.onSilentHandoffStateChange?.();
+        }
+      }
+      logFailure(
+        "failed",
+        `executeInPlaceSwitch 返回 switch_rpc_rejected (recordedRejected=${recordedRejected}, clearedSilent=${clearedSilent}, retainedSupersededCount=${retainedSupersededCount}, sameHost=${sameHostBefore}, disposed=${scheduler.isDisposed()})`,
+      );
+      return { ok: false as const, code: "failed" as const, error: "宿主拒绝切换，原消息结果待核实，勿重复投递。" };
+    }
     if (!switchResult.ok && switchResult.code === "switch_busy") {
       await deps.store.finishInPlaceSwitch(agentId, dispatch.switchRecord.resumeMessageId);
       scheduler.cancelInPlace(agentId);
@@ -8934,6 +9961,7 @@ export async function executeSilentInPlaceHandoff(
         await disarmSilentInPlace(dispatch.pending, {
           allowReplay: isSessionStillAlive(),
           replayReason: "原地切换连续冲突已达重试上限",
+          expectedServerId: dispatch.switchRecord.recovery?.serverId,
         });
         return {
           ok: false as const,
@@ -8957,6 +9985,7 @@ export async function executeSilentInPlaceHandoff(
         await disarmSilentInPlace(dispatch.pending, {
           allowReplay: isSessionStillAlive(),
           replayReason: "源会话已变化，已取消原地交接",
+          expectedServerId: dispatch.switchRecord.recovery?.serverId,
         });
         logFailure("provider_changed", `executeInPlaceSwitch 返回 source_changed: ${switchResult.error ?? ""}`);
         return { ok: false as const, code: "provider_changed" as const, error: "源会话已变化，已取消原地交接" };
@@ -8971,6 +10000,7 @@ export async function executeSilentInPlaceHandoff(
         await disarmSilentInPlace(dispatch.pending, {
           allowReplay: isSessionStillAlive(),
           replayReason: "原地切换连续连接失败已达重试上限",
+          expectedServerId: dispatch.switchRecord.recovery?.serverId,
         });
         return {
           ok: false as const,
@@ -9002,16 +10032,27 @@ export async function executeSilentInPlaceHandoff(
 
   if (replayHolder.value) {
     const replay = replayHolder.value;
-    await replayInterceptedMessagesToSession({
+    const replayRes = await replayInterceptedMessagesToSession({
       deps,
+      paseo,
       session: paseo.agents.ref(agentId),
       agentId,
       pending: replay.pending,
       messages: replay.messages,
       reason: replay.reason,
+      expectedServerId: replay.expectedServerId,
+      skipNativeGuardNotice: true,
     });
+    if (replayRes.blockedByNativeGuard) {
+      input.onHookNoticeControl?.({ mode: "manual_verify", status: "unconfirmed" });
+      return {
+        ok: false as const,
+        code: "route_conflict" as const,
+        error: nativeConflictErrorText(replayRes.blockedByNativeGuard),
+      };
+    }
   }
-  return phase2Result;
+  return nativeConflictBlocked ?? phase2Result;
 }
 
 /** 路径 B1 RPC：点击「忽略」Pill 时清除该回合待静默原地交接状态（保留磁盘摘要文件）。 */

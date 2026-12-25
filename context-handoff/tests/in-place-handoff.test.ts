@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import contribute from "../index.server";
 import { ConstraintLedgerStore } from "../server/constraint-ledger";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
@@ -63,10 +63,12 @@ async function fixture(t: TestContext, overrides: Partial<ContextHandoffSettings
   const notices: Array<ReturnType<typeof inPlaceHandoffNoticeDataSchema.parse>> = [];
   const created: string[] = [], archived: string[] = [];
   const io = {
-    epoch: "ep", epochs: [] as string[], failSend: false, failRefresh: false, failCommands: false, noQueue: false,
+    serverId: "host", withdrawals: 0, deliveries: [] as { id: string; text: string }[],
+    paging: "", epoch: "ep", epochs: [] as string[], failSend: false, failRefresh: false, failCommands: false, noQueue: false,
     queue: { held: false, items: [] as { id: string }[] }, commandError: "", forks: [] as string[],
     onSend: () => (undefined as { deliveryStatus?: string } | undefined), onRefresh: () => {},
   };
+  let successor: AgentSnapshotLike | undefined;
   const paseo: PaseoServerLike = {
     providers: {
       async listAvailable() {
@@ -75,23 +77,34 @@ async function fixture(t: TestContext, overrides: Partial<ContextHandoffSettings
     },
     agents: {
       ref(id) {
-        const current = () => id === snap.id ? snap : { ...snap, id };
+        const current = () => id === snap.id ? snap : id === "successor" && successor ? successor : { ...snap, id };
         return {
-          current,
+          address: { serverId: io.serverId, agentId: id }, current,
           get archivedAt() { return snap.archivedAt ?? null; },
           get activeTurn() { return snap.activeTurn; },
           get lastUsage() { return snap.lastUsage ?? null; },
           async refresh() { await io.onRefresh(); return io.failRefresh ? null : { agent: { ...current() } }; },
-          queue: io.noQueue ? undefined : { list: async () => io.queue },
+          queue: io.noQueue ? undefined : { list: async () => io.queue, withdraw: () => { io.withdrawals++; } },
           async commands() { if (io.failCommands) throw new Error("unknown"); return { commands, error: io.commandError || null }; },
           timeline: {
-            async refetch() { return { epoch: io.epochs.shift() ?? io.epoch, entries: [...entries] }; },
+            async refetch(opts) {
+              if (id === "successor") return { epoch: "new", entries: [] };
+              const epoch = io.epochs.shift() ?? io.epoch;
+              if (!io.paging || (!opts?.wholeTurns && opts?.direction !== "before")) return { epoch, entries: [...entries] };
+              const end = opts.direction === "before" ? opts.cursor!.seq - 1 : entries.length;
+              if (io.paging === "stale" && opts.direction === "before") return { epoch: "other", entries: entries.slice(0, end) };
+              let start = Math.max(0, end - (opts.limit ?? 128));
+              while (opts.wholeTurns && io.paging === "whole" && start && entries[start]?.turnId &&
+                  entries[start].turnId === entries[start - 1].turnId) start--;
+              return { epoch, entries: entries.slice(start, end), hasOlder: start > 0, startCursor: { epoch, seq: start + 1 } };
+            },
             async append(row) {
               if (row.kind === MESSAGE_HANDOFF_ACTION_KIND) io.forks.push((row.data as { turnId: string }).turnId);
               if (row.kind === IN_PLACE_HANDOFF_NOTICE_KIND) notices.push(inPlaceHandoffNoticeDataSchema.parse(row.data));
             },
           },
           async send(text, options) {
+            io.deliveries.push({ id, text });
             if (id === snap.id) sent.push({ text, ...options });
             if (io.failSend) throw new Error("lost reply");
             return io.onSend();
@@ -99,7 +112,13 @@ async function fixture(t: TestContext, overrides: Partial<ContextHandoffSettings
           async archive() { archived.push(id); },
         };
       },
-      async create(opts) { created.push(opts.config.provider); return { id: "successor" }; },
+      async create(opts) {
+        created.push(opts.config.provider);
+        const [provider, model] = opts.config.provider.split("/");
+        successor = { ...snap, id: "successor", provider, model, currentModeId: opts.config.modeId ?? null,
+          parentAgentId: opts.parent, labels: opts.labels };
+        return { id: "successor" };
+      },
     },
     workspaces: { ref() { throw new Error("unexpected workspace"); } },
   };
@@ -137,13 +156,13 @@ async function fixture(t: TestContext, overrides: Partial<ContextHandoffSettings
   });
   return {
     deps, paseo, snap, io, settings, event, commands, sent, switches, notices, archived, created, timers, client,
-    add, complete, drop, tick, reload, router,
-    arrive: (turnId = "resume", clientMessageId = switches[0].messageId) => {
-      const call = switches[0];
+    entries, add, complete, drop, tick, reload, router, advance: (ms: number) => { nowMs += ms; },
+    arrive: (turnId = "resume", clientMessageId = switches.at(-1)!.messageId) => {
+      const call = switches.at(-1)!;
       add({ type: "provider_switch", fromProvider: snap.provider, toProvider: call.provider,
-        fromSessionId: "session-old", toSessionId: null });
+        fromSessionId: snap.persistence?.sessionId ?? "session-old", toSessionId: null });
       Object.assign(snap, { provider: call.provider, currentModeId: call.modeId, model: call.model,
-        persistence: { sessionId: "session-new" }, thinkingOptionId: call.thinkingOptionId });
+        persistence: { sessionId: switches.length === 1 ? "session-new" : turnId }, thinkingOptionId: call.thinkingOptionId });
       event.agent.provider = call.provider;
       add({ type: "user_message", text: "摘要", messageId: "host-id", clientMessageId }, turnId);
       add({ type: "assistant_message", text: "已接手" }, turnId);
@@ -653,6 +672,328 @@ it("原生切换换代后仅在独立新用户回合结束且队列空时释放�
   assert.equal(f.created.length + f.sent.length, 0);
 });
 
+async function resumeSub(t: TestContext, late = false) {
+  const f = await fixture(t, { subHandoffStrategy: "auto", subHandoffTokens: 230_000, subCompactTokens: 280_000 });
+  Object.assign(f.snap, { workspaceId: "project", parentAgentId: "parent", provider: "antigravity" });
+  Object.assign(f.event.agent, { workspaceId: "project", parentAgentId: "parent", provider: f.snap.provider });
+  f.drop(232_334);
+  await f.turn();
+  await f.tick();
+  assert.equal(f.switches.length, 1);
+  if (late) {
+    for (let i = 0; i < 3; i++) await f.tick();
+    assert.equal((await f.state()).pendingInPlaceSwitch?.phase, "unconfirmed");
+  }
+  f.arrive();
+  return f;
+}
+
+function progress(f: Awaited<ReturnType<typeof fixture>>, turnId = "resume", count = 1) {
+  for (let i = 0; i < count; i++) {
+    f.add({ type: "tool_call", callId: `${turnId}-${i}`, name: "plan", status: "completed", error: null,
+      detail: { type: "plan", text: "核查进度" } }, turnId);
+  }
+  f.add({ type: "assistant_message", text: `本轮断点 ${turnId}，仍需完成回归验证，下一步继续执行。` }, turnId);
+}
+
+for (const late of [false, true]) {
+  it(`原地接力首轮真实增长后仅续接一次，超时=${late}`, async t => {
+    const f = await resumeSub(t, late);
+    f.advance(15 * 60_000);
+    progress(f, "resume", late ? 73 : 1);
+    f.drop(238_102);
+    await f.turn("resume");
+    assert.equal(f.notices.at(-1)?.status, "completed");
+    assert.equal((await f.state()).lastInPlaceResumeTurnId, "resume");
+    assert.equal((await f.state()).pendingInPlaceSwitch?.sourceTurnId, "resume");
+    await f.tick();
+    assert.equal(f.switches.length, 2);
+    assert.notEqual(f.switches[0].messageId, f.switches[1].messageId);
+    assert.match(f.switches[1].text, /本轮断点 resume/);
+    assert.equal(f.sent.length + f.created.length + f.archived.length, 0);
+  });
+}
+
+async function registeredSub(t: TestContext) {
+  const f = await fixture(t, { subHandoffStrategy: "auto", subHandoffTokens: 230_000, subCompactTokens: 280_000 });
+  Object.assign(f.snap, { workspaceId: "project", parentAgentId: "parent", provider: "antigravity" });
+  Object.assign(f.event.agent, { workspaceId: "project", parentAgentId: "parent", provider: f.snap.provider });
+  const hooks = new Map<string, (payload: unknown, ctx: { paseo: PaseoServerLike }) => Promise<void>>();
+  const cleanup = contribute({
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: f.settings, revision: "1" }), subscribe: () => () => {},
+    }),
+    addHook: (name: string, fn: Parameters<typeof hooks.set>[1]) => {
+      hooks.set(name, fn);
+      return () => hooks.delete(name);
+    },
+  } as unknown as Parameters<typeof contribute>[0], {
+    store: f.deps.store, ledgerStore: new ConstraintLedgerStore(f.snap.cwd), scheduler: f.deps.scheduler, now: f.deps.now,
+    env: {}, thresholdEnvFile: null, paseoHome: f.snap.cwd, createSwitchClient: () => f.client,
+  });
+  t.after(() => cleanup());
+  const after = (turnId: string, provider = f.event.agent.provider) => hooks.get("agent.turn.after")!(
+    { ...f.event, agent: { ...f.event.agent, provider }, turnId }, { paseo: f.paseo });
+  return { f, after };
+}
+
+for (const scenario of ["B2-send", "B2-send-long", "B5", "P1-gap", "P1-claim", "B3", "early", "A3a", "A3b", "A3-stale", "A2a", "A2c"]) {
+  it(`B2增量 ${scenario} 注册回调按当前消息对账`, async t => {
+    const { f, after } = await registeredSub(t);
+    const intervening = scenario === "P1-gap";
+    const second = intervening || scenario === "B5" || scenario.startsWith("B2-send");
+    const late = intervening || scenario === "B5" || scenario === "P1-claim" || scenario === "B3";
+    const old = intervening ? "t2" : "initial";
+    const source = scenario === "P1-claim" ? "t2" : "initial";
+    if (source === "t2") {
+      f.drop(); await after("initial");
+      f.add({ type: "user_message", text: "继续" }, source);
+    }
+    f.drop(232_334); await after(source); await f.tick();
+    if (second) {
+      f.arrive(intervening ? "t2" : "resume");
+      if (intervening) {
+        f.drop(); await after("t2");
+        f.add({ type: "user_message", text: "追问" }, "t3"); await after("t3");
+        f.add({ type: "user_message", text: "继续" }, "t4");
+      }
+      const next = intervening ? "t4" : "resume";
+      if (scenario === "B2-send-long") f.io.paging = "whole";
+      progress(f, next, scenario === "B2-send-long" ? 145 : 1); f.drop(238_102); await after(next);
+      if (scenario.startsWith("B2-send")) {
+        const send = f.client.switchAgentProvider;
+        let sameRecord = false;
+        f.client.switchAgentProvider = async (id, params, before, sync) => {
+          const beforeReplay = (await f.state()).pendingInPlaceSwitch;
+          await after("initial", "antigravity");
+          sameRecord = JSON.stringify(beforeReplay) === JSON.stringify((await f.state()).pendingInPlaceSwitch);
+          await before!(); sync!();
+          return send(id, params);
+        };
+        await f.tick();
+        assert.equal(f.switches.length, 2);
+        assert.equal(sameRecord, true, "旧事件不得修改派发中的记录");
+        assert.match(f.switches[1].text, /本轮断点 resume/);
+        return;
+      }
+      await f.tick();
+    }
+    const turn = second ? "t5" : "resume";
+    const previous = f.snap.persistence;
+    const target = f.switches.at(-1)!;
+    if (scenario === "early") {
+      await after(turn, target.provider);
+      assert.equal((await f.state()).pendingInPlaceSwitch?.firstOutcome, undefined);
+      await f.reload();
+    }
+    f.arrive(turn);
+    const fresh = f.snap.persistence;
+    if (late) f.snap.persistence = previous;
+    if (scenario.startsWith("A2")) {
+      if (scenario === "A2a") f.entries.splice(f.entries.findIndex(e => String(e.item.type) === "provider_switch"), 1);
+      f.add({ type: "provider_switch", fromProvider: "antigravity", toProvider: target.provider }, turn);
+    }
+    const long = scenario.startsWith("A3") || scenario === "B5";
+    f.io.paging = long ? (scenario === "A3b" ? "cap" : "whole") : "";
+    if (scenario === "A3-stale") f.io.paging = "stale";
+    f.add({ type: "todo", items: [{ text: "继续验证", completed: false }] }, turn);
+    progress(f, turn, long ? 145 : 1);
+    f.drop(second ? 239_000 : 238_102);
+    if (scenario !== "early") await after(turn);
+    if (scenario === "A3-stale") {
+      assert.equal((await f.state()).pendingInPlaceSwitch?.firstOutcome, undefined);
+      assert.equal(f.switches.length, 1);
+      f.io.paging = "whole";
+      await f.update();
+    }
+    if (scenario.startsWith("A2")) {
+      assert.ok((await f.state()).pendingInPlaceSwitch);
+      assert.equal(f.switches.length, 1);
+      return;
+    }
+    if (late) {
+      assert.equal((await f.state()).pendingInPlaceSwitch?.firstOutcome?.turnId, turn);
+      if (scenario === "P1-claim") f.snap.persistence = fresh;
+      if (scenario === "B3") f.event.outcome = { kind: "failed", error: { message: "late conflict" } };
+      await after(scenario === "B3" ? turn : old, scenario === "P1-claim" ? "antigravity" : target.provider);
+      assert.deepEqual((await f.state()).pendingInPlaceSwitch?.firstOutcome, { turnId: turn, kind: "completed" });
+      f.snap.persistence = fresh;
+    }
+    if (late || scenario === "early") await f.update();
+    assert.equal((await f.state()).pendingInPlaceSwitch?.sourceTurnId, turn);
+    await f.tick();
+    assert.equal(f.switches.length, second ? 3 : 2);
+    assert.match(f.switches.at(-1)!.text, new RegExp("本轮断点 " + turn));
+  });
+}
+
+it("B2增量 在途无回执的更新不反向刷新，发送前仍核验来源", async t => {
+  const f = await fixture(t, target);
+  const send = f.client.switchAgentProvider;
+  let refreshes = 0, beforeGuard = -1;
+  f.client.switchAgentProvider = async (id, params, before, sync) => {
+    f.io.onRefresh = () => { refreshes++; };
+    await f.update();
+    beforeGuard = refreshes;
+    await before!();
+    sync!();
+    return send(id, params);
+  };
+  await f.turn();
+  await f.tick();
+  assert.equal(f.switches.length, 1);
+  assert.equal(beforeGuard, 0);
+  assert.ok(refreshes > beforeGuard);
+});
+
+for (const changed of [false, true]) {
+  it(`B2增量 F3 只读断点是否变化=${changed}`, async t => {
+    const { f, after } = await registeredSub(t);
+    f.drop(232_334); await after("initial"); await f.tick();
+    for (let hop = 1; hop <= (changed ? 6 : 2); hop++) {
+      const id = "hop-" + hop;
+      f.arrive(id);
+      f.add({ type: "tool_call", callId: id, name: "read", status: "completed", error: null,
+        detail: { type: "read", filePath: "/repo/a.ts" } }, id);
+      f.add({ type: "assistant_message", text: `本轮断点：已核验至 ${changed ? hop : 1}，下一步继续验证。` }, id);
+      f.drop(238_000 + 100 * hop);
+      await after(id);
+      if (f.timers.size) await f.tick();
+    }
+    assert.equal(f.switches.length, changed ? 7 : 2);
+    assert.equal(f.created.length + f.sent.length, 0);
+  });
+}
+
+it("接力正常结束经 agent.turn.after 续接断点，预警后工具成功，无需拒绝或取消", async t => {
+  const { f, after } = await registeredSub(t);
+  f.drop(232_334);
+  await after("initial");
+  await f.tick();
+  f.arrive();
+  f.snap.activeTurn = { turnId: "resume" };
+  f.drop(38_357); // 请求 1
+  f.advance(120_000);
+  await f.tick();
+  assert.equal(f.notices.at(-1)?.status, "unconfirmed");
+  f.advance(13 * 60_000);
+  f.drop(231_700); // 请求 31，仅预警
+  assert.equal(await f.update(), false);
+  f.add({ type: "notification", level: "warning", message: "上下文预警" }, "resume");
+  f.add({ type: "todo", items: [{ text: "回归验证", completed: false }] }, "resume");
+  f.add({ type: "tool_call", callId: "retry", name: "edit", status: "failed", error: "oldString not found",
+    detail: { type: "edit", filePath: "/repo/a.ts" } }, "resume");
+  progress(f, "resume", 72);
+  assert.equal(f.switches.length, 1);
+  f.drop(238_102); // 请求 35，正常 end_turn
+  f.snap.activeTurn = null;
+  await after("resume");
+  assert.deepEqual(f.notices.map(n => n.status), ["unconfirmed", "completed"]);
+  assert.equal((await f.state()).pendingInPlaceSwitch?.preCompactTokens, 238_102);
+  await f.tick();
+  assert.equal(f.switches.length, 2);
+  assert.match(f.switches[1].text, /本轮断点 resume/);
+});
+
+it("接力连续多棒可反向切回，同轮并发和重启后旧回执不重复派发", async t => {
+  const f = await resumeSub(t);
+  for (const [turnId, used] of [["resume", 238_102], ["third", 230_000]] as const) {
+    progress(f, turnId);
+    f.drop(used);
+    await Promise.all([f.turn(turnId), f.turn(turnId), f.update()]);
+    assert.equal((await f.state()).pendingInPlaceSwitch?.sourceTurnId, turnId);
+    await f.turn("initial"); // 更早一棒的重复事件不能使已准备的切换失效
+    await f.tick();
+    await f.reload();
+    await f.turn(turnId);
+    f.arrive(turnId === "resume" ? "third" : "last");
+  }
+  f.drop();
+  await f.turn("last");
+  await f.reload();
+  await Promise.all(["initial", "resume", "third", "last"].map(id => f.turn(id)));
+  assert.deepEqual(f.switches.map(s => s.provider), [BETTER, "antigravity", BETTER]);
+  assert.equal(new Set(f.switches.map(s => s.messageId)).size, 3);
+  assert.match(f.switches[2].text, /本轮断点 third/);
+  assert.equal(f.timers.size + f.created.length + f.sent.length + f.archived.length, 0);
+});
+
+for (const wake of ["update", "timer", "restart", "stale-source"]) {
+  it(`接力句柄迟于 completed，${wake} 对账后复核一次`, async t => {
+    const f = await resumeSub(t, wake !== "timer");
+    f.snap.persistence = { sessionId: "session-old" };
+    progress(f);
+    f.drop(238_102);
+    await f.turn("resume");
+    assert.equal((await f.state()).pendingInPlaceSwitch?.firstOutcome?.turnId, "resume");
+    f.snap.persistence = { sessionId: "session-new" };
+    if (wake === "stale-source") await f.turn("initial");
+    if (wake === "restart") await f.reload();
+    else if (wake === "timer") await f.tick();
+    else await Promise.all([f.update(), f.update()]);
+    assert.equal((await f.state()).pendingInPlaceSwitch?.sourceTurnId, "resume");
+    await f.tick();
+    await f.reload();
+    assert.equal(f.switches.length, 2);
+  });
+}
+
+it("接力无项目主会话沿用 main 门槛与自动策略，快照缺失时由隔离客户端核实", async t => {
+  const f = await fixture(t, { mainHandoffTriggerMode: "auto" });
+  f.event.agent.provider = f.snap.provider = "codex";
+  f.snap.model = "gpt-6.3-astra";
+  f.snap.currentModeId = "auto-review";
+  f.snap.labels = { "paseo.session-role": "main" };
+  f.event.agent.parentAgentId = "parent";
+  await f.turn();
+  await f.tick();
+  f.arrive();
+  f.io.failRefresh = true;
+  f.deps.fetchSwitchAgent = async id => ({ ...f.snap, id });
+  progress(f);
+  f.drop(250_000);
+  await f.turn("resume");
+  assert.equal((await f.state()).pendingInPlaceSwitch?.role, "main");
+  await f.tick();
+  assert.equal(f.switches[1].provider, "codex");
+});
+
+for (const reason of ["low", "stale", "old-snapshot", "missing", "no-tools", "delivered", "failed", "canceled", "user", "next",
+  "queue", "active", "permission", "strategy", "role", "new-session-id", "stale-again"]) {
+  it(`接力首轮禁止误续接：${reason}`, async t => {
+    const f = await resumeSub(t, true);
+    f.drop(reason === "low" ? 229_999 : reason === "stale" ? 232_334 : 238_102);
+    if (reason !== "delivered") progress(f, "resume", reason === "no-tools" ? 0 : 1);
+    else {
+      f.add({ type: "tool_call", name: "plan", status: "completed", callId: "done", error: null }, "resume");
+      f.add({ type: "assistant_message", text: "所有任务已完成，最终报告已落盘。" }, "resume");
+    }
+    if (reason === "old-snapshot") f.snap.updatedAt = new Date(f.deps.now!().getTime() - 60_000).toISOString();
+    if (reason === "missing") f.snap.lastUsage = null;
+    if (reason === "failed") f.event.outcome = { kind: "failed", error: { message: "failed" } };
+    if (reason === "canceled") f.event.outcome = { kind: "canceled", reason: "interrupted" };
+    if (reason === "user") f.add({ type: "user_message", text: "暂停" }, "next");
+    if (reason === "next") f.add({ type: "assistant_message", text: "另一轮" }, "next");
+    if (reason === "queue") f.io.queue.items.push({ id: "queued" });
+    if (reason === "active") f.snap.activeTurn = { turnId: "next" };
+    if (reason === "permission") f.snap.pendingPermissions = [{ id: "permission" }];
+    if (reason === "strategy") f.settings.subHandoffStrategy = "new-session";
+    if (reason === "role") f.snap.labels = { "paseo.session-role": "main" };
+    let reads = 0;
+    f.io.onRefresh = () => {
+      if (++reads !== 2) return;
+      if (reason === "new-session-id") f.snap.persistence = { sessionId: "other" };
+      if (reason === "stale-again") f.drop(232_334);
+    };
+    await f.turn("resume");
+    await f.turn("resume");
+    if (f.timers.size) await f.tick();
+    await f.reload();
+    assert.equal(f.switches.length, 1);
+    assert.equal(f.created.length + f.archived.length + f.sent.length, 0);
+  });
+}
+
 it("原生切换超时后仅由更新唤醒迟到句柄，重载和 refresh 嵌套更新不重入", async t => {
   const f = await fixture(t, target);
   await f.turn();
@@ -854,3 +1195,298 @@ it("预检拒绝同族提权、非法模式、能力查询失败和源 session �
     assert.equal((await f.state()).handoffDone, false);
   }
 });
+
+for (const scenario of ["slow", "held", "rejected", "forged", "permission", "dispatching", "wrong-host", "duplicate", "legacy", "failed", "canceled", "early"]) {
+  it(`P0 注册入口只核原消息 ${scenario}`, async t => {
+    const { f, after } = await registeredSub(t);
+    f.drop(232_334);
+    if (["rejected", "forged"].includes(scenario)) f.client.switchAgentProvider = async (_, options) => {
+      f.switches.push(options);
+      const error = new Error("AgentTurnStartRejectedError: close timeout");
+      if (scenario === "rejected") error.name = "AgentProviderSwitchError";
+      throw error;
+    };
+    await after("initial"); await f.tick();
+    const { messageId, provider } = f.switches[0];
+    const read = async () => (await f.state()).pendingInPlaceSwitch;
+    if (scenario === "legacy") {
+      await f.deps.store.updateAgentState("source", state => {
+        delete state.pendingInPlaceSwitch!.recovery;
+        return state;
+      });
+      f.arrive(); progress(f); f.drop(239_000); await after("resume");
+      assert.equal(f.timers.size, 0);
+      assert.equal(await read(), undefined);
+    } else if (scenario === "failed" || scenario === "canceled") {
+      f.arrive();
+      f.event.outcome = scenario === "failed" ? { kind: "failed", error: { message: "test" } } :
+        { kind: "canceled", reason: "interrupted" };
+      await after("resume"); await f.reload();
+      assert.equal((await f.state()).lastSwitchReceipt?.status, scenario);
+    } else if (scenario === "early") {
+      await after("unrelated", provider); await after("resume", provider);
+      await f.reload(); f.arrive(); f.drop(); await f.update();
+      assert.equal((await f.state()).lastSwitchReceipt?.turnId, "resume");
+    } else {
+      if (scenario === "held" || scenario === "dispatching") {
+        f.io.queue.held = scenario === "held";
+        f.io.queue.items.push({ id: messageId, ...{ state: scenario === "held" ? "queued" : "dispatching",
+          held: f.io.queue.held, providerSwitch: { provider } } });
+      }
+      if (scenario === "permission") f.io.noQueue = true;
+      if (scenario === "wrong-host" || scenario === "duplicate") {
+        if (scenario === "wrong-host") f.io.serverId = "another";
+        f.arrive();
+        if (scenario === "duplicate") f.add({ type: "user_message", text: "repeat", clientMessageId: messageId }, "again");
+        await after("resume");
+        if (scenario === "wrong-host") {
+          assert.equal(f.notices.length, 0, "不能把来源摘要路径写到别的宿主");
+          f.io.serverId = "host";
+        }
+      }
+      f.advance(130_000);
+      await f.reload(); await f.reload(); await f.update();
+      const recovery = (await read())?.recovery;
+      assert.equal(recovery?.serverId, "host");
+      assert.equal(recovery?.sourceAgentId, "source");
+      assert.equal(recovery?.status, scenario === "held" ? "paused" : scenario === "rejected" ? "rpc_rejected" :
+        scenario === "dispatching" ? "dispatching" : ["wrong-host", "duplicate"].includes(scenario) ? "conflict" : "unknown");
+      assert.equal(f.notices.length, 1);
+      assert.match(f.notices[0].reason, /人工/);
+      if (scenario === "slow" || scenario === "held") {
+        f.io.queue = { held: false, items: [] };
+        f.arrive(); f.snap.activeTurn = { turnId: "resume" };
+        await f.update(); await f.reload();
+        assert.equal((await read())?.recovery?.status, "running");
+        assert.equal(f.notices.filter(n => /已实收/.test(n.reason)).length, 1);
+        f.snap.activeTurn = null; f.drop();
+        await Promise.all([f.turn("resume"), f.turn("resume")]); await f.reload();
+        assert.equal((await f.state()).lastSwitchReceipt?.status, "completed");
+        assert.equal(f.notices.at(-1)?.status, "completed");
+      }
+    }
+    assert.deepEqual([f.io.withdrawals, f.switches.length, f.io.deliveries.length, f.created.length, f.archived.length], [0, 1, 0, 0, 0]);
+  });
+}
+
+for (const scenario of ["lost-create", "lost-send", "intervene", "pending", "parent", "parent-lost", "existing", "no-host"]) {
+  it(`P0 仅 RPC 前可降级且至多一次 ${scenario}`, async t => {
+    const { f, after } = await registeredSub(t);
+    f.drop(232_334);
+    const create = f.paseo.agents.create;
+    f.paseo.workspaces.ref = workspace => ({ agents: { create: async options => {
+      assert.equal(workspace, "project");
+      assert.equal(options.parent, "parent");
+      assert.ok(options.idempotencyKey);
+      const result = await create({ ...options, cwd: f.snap.cwd });
+      if (scenario === "lost-create") throw new Error("lost");
+      if (scenario === "intervene") f.add({ type: "user_message", text: "new" }, "other");
+      if (scenario === "pending") f.snap.pendingPermissions = new Map([["p", true]]);
+      return result;
+    } } });
+    if (scenario === "no-host") f.io.serverId = "";
+    if (scenario === "existing") await f.deps.store.updateAgentState("source", p =>
+      ({ ...p, handoffTargetAgentId: "existing" }));
+    f.io.failSend = scenario === "lost-send";
+    if (scenario === "parent-lost") f.io.onSend = () => {
+      if (f.io.deliveries.at(-1)?.id === "parent") throw new Error("lost notification");
+      return undefined;
+    };
+    f.client.connect = async () => { throw new Error("offline"); };
+    await Promise.all([after("initial"), after("initial")]);
+    if (f.timers.size) await f.tick();
+    await f.reload(); await f.turn(); await f.reload();
+    const deliveries = f.io.deliveries;
+    assert.deepEqual([f.created.length, f.switches.length, f.io.withdrawals, f.archived.length],
+      [["existing", "no-host"].includes(scenario) ? 0 : 1, 0, 0, 0]);
+    assert.deepEqual(deliveries.map(d => d.id), scenario.startsWith("parent") ? ["successor", "parent"] :
+      scenario === "lost-send" ? ["successor"] : []);
+    if (scenario.startsWith("parent")) {
+      assert.equal((await f.state()).nativeFallback?.parentNotice, scenario === "parent" ? "notified" : "unknown");
+      assert.equal(f.notices.filter(n => /人工/.test(n.reason)).length, scenario === "parent" ? 0 : 1);
+      assert.match(deliveries[1].text, /initial/);
+      assert.match(deliveries[1].text, /successor/);
+      assert.match(deliveries[1].text, /未.*订阅/);
+      assert.equal((await f.state()).nativeFallback?.phase, "sent");
+    } else {
+      assert.equal(f.notices.filter(n => /人工/.test(n.reason)).length, 1);
+      if (scenario === "existing") assert.equal((await f.state()).handoffTargetAgentId, "existing");
+    }
+  });
+}
+
+for (const [name, reply, count] of [
+  ["现场", "已触达子 Agent **230K 上下文门禁**（当前 235K），按规则已完成本轮基线核验、隔离初始化与全部 4 项最小反例 RED 留证，并落盘续接快照后停手回报，待自动/手动接力继续修复（未宣称完成或冻结）。\n### 已完成\n4/4 FAIL\n### 续接断点与下一步\n接力直接从断点推进，修改两模块，同断言跑 GREEN 和回归，生成补丁与报告。", 1],
+  ["否定结案", "已完成全部样例检查，但任务并未完结，等待下一棒从断点接手。", 1],
+  ["阶段", "已完成所有数据整理，整体任务还没做完。下一棒从断点继续验证。", 1],
+  ["无剩余", "已完成全部事项，没有未完成的任务，无需继续。", 0],
+  ["行内引用", "此前写过「尚未完成，需要接力」。目前所有工作已完成。", 0],
+  ["无需授权", "已完成全部基线，实施未完成，无需等待用户授权，下一棒继续处理。", 1],
+  ["交接待续", "已完成全部基线，主任务待续，留给下一棒。", 1],
+  ["真完结", "所有任务已完成，最终报告已落盘。无需接力。", 0],
+  ["历史", "> 上一轮尚未完成，请接力继续。\n最终报告已落盘，全部任务已完成。", 0],
+  ["历史代码", "历史记录如下\n~~~text\n任务未完成，需要接力\n~~~\n全部工作已完成。", 0],
+  ["建议接力", "最终报告已落盘。如有需要，建议下一棒继续观察。", 0],
+  ["建议", "全部任务已完成。建议下一步继续观察。", 0],
+  ["授权", "已完成全部调查，剩余工作未完成，需等待用户授权后再继续。", 0],
+  ["停止", "按用户要求停止，任务未完成。", 0],
+  ["已有接力", "已完成全部反例，任务未完成，已有接力者在执行。", 0],
+] as const) {
+  it(`P0-FALSE-DONE 无项目父链 ${name}`, async t => {
+    const { f, after } = await registeredSub(t);
+    f.snap.workspaceId = f.event.agent.workspaceId = null;
+    f.entries[1].item = { type: "user_message", text: "继续核实", sourceAgentId: "parent" } as TimelineEntryLike["item"];
+    f.add({ type: "assistant_message", text: reply }, "initial");
+    f.drop(238_809);
+    if (name === "已有接力") await f.deps.store.updateAgentState("source", s =>
+      ({ ...s, handoffDone: true, handoffTargetAgentId: "existing" }));
+    await after("initial"); await after("initial");
+    if (f.timers.size) await f.tick();
+    await f.reload(); await f.turn();
+    assert.deepEqual([f.switches.length, f.created.length, f.io.deliveries.length, f.archived.length], [count, 0, 0, 0]);
+    if (count) assert.equal(f.switches[0].messageId, "context-handoff-resume:source:initial");
+  });
+}
+
+for (const scenario of ["foreign-client", "conflicting-outcomes", "prior-fallback", "late-owner", "dirty-checkpoint",
+  "busy-parent", "restart", "origin-approval", "no-address"]) {
+  it(`P0 复核边界 ${scenario}`, async t => {
+    const { f, after } = await registeredSub(t);
+    f.drop(238_809);
+    if (scenario === "no-address") f.io.serverId = "";
+    if (scenario === "foreign-client") Object.assign(f.client, { serverId: () => "different" });
+    if (scenario === "prior-fallback") f.snap.labels = { "context-handoff.native-fallback": "prior" };
+    if (!["foreign-client", "conflicting-outcomes", "no-address"].includes(scenario)) {
+      f.client.connect = async () => { throw new Error("offline"); };
+    }
+    if (scenario === "origin-approval") f.snap.pendingPermissions = { request: {} };
+    const ref = f.paseo.agents.ref;
+    f.paseo.agents.ref = id => {
+      const session = ref(id);
+      if (scenario === "busy-parent" && id === "parent") session.queue = { list: async () => ({ held: true, items: [] }) };
+      return session;
+    };
+    f.paseo.workspaces.ref = () => ({ agents: { create: opts => f.paseo.agents.create({ ...opts, cwd: f.snap.cwd }) } });
+    const update = f.deps.store.updateAgentState.bind(f.deps.store);
+    let injected = false;
+    f.deps.store.updateAgentState = async (id, fn) => {
+      const state = await update(id, fn);
+      if (state.nativeFallback?.phase === "sending" && !injected) {
+        injected = true;
+        if (scenario === "late-owner") f.snap.parentAgentId = "different";
+        if (scenario === "dirty-checkpoint") await writeFile(state.handoffFilePath!, "changed");
+        if (scenario === "restart") f.deps.scheduler!.dispose();
+      }
+      return state;
+    };
+    await after("initial");
+    if (f.timers.size) await f.tick();
+    if (scenario === "conflicting-outcomes") {
+      const provider = f.switches[0].provider;
+      await after("resume", provider);
+      f.event.outcome = { kind: "canceled", reason: "interrupted" }; await after("resume", provider);
+      f.arrive(); await f.reload();
+      assert.equal((await f.state()).pendingInPlaceSwitch?.recovery?.status, "conflict");
+    }
+    await f.reload(); await f.reload();
+    const created = ["late-owner", "dirty-checkpoint", "restart"].includes(scenario);
+    assert.deepEqual([f.switches.length, f.created.length, f.io.deliveries.length, f.io.withdrawals, f.archived.length],
+      [scenario === "conflicting-outcomes" ? 1 : 0, created ? 1 : 0, 0, 0, 0]);
+    if (created) {
+      assert.equal((await f.state()).nativeFallback?.phase, "blocked");
+      assert.equal(f.notices.filter(n => /人工/.test(n.reason)).length, 1);
+    }
+  });
+}
+
+it("P0 切换 RPC 跨过截止时间，慢关闭迟到入队暂停，不重发", async t => {
+  const { f, after } = await registeredSub(t);
+  let called!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { called = resolve; });
+  const closing = new Promise<void>(resolve => { release = resolve; });
+  f.client.switchAgentProvider = async (_, opts) => {
+    f.switches.push(opts);
+    called();
+    await closing;
+    return { deliveryStatus: "queued" };
+  };
+  f.drop(238_809);
+  await after("initial");
+  const rpc = f.tick();
+  await entered;
+  f.advance(130_000);
+  await f.tick();
+  const atDeadline = (await f.state()).pendingInPlaceSwitch;
+  release();
+  await rpc;
+  f.io.queue.held = true;
+  f.io.queue.items.push({ id: f.switches[0].messageId });
+  await f.update(); await f.reload();
+  assert.equal(atDeadline?.recovery?.status, "unknown");
+  assert.equal((await f.state()).pendingInPlaceSwitch?.recovery?.status, "paused");
+  assert.deepEqual([f.notices.length, f.switches.length, f.created.length, f.io.withdrawals, f.io.deliveries.length], [1, 1, 0, 0, 0]);
+});
+
+for (const mode of ["终态", "失败", "多段授权", "建议未完", "无未完成项", "父队列异常", "既有后继", "无项目降级"]) {
+  it(`恢复 B2 注册入口 ${mode}`, async t => {
+    const { f, after } = await registeredSub(t);
+    f.drop(238_809);
+    const ref = f.paseo.agents.ref;
+    const receipt = mode === "终态" || mode === "失败";
+    let unavailable = false;
+    let queried = 0;
+    f.paseo.agents.ref = id => {
+      const r = ref(id);
+      if (mode === "无项目降级") {
+        r.current = () => null;
+        r.refresh = async () => null;
+      }
+      if ((id === "source" && unavailable) || (id === "parent" && mode === "父队列异常")) {
+        r.queue = { list: async () => { queried++; throw new Error("offline"); } };
+      }
+      return r;
+    };
+    if (mode === "无项目降级" || mode === "父队列异常") {
+      f.paseo.providers = { listAvailable: async () => ({ providers: [{ provider: "antigravity", available: true }] }) };
+      f.client.fetchAgent = async id => {
+        queried++;
+        const live = ref(id).current();
+        return live ? { agent: { ...live } } : null;
+      };
+      f.paseo.workspaces.ref = () => ({ agents: { create: opts => f.paseo.agents.create({ ...opts, cwd: f.snap.cwd }) } });
+    }
+    if (mode === "既有后继") await f.deps.store.updateAgentState("source", s => ({
+      ...s, handoffTargetAgentId: "other", handoffFilePath: "before", lastInPlaceHandoffTurnId: "old",
+    }));
+    f.add({ type: "tool_call", name: "agent_message", status: "completed", detail: { from: "parent" } }, "initial");
+    if (mode === "多段授权") {
+      f.add({ type: "assistant_message", text: "等待用户授权才能写入。" }, "initial");
+      f.add({ type: "tool_call", name: "note", status: "completed", detail: { type: "note" } }, "initial");
+      f.add({ type: "assistant_message", text: "进度已记录，当前停手。" }, "initial");
+    }
+    if (mode === "建议未完") f.add({ type: "assistant_message", text: "已完成全部反例。建议先改入口，修复尚未完成。" }, "initial");
+    if (mode === "无未完成项") f.add({ type: "assistant_message", text: "全部工作已完成，无未完成项。" }, "initial");
+    await after("initial");
+    if (f.timers.size) await f.tick();
+    if (receipt) {
+      f.arrive(); unavailable = true;
+      if (mode === "失败") f.event.outcome = { kind: "failed", error: { message: "failed" } };
+      await after("resume");
+    }
+    await f.reload();
+    const state = await f.state();
+    if (receipt || mode === "父队列异常" || mode === "无项目降级") assert.ok(queried);
+    if (receipt) assert.equal(state.lastSwitchReceipt?.status, mode === "失败" ? "failed" : "completed");
+    if (mode === "父队列异常") assert.equal(state.nativeFallback, undefined);
+    if (mode === "既有后继") assert.deepEqual([state.handoffFilePath, state.lastInPlaceHandoffTurnId], ["before", "old"]);
+    if (mode === "无项目降级") {
+      assert.equal(state.nativeFallback?.phase, "sent");
+      assert.equal(state.nativeFallback?.parentNotice, "notified");
+      await after("initial");
+      if (f.timers.size) await f.tick();
+    }
+    assert.deepEqual([f.switches.length, f.created.length, f.io.deliveries.map(d => d.id), f.io.withdrawals, f.archived.length],
+      [receipt || mode === "建议未完" ? 1 : 0, mode === "无项目降级" ? 1 : 0,
+        mode === "无项目降级" ? ["successor", "parent"] : [], 0, 0]);
+  });
+}

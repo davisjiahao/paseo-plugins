@@ -135,6 +135,7 @@ export interface SwitchAgentProviderOutcome {
 }
 
 export interface LocalSwitchClientLike {
+  serverId?(): string | undefined;
   listAgentQueue?(agentId: string): Promise<{ held: boolean; items: readonly unknown[] }>;
   fetchAgent?(agentId: string): Promise<{ agent: AgentSnapshotLike } | null>;
   queued?(agentId: string, messageId: string): Promise<boolean>;
@@ -638,6 +639,7 @@ export function defaultCreateSwitchClient(
       });
       await client.connect();
     },
+    serverId: () => requireClient().getLastServerInfoMessage()?.serverId,
     fetchAgent: id => requireClient().fetchAgent(id),
     listAgentQueue: id => requireClient().listAgentQueue(id),
     queued: async (id, messageId) => {
@@ -750,6 +752,7 @@ export class ModelRouter {
     agentId: string,
     params: InPlaceSwitchAgentProviderParams,
     context: {
+      serverId?: string;
       fromProvider: string;
       sourceTurnId: string;
       canDispatch: () => Promise<boolean>;
@@ -768,8 +771,11 @@ export class ModelRouter {
       const outcome = await this.runLocalSwitch(
         agentId,
         params,
-        async () => {
+        async client => {
           connected = true;
+          if (context.serverId && client.serverId && client.serverId() !== context.serverId) {
+            throw new Error("本地切换连接与来源宿主不一致");
+          }
           if (this.hasPendingRoute(agentId) || !(await context.canDispatch()) || this.disposed) {
             throw new Error("源会话已变化，取消切换");
           }
@@ -801,6 +807,10 @@ export class ModelRouter {
       // 队列为空、探测失败或错误字符串均不能证明请求未被接受；仅明确未发送 RPC 的阶段可返回 confirmed_failure。
       if ((connected && !ready) || finalCheckRejected) {
         return { ok: false, kind: "confirmed_failure", code: "source_changed", error: safeErrorText(err) };
+      }
+      // 公开客户端将 accepted=false 转为具名错误。仅作诊断，不能证明队列拒启或原请求失效。
+      if (ready && err instanceof Error && err.name === "AgentProviderSwitchError") {
+        return { ok: false, kind: "uncertain", code: "switch_rpc_rejected", error: safeErrorText(err) };
       }
       return ready || this.disposed
         ? { ok: false, kind: "uncertain", code: "switch_uncertain", error: safeErrorText(err) }
@@ -882,7 +892,9 @@ export class ModelRouter {
       }
       return await run(client);
     } catch (err) {
-      throw new Error(safeErrorText(err, loadedCredential));
+      const sanitized = new Error(safeErrorText(err, loadedCredential));
+      if (err instanceof Error && err.name === "AgentProviderSwitchError") sanitized.name = err.name;
+      throw sanitized;
     } finally {
       this.activeClients.delete(client);
       await client.close().catch(() => undefined);
@@ -892,7 +904,7 @@ export class ModelRouter {
   private async runLocalSwitch(
     agentId: string,
     params: InPlaceSwitchAgentProviderParams | { checkMessage: string },
-    beforeDispatch?: () => Promise<void>,
+    beforeDispatch?: (client: LocalSwitchClientLike) => Promise<void>,
     beforeSend?: () => Promise<void>,
     assertBeforeSendSync?: () => void,
   ): Promise<SwitchAgentProviderOutcome> {
@@ -902,7 +914,7 @@ export class ModelRouter {
         if (queued === undefined) throw new Error("宿主未提供队列核验");
         return queued ? { deliveryStatus: "queued" } : {};
       }
-      if (beforeDispatch) await beforeDispatch();
+      if (beforeDispatch) await beforeDispatch(client);
       else {
         // 连接建立期间可能已有阈值交接占位或原生切换，最后一次复核后才允许投递。
         const state = await this.deps.store.getAgentState(agentId);

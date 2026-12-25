@@ -110,6 +110,7 @@ function createMockPaseo(options: {
           get pendingPermissions() {
             return entry.pendingPermissions;
           },
+          address: { serverId: "synthetic-b2", agentId: id },
           current: () => entry.snapshot,
           refresh: async () => ({ agent: entry.snapshot }),
           timeline: {
