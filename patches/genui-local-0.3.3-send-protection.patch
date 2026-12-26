@@ -1,0 +1,1757 @@
+diff --git a/genui-local/client/components/feedback.tsx b/genui-local/client/components/feedback.tsx
+--- a/genui-local/client/components/feedback.tsx
++++ b/genui-local/client/components/feedback.tsx
+@@ -1,9 +1,9 @@
+ // Comments, inline edits and "Other…" boxes. None of them sends anything: each
+ // writes one entry into the chat's reply queue, which the next Send carries.
+ import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
+-import React, { useState } from "react";
++import React, { useRef, useState } from "react";
+ import { Pressable, StyleSheet, Text, View } from "react-native";
+ import { commentText, editText } from "../../shared/logic/reply";
+ import { optionalText, type Props } from "../../shared/logic/values";
+ import { usePersistedState, useUiRuntime } from "../runtime";
+
+@@ -239,14 +239,26 @@
+   const { theme, run, setQueued, queued: queuedText, answer, superseded } = useUiRuntime();
+   const label = optionalText(props.label) ?? "Other…";
+   const placeholder = optionalText(props.placeholder) ?? "Tell the agent something else";
+   const [open, setOpen] = useState(false);
+   const [draft, setDraft] = useState("");
++  const draftVersionRef = useRef(0);
++  const sessionStartVersionRef = useRef(0);
++  const confirmedVersionRef = useRef<number | null>(null);
++  const inFlightSendsRef = useRef(0);
++  const sessionRef = useRef(0);
+   const id = `other:${label}`;
+   const queued = queuedText(id);
++  // 仅当本次发送仍在途、本次打开后有实际新输入未确认，或已有成功版本且草稿又变更时保留编辑框；被拦/失败的尝试绝不覆盖基准
++  const hasUnsentEdit =
++    open &&
++    (inFlightSendsRef.current > 0 ||
++      draftVersionRef.current !== sessionStartVersionRef.current ||
++      (confirmedVersionRef.current !== null &&
++        draftVersionRef.current !== confirmedVersionRef.current));
+
+-  if (answer || superseded) return null;
++  if (superseded || (answer && !hasUnsentEdit)) return null;
+
+   // Open or queued, the box takes the whole line of its button group.
+   if (queued !== null && !open) {
+     return (
+       <View style={{ width: "100%", flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
+@@ -255,10 +267,14 @@
+         </View>
+         <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{queued}</Text>
+         <QuietAction
+           label="Edit"
+           onPress={() => {
++            sessionRef.current += 1;
++            confirmedVersionRef.current = null;
++            inFlightSendsRef.current = 0;
++            sessionStartVersionRef.current = draftVersionRef.current;
+             setDraft(queued);
+             setOpen(true);
+           }}
+         />
+         <QuietAction label="Remove" onPress={() => setQueued(id, null)} />
+@@ -268,11 +284,14 @@
+
+   if (!open) {
+     return (
+       <Pressable
+         accessibilityRole="button"
+-        onPress={() => setOpen(true)}
++        onPress={() => {
++          sessionStartVersionRef.current = draftVersionRef.current;
++          setOpen(true);
++        }}
+         style={{
+           alignSelf: "flex-start",
+           paddingHorizontal: 12,
+           paddingVertical: 7,
+           borderRadius: 8,
+@@ -293,11 +312,14 @@
+         value={draft}
+         multiline
+         autoFocus
+         placeholder={placeholder}
+         placeholderTextColor={theme.colors.foregroundMuted}
+-        onChangeText={setDraft}
++        onChangeText={(next) => {
++          draftVersionRef.current += 1;
++          setDraft(next);
++        }}
+         style={{
+           borderRadius: 8,
+           borderWidth: StyleSheet.hairlineWidth,
+           borderColor: theme.colors.border,
+           backgroundColor: theme.colors.surface1,
+@@ -312,22 +334,57 @@
+         <SmallButton
+           label="Send"
+           primary
+           onPress={() => {
+             if (text === "") return;
+-            setQueued(id, null);
+-            setOpen(false);
+-            void run([{ kind: "action", type: "send", text }]);
++            const sentVersion = draftVersionRef.current;
++            const sentSession = sessionRef.current;
++            inFlightSendsRef.current += 1;
++            void run([{ kind: "action", type: "send", text }], { replaceQueuedId: id }).then(
++              (ok) => {
++                if (sessionRef.current !== sentSession) return;
++                inFlightSendsRef.current = Math.max(0, inFlightSendsRef.current - 1);
++                if (!ok) return;
++                // 仅在真正收到成功回执时记录确认版本，避免被锁拦或失败的尝试覆盖保护新草稿的基准
++                if (confirmedVersionRef.current === null || sentVersion > confirmedVersionRef.current) {
++                  confirmedVersionRef.current = sentVersion;
++                }
++                // 仅在本次提交版本未被后续键入覆盖时收起编辑框
++                if (draftVersionRef.current === sentVersion) {
++                  inFlightSendsRef.current = 0;
++                  sessionRef.current += 1;
++                  sessionStartVersionRef.current = draftVersionRef.current;
++                  setOpen(false);
++                }
++              },
++              () => {
++                if (sessionRef.current !== sentSession) return;
++                inFlightSendsRef.current = Math.max(0, inFlightSendsRef.current - 1);
++              },
++            );
+           }}
+         />
+         <SmallButton
+           label="Add to reply"
+           onPress={() => {
++            sessionRef.current += 1;
++            confirmedVersionRef.current = null;
++            inFlightSendsRef.current = 0;
++            sessionStartVersionRef.current = draftVersionRef.current;
+             setQueued(id, text === "" ? null : text);
+             setOpen(false);
+           }}
+         />
+-        <SmallButton label="Cancel" onPress={() => setOpen(false)} />
++        <SmallButton
++          label="Cancel"
++          onPress={() => {
++            sessionRef.current += 1;
++            confirmedVersionRef.current = null;
++            inFlightSendsRef.current = 0;
++            sessionStartVersionRef.current = draftVersionRef.current;
++            setOpen(false);
++          }}
++        />
+       </View>
+     </View>
+   );
+ }
+diff --git a/genui-local/client/components/inputs.tsx b/genui-local/client/components/inputs.tsx
+--- a/genui-local/client/components/inputs.tsx
++++ b/genui-local/client/components/inputs.tsx
+@@ -1053,27 +1053,52 @@
+ }
+
+ export function FollowUps({ props }: { props: Props }) {
+   const { theme, run } = useUiRuntime();
+   const prompts = followUpPrompts(props.prompts);
+-  const [selected, setSelected] = useState<readonly number[]>([]);
++  // 勾选索引与版本放入同一份不可变状态，保证延迟 updater 与并发回执纯函数扣除无竞态
++  const [selection, setSelection] = useState<{
++    readonly nextVersion: number;
++    readonly items: readonly { readonly idx: number; readonly version: number }[];
++  }>({ nextVersion: 0, items: [] });
+
+-  const validSelected = selected.filter((idx) => idx >= 0 && idx < prompts.length);
++  const validSelection = selection.items.filter(
++    (entry) => entry.idx >= 0 && entry.idx < prompts.length,
++  );
++  const validSelected = validSelection.map((entry) => entry.idx);
+   const hasSelection = validSelected.length > 0;
+
+   const toggleIndex = (idx: number) => {
+-    setSelected((prev) =>
+-      prev.includes(idx) ? prev.filter((item) => item !== idx) : [...prev, idx].sort((a, b) => a - b),
+-    );
++    setSelection((prev) => {
++      if (prev.items.some((entry) => entry.idx === idx)) {
++        return {
++          nextVersion: prev.nextVersion,
++          items: prev.items.filter((entry) => entry.idx !== idx),
++        };
++      }
++      const version = prev.nextVersion + 1;
++      return {
++        nextVersion: version,
++        items: [...prev.items, { idx, version }].sort((a, b) => a.idx - b.idx),
++      };
++    });
+   };
+
+   const sendSelected = async () => {
+-    if (validSelected.length === 0) return;
+-    const picked = validSelected.map((idx) => prompts[idx]!);
++    if (validSelection.length === 0) return;
++    const submitted = validSelection;
++    const picked = submitted.map((entry) => prompts[entry.idx]!);
+     const message = picked.length === 1 ? picked[0]! : picked.map((p, i) => `${i + 1}. ${p}`).join("\n");
+-    await run([{ kind: "action", type: "send", text: message }]);
+-    setSelected([]);
++    const ok = await run([{ kind: "action", type: "send", text: message }]);
++    if (ok) {
++      const submittedByIdx = new Map(submitted.map((entry) => [entry.idx, entry.version]));
++      // 成功仅扣除本次已提交且索引与版本仍完全一致的勾选
++      setSelection((prev) => ({
++        nextVersion: prev.nextVersion,
++        items: prev.items.filter((entry) => submittedByIdx.get(entry.idx) !== entry.version),
++      }));
++    }
+   };
+
+   return (
+     <View style={{ gap: 8 }}>
+       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+@@ -1140,11 +1165,11 @@
+               发送已选 ({validSelected.length})
+             </Text>
+           </Pressable>
+           <Pressable
+             accessibilityRole="button"
+-            onPress={() => setSelected([])}
++            onPress={() => setSelection((prev) => ({ nextVersion: prev.nextVersion, items: [] }))}
+             style={{
+               paddingHorizontal: 10,
+               paddingVertical: 6,
+               borderRadius: 8,
+               borderWidth: StyleSheet.hairlineWidth,
+diff --git a/genui-local/client/live-ui.tsx b/genui-local/client/live-ui.tsx
+--- a/genui-local/client/live-ui.tsx
++++ b/genui-local/client/live-ui.tsx
+@@ -28,11 +28,19 @@
+ import type { GenUiBlockData, GenUiRepairData, GenUiTextData } from "../shared/rpc";
+ import { useAudioLoader, useImageLoader, useLoadedData, useTextLoader, type FileScope } from "./loaders";
+ import { composeReply } from "../shared/logic/reply";
+ import { RenderNodes } from "./render";
+ import { notifyRepairSent, reportBlockHealth, useBlockSuperseded } from "./repair-store";
+-import { clearQueue, queueOf, setQueued as setQueuedFor, useReplyQueue } from "./reply-queue";
++import {
++  consumeQueueSnapshot,
++  endSend,
++  queueOf,
++  setQueued as setQueuedFor,
++  snapshotQueue,
++  tryBeginSend,
++  useReplyQueue,
++} from "./reply-queue";
+ import { UiRuntimeContext, type UiRuntime } from "./runtime";
+ import { WEB_TEXT_NON_SELECTABLE_STYLE, WEB_TEXT_SELECTABLE_STYLE } from "./selection";
+ import { canRenderWebIframe, mountSandboxedAppIframe, openWorkspaceFile, readStorage, writeStorage } from "./web";
+
+ function readStoredValues(storageKey: string): Record<string, Value> {
+@@ -46,10 +54,11 @@
+     return {};
+   }
+ }
+
+ const QUEUE_UNSUPPORTED_RE = /needs an agent sender|sourceAgentId|activeTurnBehavior/i;
++const SUPERSEDED_CARD_ERROR = "此旧版卡片已被后续修复版本替代，无法发送";
+
+ function RepairActionButton({
+   source,
+   diagnostics,
+   onRepair,
+@@ -201,10 +210,12 @@
+     writeStorage(stateKey, JSON.stringify(changed));
+   }, [stateKey, changed]);
+
+   const answerKey = `${stateKey}:answer`;
+   const [answer, setAnswer] = useState<string | null>(() => readStorage(answerKey));
++  const supersededRef = useRef(superseded);
++  supersededRef.current = superseded;
+
+   const setValue = useCallback(
+     (name: string, value: Value) => {
+       if (Object.hasOwn(initial, name)) {
+         setChanged((prev) => ({ ...prev, [name]: value }));
+@@ -221,34 +232,49 @@
+     (id: string, text: string | null) => setQueuedFor(queueAgent, `${queuePrefix}:${id}`, text),
+     [queueAgent, queuePrefix],
+   );
+
+   const runAction = useCallback(
+-    async (action: Action) => {
++    async (action: Action, replaceQueuedId?: string): Promise<boolean> => {
+       switch (action.type) {
+         case "set":
+           setValue(action.name, action.value);
+-          return;
++          return true;
+         case "queue": {
+           const id = `queue:${action.text}`;
+           const queued = queueOf(queueAgent).some((item) => item.id === `${queuePrefix}:${id}`);
+           setQueued(id, queued ? null : action.text);
+-          return;
++          return true;
+         }
+-        case "send":
+-          await send(composeReply(queueOf(queueAgent).map((item) => item.text), action.text));
+-          clearQueue(queueAgent);
++        case "send": {
++          // 真正投递前再次读取最新 ref，防止异步前置动作期间卡片被折叠或替代
++          if (supersededRef.current) {
++            toast.error(SUPERSEDED_CARD_ERROR);
++            return false;
++          }
++          const replaceQueuedKey =
++            replaceQueuedId === undefined ? null : `${queuePrefix}:${replaceQueuedId}`;
++          const snapshot = snapshotQueue(queueAgent);
++          const queuedTexts =
++            replaceQueuedKey === null
++              ? snapshot.map((item) => item.text)
++              : snapshot.filter((item) => item.id !== replaceQueuedKey).map((item) => item.text);
++          const composed = composeReply(queuedTexts, action.text);
++          if (composed === "") return false;
++          await send(composed);
++          consumeQueueSnapshot(queueAgent, snapshot);
+           setAnswer(action.text);
+           writeStorage(answerKey, action.text);
+-          return;
++          return true;
++        }
+         case "openUrl":
+           await openExternalUrl(action.url);
+-          return;
++          return true;
+         case "copy":
+           await copyText(action.text);
+           toast.show("Copied", { variant: "success" });
+-          return;
++          return true;
+       }
+     },
+     [answerKey, queueAgent, queuePrefix, send, setQueued, setValue, toast],
+   );
+
+@@ -268,15 +294,28 @@
+       agentId,
+       blockKey,
+       theme,
+       compact,
+       platform,
+-      async run(actions) {
++      async run(actions, options) {
++        const hasSend = actions.some((action) => action.type === "send");
++        if (hasSend && supersededRef.current) {
++          toast.error(SUPERSEDED_CARD_ERROR);
++          return false;
++        }
++        // 含 send 的组合动作必须在首个动作前同步抢锁，阻止并发触发前置 Copy/Queue 副作用或延迟补发
++        if (hasSend && !tryBeginSend(queueAgent)) return false;
+         try {
+-          for (const action of actions) await runAction(action);
++          for (const action of actions) {
++            if (!(await runAction(action, options?.replaceQueuedId))) return false;
++          }
++          return true;
+         } catch (cause) {
+           toast.error(cause instanceof Error ? cause.message : String(cause));
++          return false;
++        } finally {
++          if (hasSend) endSend(queueAgent);
+         }
+       },
+     }),
+     [
+       setValue,
+@@ -729,13 +768,19 @@
+     fenceIndex,
+     code,
+     enabled: language === "ui" && complete,
+   });
+   const superseded = supersededInfo !== null;
++  const supersededRef = useRef(superseded);
++  supersededRef.current = superseded;
+
+   const send = useCallback(
+     async (text: string) => {
++      // 子树折叠卸载后旧闭包仍可能恢复执行，必须读取仍挂载父层的最新替代状态
++      if (supersededRef.current) {
++        throw new Error(SUPERSEDED_CARD_ERROR);
++      }
+       await paseo.agents.ref(agentId).send(text);
+     },
+     [paseo, agentId],
+   );
+
+diff --git a/genui-local/client/queue-pill.tsx b/genui-local/client/queue-pill.tsx
+--- a/genui-local/client/queue-pill.tsx
++++ b/genui-local/client/queue-pill.tsx
+@@ -1,14 +1,25 @@
+ // A composer pill per chat whose reply queue has items: open it to review the
+ // queued parts, then send them or clear them.
+ import type { PluginClientContext } from "@getpaseo/plugin/client";
+ import type { PluginButtonContentProps, PluginButtonRegistration } from "@getpaseo/plugin/client";
+-import { Icon } from "@getpaseo/plugin/client/react-native";
++import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
+ import React from "react";
+ import { Pressable, StyleSheet, Text, View } from "react-native";
+ import { composeReply } from "../shared/logic/reply";
+-import { clearQueue, knownQueueAgents, queueOf, setQueued, subscribeQueues, useReplyQueue } from "./reply-queue";
++import {
++  clearQueue,
++  consumeQueueSnapshot,
++  endSend,
++  knownQueueAgents,
++  queueOf,
++  setQueued,
++  snapshotQueue,
++  subscribeQueues,
++  tryBeginSend,
++  useReplyQueue,
++} from "./reply-queue";
+
+ export function registerQueuePills(client: PluginClientContext): () => void {
+   const pills = new Map<string, PluginButtonRegistration>();
+   const pending = new Set<string>();
+
+@@ -71,10 +82,11 @@
+   theme,
+   close,
+   send,
+   ...context
+ }: PluginButtonContentProps & { send(text: string): Promise<void> }) {
++  const toast = useToast();
+   const agentId = context.context === "agent" ? context.agentId : null;
+   const queue = useReplyQueue(agentId);
+   if (agentId === null) return null;
+
+   return (
+@@ -89,14 +101,25 @@
+       ))}
+       <View style={{ flexDirection: "row", gap: 8, paddingTop: 4 }}>
+         <Pressable
+           accessibilityRole="button"
+           onPress={() => {
+-            const text = composeReply(queueOf(agentId).map((item) => item.text), null);
++            const snapshot = snapshotQueue(agentId);
++            const text = composeReply(snapshot.map((item) => item.text), null);
+             if (text === "") return;
+-            void send(text).then(() => clearQueue(agentId));
+-            close();
++            if (!tryBeginSend(agentId)) return;
++            void (async () => {
++              try {
++                await send(text);
++                consumeQueueSnapshot(agentId, snapshot);
++                close();
++              } catch (cause) {
++                toast.error(cause instanceof Error ? cause.message : String(cause));
++              } finally {
++                endSend(agentId);
++              }
++            })();
+           }}
+           style={{ paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, backgroundColor: theme.colors.accent }}
+         >
+           <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>Send now</Text>
+         </Pressable>
+diff --git a/genui-local/client/reply-queue.ts b/genui-local/client/reply-queue.ts
+--- a/genui-local/client/reply-queue.ts
++++ b/genui-local/client/reply-queue.ts
+@@ -7,26 +7,51 @@
+   /** Stable per source (a button, an item's comment), so a source replaces its own entry. */
+   readonly id: string;
+   readonly text: string;
+ }
+
++export interface QueueSnapshotItem {
++  readonly id: string;
++  readonly text: string;
++  readonly revision: number;
++}
++
+ const EMPTY: readonly QueuedReply[] = [];
+ const queues = new Map<string, readonly QueuedReply[]>();
+ const listeners = new Set<() => void>();
++const itemRevisions = new WeakMap<QueuedReply, number>();
++const inFlightAgents = new Set<string>();
++let nextRevision = 0;
+
++function trackItem(item: QueuedReply): QueuedReply {
++  itemRevisions.set(item, ++nextRevision);
++  return item;
++}
++
++function getRevision(item: QueuedReply): number {
++  let revision = itemRevisions.get(item);
++  if (revision === undefined) {
++    revision = ++nextRevision;
++    itemRevisions.set(item, revision);
++  }
++  return revision;
++}
++
+ const storageKey = (agentId: string) => `genui:queue:${agentId}`;
+
+ export function queueOf(agentId: string): readonly QueuedReply[] {
+   const cached = queues.get(agentId);
+   if (cached !== undefined) return cached;
+   let stored: readonly QueuedReply[] = EMPTY;
+   try {
+     const parsed: unknown = JSON.parse(readStorage(storageKey(agentId)) ?? "[]");
+     if (Array.isArray(parsed)) {
+-      stored = parsed.filter(
+-        (item): item is QueuedReply => typeof item?.id === "string" && typeof item?.text === "string",
+-      );
++      stored = parsed
++        .filter(
++          (item): item is QueuedReply => typeof item?.id === "string" && typeof item?.text === "string",
++        )
++        .map((item) => trackItem({ id: item.id, text: item.text }));
+     }
+   } catch {
+     // A corrupt entry starts an empty queue.
+   }
+   queues.set(agentId, stored);
+@@ -58,14 +83,50 @@
+   if (text === null) {
+     if (index !== -1) write(agentId, without);
+     return;
+   }
+   const next = [...without];
+-  next.splice(index === -1 ? next.length : index, 0, { id, text });
++  next.splice(index === -1 ? next.length : index, 0, trackItem({ id, text }));
+   write(agentId, next);
+ }
+
++/** Captures the current queue with monotonic per-item revisions for safe post-ACK consumption. */
++export function snapshotQueue(agentId: string): readonly QueueSnapshotItem[] {
++  return queueOf(agentId).map((item) => ({
++    id: item.id,
++    text: item.text,
++    revision: getRevision(item),
++  }));
++}
++
++/** Removes only queued items that still match the exact snapshot revision and text. */
++export function consumeQueueSnapshot(agentId: string, snapshot: readonly QueueSnapshotItem[]): void {
++  if (snapshot.length === 0) return;
++  const current = queueOf(agentId);
++  if (current.length === 0) return;
++  const sentById = new Map(snapshot.map((entry) => [entry.id, entry]));
++  const next = current.filter((item) => {
++    const sent = sentById.get(item.id);
++    if (sent === undefined) return true;
++    return getRevision(item) !== sent.revision || item.text !== sent.text;
++  });
++  if (next.length !== current.length) {
++    write(agentId, next.length === 0 ? EMPTY : next);
++  }
++}
++
++/** Synchronously acquires the per-agent send mutex shared across card and summary actions. */
++export function tryBeginSend(agentId: string): boolean {
++  if (inFlightAgents.has(agentId)) return false;
++  inFlightAgents.add(agentId);
++  return true;
++}
++
++export function endSend(agentId: string): void {
++  inFlightAgents.delete(agentId);
++}
++
+ export function clearQueue(agentId: string): void {
+   if (queueOf(agentId).length > 0) write(agentId, EMPTY);
+ }
+
+ export function subscribeQueues(listener: () => void): () => void {
+diff --git a/genui-local/client/runtime.ts b/genui-local/client/runtime.ts
+--- a/genui-local/client/runtime.ts
++++ b/genui-local/client/runtime.ts
+@@ -11,13 +11,18 @@
+
+ export type TextFile =
+   | { readonly ok: true; readonly text: string }
+   | { readonly ok: false; readonly error: string };
+
++export interface RunOptions {
++  /** Excludes this block-local queue entry from outgoing text while still version-consuming it on ACK. */
++  readonly replaceQueuedId?: string;
++}
++
+ export interface UiRuntime {
+   setValue(name: string, value: Value): void;
+-  run(actions: readonly Action[]): Promise<void>;
++  run(actions: readonly Action[], options?: RunOptions): Promise<boolean>;
+   openFile: ((path: string, line?: number) => boolean | Promise<boolean>) | null;
+   loadImage: ((src: string) => Promise<ImageUrl>) | null;
+   readText: ((path: string) => Promise<TextFile>) | null;
+   loadAudio: ((src: string) => Promise<ImageUrl>) | null;
+   playAudio: ((dataUrl: string) => Promise<void>) | null;
+diff --git a/genui-local/client/send-protection.test.ts b/genui-local/client/send-protection.test.ts
+new file mode 100644
+--- /dev/null
++++ b/genui-local/client/send-protection.test.ts
+@@ -0,0 +1,1159 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import type { PluginTheme } from "@getpaseo/plugin";
++
++type HookState = {
++  states: unknown[];
++  setters: Array<ReturnType<typeof vi.fn>>;
++  cursor: number;
++  refs: Array<{ current: unknown }>;
++  refCursor: number;
++  deferUpdates: boolean;
++  pendingUpdates: Array<() => void>;
++};
++
++type CallRecord = {
++  agentId: string;
++  text: string;
++};
++
++const h = vi.hoisted(() => ({
++  storage: new Map<string, string>(),
++  calls: [] as CallRecord[],
++  errors: [] as string[],
++  shows: [] as string[],
++  sendImpl: null as ((agentId: string, text: string) => Promise<void>) | null,
++  superseded: null as { byMessageId: string; blockNumber: number } | null,
++  hookState: { states: [], setters: [], cursor: 0, refs: [], refCursor: 0, deferUpdates: false, pendingUpdates: [] } as HookState,
++  copyImpl: null as (() => Promise<void>) | null,
++  copyCount: 0,
++  useCustomHooks: false,
++  currentRuntime: null as unknown,
++}));
++
++function resetHooks(initialStates: unknown[] = [], opts?: { deferUpdates?: boolean }) {
++  h.useCustomHooks = true;
++  h.hookState = {
++    states: [...initialStates],
++    setters: [],
++    cursor: 0,
++    refs: [],
++    refCursor: 0,
++    deferUpdates: opts?.deferUpdates ?? false,
++    pendingUpdates: [],
++  };
++}
++
++function flushHookUpdates() {
++  while (h.hookState.pendingUpdates.length > 0) {
++    const batch = h.hookState.pendingUpdates.splice(0);
++    for (const runUpdate of batch) runUpdate();
++  }
++}
++
++function followState(indices: number[]) {
++  return {
++    nextVersion: indices.length,
++    items: indices.map((idx, i) => ({ idx, version: i + 1 })),
++  };
++}
++
++function selectedIndices(): number[] {
++  const state = h.hookState.states[0] as { items: ReadonlyArray<{ idx: number }> };
++  return state.items.map((entry) => entry.idx);
++}
++
++function beginRender() {
++  h.hookState.cursor = 0;
++  h.hookState.refCursor = 0;
++}
++
++function makeJsxElement(type: unknown, props: Record<string, unknown> | null, key?: unknown) {
++  return { type, props: props ?? {}, key };
++}
++
++vi.mock("react", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("react")>();
++  return {
++    ...actual,
++    useContext: () => h.currentRuntime,
++    useRef: <T,>(initial: T) => {
++      if (!h.useCustomHooks) return { current: initial };
++      const idx = h.hookState.refCursor++;
++      if (!(idx in h.hookState.refs)) {
++        h.hookState.refs[idx] = { current: initial };
++      }
++      return h.hookState.refs[idx] as { current: T };
++    },
++    useEffect: () => {},
++    useMemo: <T,>(factory: () => T) => factory(),
++    useCallback: <T,>(fn: T) => fn,
++    useSyncExternalStore: (_subscribe: () => () => void, getSnapshot: () => unknown) => getSnapshot(),
++    useState: <T,>(initial: T | (() => T)) => {
++      const resolved = typeof initial === "function" ? (initial as () => T)() : initial;
++      if (!h.useCustomHooks) {
++        return [resolved, vi.fn()] as const;
++      }
++      const idx = h.hookState.cursor++;
++      if (idx >= h.hookState.states.length) {
++        h.hookState.states.push(resolved);
++      }
++      const setter = vi.fn((next: T | ((prev: T) => T)) => {
++        const apply = () => {
++          const prev = h.hookState.states[idx] as T;
++          h.hookState.states[idx] = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
++        };
++        if (h.hookState.deferUpdates) {
++          h.hookState.pendingUpdates.push(apply);
++        } else {
++          apply();
++        }
++      });
++      h.hookState.setters[idx] = setter;
++      return [h.hookState.states[idx] as T, setter] as const;
++    },
++  };
++});
++
++vi.mock("react/jsx-runtime", () => ({
++  jsx: makeJsxElement,
++  jsxs: makeJsxElement,
++  Fragment: Symbol.for("react.fragment"),
++}));
++
++vi.mock("react-native", () => ({
++  Image: "Image",
++  Modal: "Modal",
++  Platform: { OS: "web", select: (m: Record<string, unknown>) => m.web ?? m.default },
++  Pressable: "Pressable",
++  ScrollView: "ScrollView",
++  StyleSheet: { hairlineWidth: 1, create: <T,>(s: T) => s },
++  Text: "Text",
++  View: "View",
++}));
++
++vi.mock("@getpaseo/plugin/client", () => ({
++  openExternalUrl: vi.fn(async () => {}),
++  usePaseo: () => ({
++    agents: {
++      ref: (agentId: string) => ({
++        workspaceId: "ws-isolated",
++        send: (text: string) => {
++          h.calls.push({ agentId, text });
++          if (h.sendImpl) return h.sendImpl(agentId, text);
++          return Promise.resolve();
++        },
++        refresh: async () => {},
++      }),
++    },
++  }),
++}));
++
++vi.mock("@getpaseo/plugin/client/react-native", () => ({
++  Icon: "Icon",
++  TextInput: "TextInput",
++  copyText: () => {
++    h.copyCount += 1;
++    if (h.copyImpl) return h.copyImpl();
++    return Promise.resolve();
++  },
++  useRevealedText: (text: string) => text,
++  useToast: () => ({
++    error: (msg: string) => {
++      h.errors.push(msg);
++    },
++    show: (msg: string) => {
++      h.shows.push(msg);
++    },
++  }),
++}));
++
++vi.mock("@getpaseo/plugin/client/ui", () => ({
++  Markdown: "Markdown",
++}));
++
++vi.mock("./web", () => ({
++  canRenderWebIframe: () => false,
++  mountSandboxedAppIframe: () => () => {},
++  openWorkspaceFile: vi.fn(() => true),
++  readStorage: (key: string) => h.storage.get(key) ?? null,
++  writeStorage: (key: string, value: string) => {
++    h.storage.set(key, value);
++  },
++}));
++
++vi.mock("./repair-store", () => ({
++  notifyRepairSent: vi.fn(),
++  reportBlockHealth: vi.fn(),
++  useBlockSuperseded: () => h.superseded,
++}));
++
++vi.mock("./render", () => ({
++  RenderNodes: "RenderNodes",
++}));
++
++import { Other } from "./components/feedback";
++import { Button, FollowUps, Form } from "./components/inputs";
++import { LiveUi, TimelineBlockItem } from "./live-ui";
++import { registerQueuePills } from "./queue-pill";
++import { clearQueue, queueOf, setQueued } from "./reply-queue";
++import type { Action, Value } from "../shared/core/types";
++import type { UiRuntime } from "./runtime";
++
++type El = { type: unknown; props: Record<string, unknown> };
++
++const THEME = {
++  colors: {
++    foreground: "#fff",
++    foregroundMuted: "#aaa",
++    accent: "#09f",
++    accentForeground: "#000",
++    surface1: "#111",
++    surface2: "#222",
++    border: "#333",
++    statusDanger: "#f44",
++    statusSuccess: "#4f4",
++    statusWarning: "#fa0",
++  },
++} as unknown as PluginTheme;
++
++function deferred<T = void>() {
++  let resolve!: (value: T) => void;
++  let reject!: (reason?: unknown) => void;
++  const promise = new Promise<T>((res, rej) => {
++    resolve = res;
++    reject = rej;
++  });
++  return { promise, resolve, reject };
++}
++
++const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
++
++function getContextValue(agentId = "agent-A", opts?: { stateKey?: string; blockKey?: string; superseded?: boolean }): UiRuntime {
++  const stateKey = opts?.stateKey ?? `paseo.genui:${agentId}:m1:0`;
++  const blockKey = opts?.blockKey ?? stateKey;
++  h.useCustomHooks = false;
++  const el = LiveUi({
++    program: { states: [], named: new Map(), roots: [] },
++    compileDiagnostics: [],
++    source: "",
++    stateKey,
++    send: async (text: string) => {
++      if (opts?.superseded) {
++        throw new Error("此旧版卡片已被后续修复版本替代，无法发送");
++      }
++      h.calls.push({ agentId, text });
++      if (h.sendImpl) await h.sendImpl(agentId, text);
++    },
++    openFile: null,
++    loadImage: null,
++    readText: null,
++    loadAudio: null,
++    playAudio: null,
++    superseded: opts?.superseded ?? false,
++    agentId,
++    blockKey,
++    theme: THEME,
++    compact: false,
++    platform: "web",
++  }) as unknown as El;
++  return el.props.value as UiRuntime;
++}
++
++function getTimelineSend(agentId = "agent-A", expandedOld = false) {
++  resetHooks([expandedOld]);
++  const el = TimelineBlockItem({
++    agentId,
++    timestamp: new Date(1000),
++    theme: THEME,
++    layout: { platform: "web", compact: false },
++    playAudio: null,
++    item: {
++      data: {
++        language: "ui",
++        complete: true,
++        messageId: "m1",
++        fenceIndex: 0,
++        code: "",
++      },
++    },
++  } as unknown as Parameters<typeof TimelineBlockItem>[0]) as unknown as El;
++  const children = el.props.children as El[];
++  const specBlock = children[1] ?? children[0];
++  return specBlock.props.send as (text: string) => Promise<void>;
++}
++
++function mountSummary(agentId = "agent-A") {
++  const registered = new Map<string, { button: { behavior: { Content: (p: Record<string, unknown>) => El } } }>();
++  const close = vi.fn();
++  const cleanup = registerQueuePills({
++    paseo: {
++      agents: {
++        ref: (id: string) => ({
++          workspaceId: "ws-isolated",
++          send: (text: string) => {
++            h.calls.push({ agentId: id, text });
++            if (h.sendImpl) return h.sendImpl(id, text);
++            return Promise.resolve();
++          },
++          refresh: async () => {},
++        }),
++      },
++    },
++    addComposerPill: (spec: { agentId: string; button: { behavior: { Content: (p: Record<string, unknown>) => El } } }) => {
++      registered.set(spec.agentId, spec);
++      return { update: vi.fn(), remove: vi.fn() };
++    },
++  } as unknown as Parameters<typeof registerQueuePills>[0]);
++  const trigger = () => {
++    const entry = registered.get(agentId);
++    if (!entry) throw new Error(`Missing pill for ${agentId}`);
++    const wrapper = entry.button.behavior.Content({ context: "agent", agentId, theme: THEME, close });
++    const PopoverFn = wrapper.type as (props: Record<string, unknown>) => El;
++    const tree = PopoverFn(wrapper.props);
++    const children = tree.props.children as El[];
++    const buttons = children[1].props.children as El[];
++    (buttons[0].props.onPress as () => void)();
++  };
++  const clear = () => {
++    const entry = registered.get(agentId);
++    if (!entry) throw new Error(`Missing pill for ${agentId}`);
++    const wrapper = entry.button.behavior.Content({ context: "agent", agentId, theme: THEME, close });
++    const PopoverFn = wrapper.type as (props: Record<string, unknown>) => El;
++    const tree = PopoverFn(wrapper.props);
++    const children = tree.props.children as El[];
++    const buttons = children[1].props.children as El[];
++    (buttons[1].props.onPress as () => void)();
++  };
++  return { trigger, clear, close, cleanup };
++}
++
++describe("GenUI send protection (S1-S6)", () => {
++  const pendingToSettle: Array<ReturnType<typeof deferred<void>>> = [];
++  const cleanups: Array<() => void> = [];
++
++  beforeEach(() => {
++    h.storage.clear();
++    h.calls.length = 0;
++    h.errors.length = 0;
++    h.shows.length = 0;
++    h.sendImpl = null;
++    h.copyImpl = null;
++    h.copyCount = 0;
++    h.superseded = null;
++    h.useCustomHooks = false;
++    h.currentRuntime = null;
++    clearQueue("agent-A");
++    clearQueue("agent-B");
++  });
++
++  afterEach(async () => {
++    while (pendingToSettle.length > 0) {
++      pendingToSettle.pop()!.resolve(undefined);
++    }
++    await flush();
++    while (cleanups.length > 0) {
++      cleanups.pop()!();
++    }
++    clearQueue("agent-A");
++    clearQueue("agent-B");
++    vi.restoreAllMocks();
++  });
++
++  function holdSend() {
++    const d = deferred<void>();
++    pendingToSettle.push(d);
++    h.sendImpl = () => d.promise;
++    return d;
++  }
++
++  function pressButton(rt: UiRuntime, label: string, action?: Action | readonly Action[]) {
++    h.currentRuntime = rt;
++    const el = Button({
++      props: { label, ...(action ? { action: action as unknown as Value } : {}) },
++    }) as unknown as El;
++    (el.props.onPress as () => void)();
++  }
++
++  function pressForm(rt: UiRuntime) {
++    h.currentRuntime = rt;
++    const el = Form({
++      props: {
++        children: [
++          {
++            kind: "node",
++            type: "Input",
++            key: "f",
++            props: { value: { kind: "binding", name: "sample", value: "blue" } },
++          },
++        ],
++      },
++    }) as unknown as El;
++    const children = el.props.children as El[];
++    (children[1].props.onPress as () => void)();
++  }
++
++  it("Queue action only stages and Clear manually empties without sending", () => {
++    const rt = getContextValue("agent-A");
++    pressButton(rt, "Choice A", { kind: "action", type: "queue", text: "Choice A" });
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["Choice A"]);
++    expect(h.calls).toEqual([]);
++
++    const summary = mountSummary("agent-A");
++    cleanups.push(summary.cleanup);
++    summary.clear();
++    expect(queueOf("agent-A")).toEqual([]);
++    expect(h.calls).toEqual([]);
++    expect(summary.close).toHaveBeenCalledTimes(1);
++  });
++
++  it("S1: snapshot consume removes only unchanged items and keeps edited, deleted+re-added, appended, and other agent items", async () => {
++    const d = holdSend();
++    const rt = getContextValue("agent-A");
++    const summary = mountSummary("agent-A");
++    cleanups.push(summary.cleanup);
++
++    setQueued("agent-A", "keep-unchanged", "unchanged");
++    setQueued("agent-A", "edit-me", "v1");
++    setQueued("agent-A", "readd-me", "same-text");
++    setQueued("agent-B", "other-agent", "b-text");
++
++    pressButton(rt, "Send now", { kind: "action", type: "send", text: "go" });
++    expect(h.calls).toEqual([
++      { agentId: "agent-A", text: "unchanged\n\nv1\n\nsame-text\n\ngo" },
++    ]);
++
++    setQueued("agent-A", "edit-me", "v2");
++    setQueued("agent-A", "readd-me", null);
++    setQueued("agent-A", "readd-me", "same-text");
++    setQueued("agent-A", "appended", "new-item");
++
++    d.resolve();
++    await flush();
++
++    expect(queueOf("agent-A").map((x) => [x.id, x.text])).toEqual([
++      ["edit-me", "v2"],
++      ["readd-me", "same-text"],
++      ["appended", "new-item"],
++    ]);
++    expect(queueOf("agent-B").map((x) => [x.id, x.text])).toEqual([["other-agent", "b-text"]]);
++    expect(h.storage.get("paseo.genui:agent-A:m1:0:answer")).toBe("go");
++    expect(h.errors).toEqual([]);
++  });
++
++  it("S1: summary ACK preserves edited, deleted+re-added same text, and appended items", async () => {
++    const d = holdSend();
++    setQueued("agent-A", "u", "unchanged");
++    setQueued("agent-A", "e", "before");
++    setQueued("agent-A", "r", "dup");
++    const summary = mountSummary("agent-A");
++    cleanups.push(summary.cleanup);
++
++    summary.trigger();
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "unchanged\n\nbefore\n\ndup" }]);
++    expect(summary.close).toHaveBeenCalledTimes(0);
++
++    setQueued("agent-A", "e", "after");
++    setQueued("agent-A", "r", null);
++    setQueued("agent-A", "r", "dup");
++    setQueued("agent-A", "n", "later");
++
++    d.resolve();
++    await flush();
++
++    expect(queueOf("agent-A").map((x) => [x.id, x.text])).toEqual([
++      ["e", "after"],
++      ["r", "dup"],
++      ["n", "later"],
++    ]);
++    expect(summary.close).toHaveBeenCalledTimes(1);
++    expect(h.errors).toEqual([]);
++  });
++
++  it("S2: cross-entry mutex blocks button/form/summary duplicates on same agent without locking another agent", async () => {
++    const dA = deferred<void>();
++    const dB = deferred<void>();
++    pendingToSettle.push(dA, dB);
++    h.sendImpl = (agentId) => (agentId === "agent-A" ? dA.promise : dB.promise);
++
++    setQueued("agent-A", "qa", "note-A");
++    setQueued("agent-B", "qb", "note-B");
++    const rtA = getContextValue("agent-A");
++    const rtB = getContextValue("agent-B");
++    const summaryA = mountSummary("agent-A");
++    cleanups.push(summaryA.cleanup);
++
++    pressButton(rtA, "first", { kind: "action", type: "send", text: "go-A" });
++    pressForm(rtA);
++    summaryA.trigger();
++    const blocked = await Promise.race([
++      rtA.run([{ kind: "action", type: "send", text: "dup-A" }]),
++      flush().then(() => "still-pending" as const),
++    ]);
++
++    expect(blocked).toBe(false);
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "note-A\n\ngo-A" }]);
++    expect(summaryA.close).toHaveBeenCalledTimes(0);
++    expect(h.errors).toEqual([]);
++
++    // Agent B is unaffected while Agent A is in flight.
++    pressButton(rtB, "b-send", { kind: "action", type: "send", text: "go-B" });
++    expect(h.calls).toEqual([
++      { agentId: "agent-A", text: "note-A\n\ngo-A" },
++      { agentId: "agent-B", text: "note-B\n\ngo-B" },
++    ]);
++
++    dA.resolve();
++    dB.resolve();
++    await flush();
++
++    expect(queueOf("agent-A")).toEqual([]);
++    expect(queueOf("agent-B")).toEqual([]);
++    expect(h.storage.get("paseo.genui:agent-A:m1:0:answer")).toBe("go-A");
++    expect(h.storage.get("paseo.genui:agent-B:m1:0:answer")).toBe("go-B");
++  });
++
++  it("S2: synchronous send throw and unknown pending outcome never auto-resend or mark submitted", async () => {
++    setQueued("agent-A", "q", "keep");
++    h.sendImpl = () => {
++      throw new Error("sync boom");
++    };
++    const rt = getContextValue("agent-A");
++    const ok = await rt.run([{ kind: "action", type: "send", text: "try" }]);
++    expect(ok).toBe(false);
++    expect(h.calls).toHaveLength(1);
++    expect(h.errors).toEqual(["sync boom"]);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["keep"]);
++    expect(h.storage.has("paseo.genui:agent-A:m1:0:answer")).toBe(false);
++
++    // Lock was released after sync throw, so a subsequent manual send goes through;
++    // while that request remains pending (unknown), repeated clicks must not resend.
++    const dPending = holdSend();
++    pressButton(rt, "manual-retry", { kind: "action", type: "send", text: "retry" });
++    pressButton(rt, "manual-retry", { kind: "action", type: "send", text: "retry" });
++    expect(h.calls).toHaveLength(2);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["keep"]);
++    expect(h.storage.has("paseo.genui:agent-A:m1:0:answer")).toBe(false);
++
++    dPending.resolve();
++    await flush();
++    expect(queueOf("agent-A")).toEqual([]);
++  });
++
++  it("S3: superseded expanded card refuses button, form, and direct timeline send while keeping queue", async () => {
++    setQueued("agent-A", "q", "keep");
++    h.superseded = { byMessageId: "m2", blockNumber: 1 };
++    const rt = getContextValue("agent-A", { superseded: true });
++    pressButton(rt, "old-btn", { kind: "action", type: "send", text: "stale" });
++    pressForm(rt);
++    const directSend = getTimelineSend("agent-A", true);
++    await expect(directSend("stale-direct")).rejects.toThrow(/替代/);
++
++    expect(h.calls).toEqual([]);
++    expect(h.errors.length).toBeGreaterThanOrEqual(2);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["keep"]);
++    expect(h.storage.has("paseo.genui:agent-A:m1:0:answer")).toBe(false);
++  });
++
++  it("S4: Other edit send excludes old queued value, keeps state on failure, and consumes only matching version on success", async () => {
++    const rt = getContextValue("agent-A");
++    rt.setQueued("other:Choice", "old-choice");
++    rt.setQueued("other:Sibling", "sibling");
++
++    // 1. Rejection preserves original queued entry, sibling, open state, and draft.
++    h.sendImpl = async () => {
++      throw new Error("offline");
++    };
++    h.currentRuntime = rt;
++    resetHooks([true, "revised"]);
++    const otherFail = Other({ props: { label: "Choice" } }) as unknown as El;
++    const failRow = (otherFail.props.children as El[])[1];
++    const failSendBtn = (failRow.props.children as El[])[0];
++    (failSendBtn.props.onPress as () => void)();
++    await flush();
++
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "sibling\n\nrevised" }]);
++    expect(h.errors).toEqual(["offline"]);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["old-choice", "sibling"]);
++    expect(h.hookState.states[0]).toBe(true);
++    expect(h.hookState.states[1]).toBe("revised");
++    expect(h.storage.has("paseo.genui:agent-A:m1:0:answer")).toBe(false);
++
++    // 2. Success with in-flight modification to same id keeps the new version while closing editor.
++    h.calls.length = 0;
++    h.errors.length = 0;
++    const d = holdSend();
++    h.currentRuntime = rt;
++    resetHooks([true, "revised-2"]);
++    const otherOk = Other({ props: { label: "Choice" } }) as unknown as El;
++    const okRow = (otherOk.props.children as El[])[1];
++    const okSendBtn = (okRow.props.children as El[])[0];
++    (okSendBtn.props.onPress as () => void)();
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "sibling\n\nrevised-2" }]);
++    expect(h.hookState.states[0]).toBe(true);
++
++    rt.setQueued("other:Choice", "newer-during-flight");
++    d.resolve();
++    await flush();
++
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["newer-during-flight"]);
++    expect(h.hookState.states[0]).toBe(false);
++    expect(h.storage.get("paseo.genui:agent-A:m1:0:answer")).toBe("revised-2");
++  });
++
++  it("S4: Other edit send removes unchanged old version and sibling on normal success", async () => {
++    const rt = getContextValue("agent-A");
++    rt.setQueued("other:Choice", "old-choice");
++    rt.setQueued("other:Sibling", "sibling");
++    h.currentRuntime = rt;
++    resetHooks([true, "revised"]);
++    const el = Other({ props: { label: "Choice" } }) as unknown as El;
++    const row = (el.props.children as El[])[1];
++    const sendBtn = (row.props.children as El[])[0];
++    (sendBtn.props.onPress as () => void)();
++    await flush();
++
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "sibling\n\nrevised" }]);
++    expect(queueOf("agent-A")).toEqual([]);
++    expect(h.hookState.states[0]).toBe(false);
++  });
++
++  it("S4: Other edit send keeps same-id item if deleted and re-added with identical text during flight", async () => {
++    const rt = getContextValue("agent-A");
++    rt.setQueued("other:Choice", "same-value");
++    const d = holdSend();
++    h.currentRuntime = rt;
++    resetHooks([true, "revised-send"]);
++    const el = Other({ props: { label: "Choice" } }) as unknown as El;
++    const sendBtn = ((el.props.children as El[])[1].props.children as El[])[0];
++    (sendBtn.props.onPress as () => void)();
++    // Double-click while pending must not send twice or close early.
++    (sendBtn.props.onPress as () => void)();
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "revised-send" }]);
++    expect(h.hookState.states[0]).toBe(true);
++
++    rt.setQueued("other:Choice", null);
++    rt.setQueued("other:Choice", "same-value");
++    d.resolve();
++    await flush();
++
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["same-value"]);
++    expect(h.hookState.states[0]).toBe(false);
++  });
++
++  it("S5: FollowUps preserves selection on reject and lock hit, clears on success", async () => {
++    const rt = getContextValue("agent-A");
++
++    // 1. Reject preserves selection.
++    h.sendImpl = async () => {
++      throw new Error("rejected");
++    };
++    h.currentRuntime = rt;
++    resetHooks([followState([0, 1])]);
++    const f1 = FollowUps({ props: { prompts: ["P1", "P2"] } }) as unknown as El;
++    const sendBtn1 = ((f1.props.children as El[])[1].props.children as El[])[0];
++    (sendBtn1.props.onPress as () => void)();
++    await flush();
++    expect(h.errors).toEqual(["rejected"]);
++    expect(selectedIndices()).toEqual([0, 1]);
++
++    // 2. In-flight lock hit preserves selection without error toast.
++    h.calls.length = 0;
++    h.errors.length = 0;
++    const d = holdSend();
++    pressButton(rt, "busy", { kind: "action", type: "send", text: "busy" });
++    h.currentRuntime = rt;
++    resetHooks([followState([0])]);
++    const f2 = FollowUps({ props: { prompts: ["P1", "P2"] } }) as unknown as El;
++    const sendBtn2 = ((f2.props.children as El[])[1].props.children as El[])[0];
++    (sendBtn2.props.onPress as () => void)();
++    await flush();
++    expect(h.calls).toHaveLength(1);
++    expect(h.errors).toEqual([]);
++    expect(selectedIndices()).toEqual([0]);
++    d.resolve();
++    await flush();
++
++    // 3. Success clears selection.
++    h.sendImpl = async () => {};
++    h.currentRuntime = rt;
++    resetHooks([followState([0, 1])]);
++    const f3 = FollowUps({ props: { prompts: ["P1", "P2"] } }) as unknown as El;
++    const sendBtn3 = ((f3.props.children as El[])[1].props.children as El[])[0];
++    (sendBtn3.props.onPress as () => void)();
++    await flush();
++    expect(selectedIndices()).toEqual([]);
++  });
++
++  it("S6: QueuePopover rejection reports error, preserves queue, does not close, does not auto-resend, and allows manual retry", async () => {
++    setQueued("agent-A", "x", "before");
++    const summary = mountSummary("agent-A");
++    cleanups.push(summary.cleanup);
++
++    let unhandled = 0;
++    const onUnhandled = () => {
++      unhandled++;
++    };
++    process.on("unhandledRejection", onUnhandled);
++    try {
++      h.sendImpl = async () => {
++        throw new Error("pill offline");
++      };
++      summary.trigger();
++      await flush();
++
++      expect(unhandled).toBe(0);
++      expect(h.calls).toHaveLength(1);
++      expect(h.errors).toEqual(["pill offline"]);
++      expect(summary.close).toHaveBeenCalledTimes(0);
++      expect(queueOf("agent-A").map((x) => x.text)).toEqual(["before"]);
++
++      // Manual retry works after lock released.
++      h.sendImpl = async () => {};
++      summary.trigger();
++      await flush();
++
++      expect(h.calls).toHaveLength(2);
++      expect(queueOf("agent-A")).toEqual([]);
++      expect(summary.close).toHaveBeenCalledTimes(1);
++    } finally {
++      process.off("unhandledRejection", onUnhandled);
++    }
++  });
++
++  it("S6: QueuePopover sync throw releases lock and empty send is a no-op", async () => {
++    setQueued("agent-A", "x", "before");
++    const summary = mountSummary("agent-A");
++    cleanups.push(summary.cleanup);
++
++    h.sendImpl = () => {
++      throw new Error("pill sync throw");
++    };
++    summary.trigger();
++    await flush();
++
++    expect(h.calls).toHaveLength(1);
++    expect(h.errors).toEqual(["pill sync throw"]);
++    expect(summary.close).toHaveBeenCalledTimes(0);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["before"]);
++
++    // Manual retry clears queue, then empty send does nothing.
++    h.sendImpl = async () => {};
++    summary.trigger();
++    await flush();
++    expect(queueOf("agent-A")).toEqual([]);
++    expect(summary.close).toHaveBeenCalledTimes(1);
++
++    summary.trigger();
++    await flush();
++    expect(h.calls).toHaveLength(2);
++    expect(summary.close).toHaveBeenCalledTimes(1);
++  });
++
++  it("S3+S5: superseded FollowUps keeps checked selection and sends nothing", async () => {
++    h.superseded = { byMessageId: "m2", blockNumber: 1 };
++    const rt = getContextValue("agent-A", { superseded: true });
++    h.currentRuntime = rt;
++    resetHooks([followState([0])]);
++    const f = FollowUps({ props: { prompts: ["P1", "P2"] } }) as unknown as El;
++    const sendBtn = ((f.props.children as El[])[1].props.children as El[])[0];
++    (sendBtn.props.onPress as () => void)();
++    await flush();
++
++    expect(h.calls).toEqual([]);
++    expect(h.errors).toHaveLength(1);
++    expect(selectedIndices()).toEqual([0]);
++  });
++
++  it("R2: composite Copy->Send and Queue->Send acquire agent lock before first action without blocking pure Queue", async () => {
++    const c1 = deferred<void>();
++    const s1 = deferred<void>();
++    pendingToSettle.push(c1, s1);
++    h.copyImpl = () => c1.promise;
++    h.sendImpl = () => s1.promise;
++    const rt = getContextValue("agent-A");
++
++    const p1 = rt.run([
++      { kind: "action", type: "copy", text: "x" },
++      { kind: "action", type: "send", text: "go" },
++    ]);
++    c1.resolve();
++    await flush();
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "go" }]);
++
++    // Second click during pending Send must NOT run Copy or queue a delayed second Send.
++    const blocked = await rt.run([
++      { kind: "action", type: "copy", text: "x" },
++      { kind: "action", type: "send", text: "go" },
++    ]);
++    expect(blocked).toBe(false);
++    expect(h.copyCount).toBe(1);
++
++    // Pure Queue remains allowed while Send is pending, then mixed Queue->Send must NOT toggle it off.
++    expect(await rt.run([{ kind: "action", type: "queue", text: "keep" }])).toBe(true);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["keep"]);
++    expect(
++      await rt.run([
++        { kind: "action", type: "queue", text: "keep" },
++        { kind: "action", type: "send", text: "again" },
++      ]),
++    ).toBe(false);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["keep"]);
++
++    s1.reject(new Error("declined"));
++    expect(await p1).toBe(false);
++    expect(h.calls).toHaveLength(1);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["keep"]);
++  });
++
++  it("R3: Copy->Send aborted when mounted TimelineBlockItem becomes superseded/collapsed before Send", async () => {
++    const c1 = deferred<void>();
++    pendingToSettle.push(c1);
++    h.copyImpl = () => c1.promise;
++
++    resetHooks([false]);
++    const renderTimeline = () => {
++      beginRender();
++      return TimelineBlockItem({
++        agentId: "agent-A",
++        timestamp: new Date(1000),
++        theme: THEME,
++        layout: { platform: "web", compact: false },
++        playAudio: null,
++        item: {
++          data: { language: "ui", complete: true, messageId: "m1", fenceIndex: 0, code: "" },
++        },
++      } as unknown as Parameters<typeof TimelineBlockItem>[0]) as unknown as El;
++    };
++    const firstTree = renderTimeline();
++    const firstSpec = (firstTree.props.children as El[])[1] ?? (firstTree.props.children as El[])[0];
++    const timelineSend = firstSpec.props.send as (text: string) => Promise<void>;
++
++    const rt = LiveUi({
++      program: { states: [], named: new Map(), roots: [] },
++      compileDiagnostics: [],
++      source: "",
++      stateKey: "paseo.genui:agent-A:m1:0",
++      send: timelineSend,
++      openFile: null,
++      loadImage: null,
++      readText: null,
++      loadAudio: null,
++      playAudio: null,
++      superseded: false,
++      agentId: "agent-A",
++      blockKey: "paseo.genui:agent-A:m1:0",
++      theme: THEME,
++      compact: false,
++      platform: "web",
++    }) as unknown as El;
++    const runtime = rt.props.value as UiRuntime;
++
++    const p = runtime.run([
++      { kind: "action", type: "copy", text: "x" },
++      { kind: "action", type: "send", text: "go" },
++    ]);
++    h.superseded = { byMessageId: "m2", blockNumber: 1 };
++    renderTimeline();
++    setQueued("agent-A", "after", "after-collapse");
++    c1.resolve();
++    expect(await p).toBe(false);
++
++    expect(h.calls).toEqual([]);
++    expect(h.storage.has("paseo.genui:agent-A:m1:0:answer")).toBe(false);
++    expect(queueOf("agent-A").map((x) => x.text)).toEqual(["after-collapse"]);
++  });
++
++  it("R1: Other keeps v2 draft visible and recoverable after v1 ACK without auto-queueing or resending", async () => {
++    const d = holdSend();
++    resetHooks([true, "v1"]);
++    const drawOther = (answer: string | null) => {
++      beginRender();
++      const rt = { ...getContextValue("agent-A"), answer };
++      h.currentRuntime = rt;
++      return Other({ props: { label: "opt" } }) as unknown as El | null;
++    };
++    // Preserve hookState across drawOther (getContextValue resets useCustomHooks to false).
++    const baseRt = getContextValue("agent-A");
++    resetHooks([true, "v1"]);
++    const renderOther = (answer: string | null) => {
++      beginRender();
++      h.useCustomHooks = true;
++      h.currentRuntime = { ...baseRt, answer };
++      return Other({ props: { label: "opt" } }) as unknown as El | null;
++    };
++
++    const view1 = renderOther(null)!;
++    const sendBtn = ((view1.props.children as El[])[1].props.children as El[])[0];
++    (sendBtn.props.onPress as () => void)();
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "v1" }]);
++
++    const view2 = renderOther(null)!;
++    const input = (view2.props.children as El[])[0];
++    (input.props.onChangeText as (v: string) => void)("v2");
++
++    d.resolve();
++    await flush();
++    const afterAck = renderOther("v1");
++    expect(afterAck).not.toBeNull();
++    expect((afterAck!.props.children as El[])[0].props.value).toBe("v2");
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "v1" }]);
++    expect(queueOf("agent-A")).toEqual([]);
++    void drawOther;
++  });
++
++  it("R4: FollowUps ACK removes only unchanged submitted checks and keeps newly checked or unchecked+rechecked items", async () => {
++    const d = holdSend();
++    const rt = getContextValue("agent-A");
++    resetHooks([followState([])]);
++    const renderFollow = () => {
++      beginRender();
++      h.useCustomHooks = true;
++      h.currentRuntime = rt;
++      return FollowUps({ props: { prompts: ["A", "B"] } }) as unknown as El;
++    };
++    const toggle = (idx: number) => {
++      const row = (renderFollow().props.children as El[])[0].props.children as El[];
++      const cb = (row[idx].props.children as El[])[0];
++      (cb.props.onPress as () => void)();
++    };
++
++    // Uncheck+recheck A during flight and newly check B while A is pending.
++    toggle(0);
++    const sendBtn = ((renderFollow().props.children as El[])[1].props.children as El[])[0];
++    (sendBtn.props.onPress as () => void)();
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "A" }]);
++    toggle(1);
++    toggle(0);
++    toggle(0);
++    d.resolve();
++    await flush();
++
++    expect(selectedIndices()).toEqual([0, 1]);
++  });
++
++  it("R1: Other keeps v2 editable after lock-blocked click, intermediate answer render, rejection, and allows explicit cancel/queue", async () => {
++    const d = holdSend();
++    const baseRt = getContextValue("agent-A");
++    const results: boolean[] = [];
++    resetHooks([true, "v1"]);
++    const renderOther = (answer: string | null) => {
++      beginRender();
++      h.useCustomHooks = true;
++      h.currentRuntime = {
++        ...baseRt,
++        answer,
++        run: (...args: Parameters<UiRuntime["run"]>) => {
++          const p = baseRt.run(...args);
++          p.then((ok) => results.push(ok));
++          return p;
++        },
++      };
++      return Other({ props: { label: "opt" } }) as unknown as El | null;
++    };
++
++    // 1. Send v1 (pending), edit to v2, click Send again (lock-blocked -> false).
++    const pressSend = (view: El) =>
++      (((view.props.children as El[])[1].props.children as El[])[0].props.onPress as () => void)();
++    const setText = (view: El, next: string) =>
++      ((view.props.children as El[])[0].props.onChangeText as (v: string) => void)(next);
++    pressSend(renderOther(null)!);
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "v1" }]);
++    setText(renderOther(null)!, "v2");
++    pressSend(renderOther(null)!);
++    await flush();
++    expect(results).toEqual([false]);
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "v1" }]);
++
++    // 2. Simulate runAction writing answer BEFORE resolving Promise, then ACK v1.
++    const midRender = renderOther("v1");
++    expect(midRender).not.toBeNull();
++    expect((midRender!.props.children as El[])[0].props.value).toBe("v2");
++    d.resolve();
++    await flush();
++    const afterAck = renderOther("v1");
++    expect(afterAck).not.toBeNull();
++    expect((afterAck!.props.children as El[])[0].props.value).toBe("v2");
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "v1" }]);
++    expect(queueOf("agent-A")).toEqual([]);
++
++    // 3. Subsequent send of v2 rejected + repaint keeps v2 recoverable.
++    h.sendImpl = async () => {
++      throw new Error("declined");
++    };
++    pressSend(afterAck!);
++    await flush();
++    const afterReject = renderOther("v1");
++    expect(afterReject).not.toBeNull();
++    expect((afterReject!.props.children as El[])[0].props.value).toBe("v2");
++    expect(h.calls).toEqual([
++      { agentId: "agent-A", text: "v1" },
++      { agentId: "agent-A", text: "v2" },
++    ]);
++
++    // 4. Explicit Add to reply queues v2 and closes; Cancel also closes in the same post-ACK state.
++    const addBtn = ((afterReject!.props.children as El[])[1].props.children as El[])[1];
++    (addBtn.props.onPress as () => void)();
++    expect(renderOther("v1")).toBeNull();
++    expect(queueOf("agent-A").map((item) => item.text)).toEqual(["v2"]);
++
++    clearQueue("agent-A");
++    const d2 = holdSend();
++    resetHooks([true, "v3"]);
++    pressSend(renderOther(null)!);
++    setText(renderOther(null)!, "v4");
++    pressSend(renderOther(null)!);
++    d2.resolve();
++    await flush();
++    const afterAck2 = renderOther("v3");
++    expect(afterAck2).not.toBeNull();
++    const cancelBtn = ((afterAck2!.props.children as El[])[1].props.children as El[])[2];
++    (cancelBtn.props.onPress as () => void)();
++    expect(renderOther("v3")).toBeNull();
++    expect(queueOf("agent-A")).toEqual([]);
++  });
++
++  it("R1: Other protects reopened new draft after Cancel during pending v1 across direct ACK, lock hit, extra typing, and later reject", async () => {
++    for (const mode of ["direct", "locked", "locked-typing", "cancel-only", "add-after"] as const) {
++      h.calls.length = 0;
++      h.errors.length = 0;
++      clearQueue("agent-A");
++      const d = holdSend();
++      const baseRt = getContextValue("agent-A");
++      const results: boolean[] = [];
++      resetHooks([false, ""]);
++      const renderOther = (answer: string | null) => {
++        beginRender();
++        h.useCustomHooks = true;
++        h.currentRuntime = {
++          ...baseRt,
++          answer,
++          run: (...args: Parameters<UiRuntime["run"]>) => {
++            const p = baseRt.run(...args);
++            p.then((ok) => results.push(ok));
++            return p;
++          },
++        };
++        return Other({ props: { label: "opt" } }) as unknown as El | null;
++      };
++      const clickAction = (view: El, label: string) => {
++        const actions = (view.props.children as El[])[1].props.children as El[];
++        const target = actions.find((btn) => btn.props.label === label)!;
++        (target.props.onPress as () => void)();
++      };
++      const setText = (view: El, next: string) =>
++        ((view.props.children as El[])[0].props.onChangeText as (v: string) => void)(next);
++
++      (renderOther(null)!.props.onPress as () => void)();
++      setText(renderOther(null)!, "v1");
++      clickAction(renderOther(null)!, "Send");
++      expect(h.calls).toEqual([{ agentId: "agent-A", text: "v1" }]);
++
++      clickAction(renderOther(null)!, "Cancel");
++      if (mode === "cancel-only") {
++        d.resolve();
++        await flush();
++        expect(renderOther("v1")).toBeNull();
++        expect(queueOf("agent-A")).toEqual([]);
++        continue;
++      }
++
++      (renderOther(null)!.props.onPress as () => void)();
++      setText(renderOther(null)!, "v2");
++      let expected = "v2";
++      if (mode === "locked" || mode === "locked-typing") {
++        clickAction(renderOther(null)!, "Send");
++        await flush();
++        expect(results).toEqual([false]);
++      }
++      if (mode === "locked-typing") {
++        setText(renderOther(null)!, "v2+");
++        expected = "v2+";
++      }
++
++      d.resolve();
++      await flush();
++      const afterAck = renderOther("v1");
++      expect(afterAck).not.toBeNull();
++      expect((afterAck!.props.children as El[])[0].props.value).toBe(expected);
++      expect(h.calls).toEqual([{ agentId: "agent-A", text: "v1" }]);
++      expect(queueOf("agent-A")).toEqual([]);
++
++      if (mode === "add-after") {
++        clickAction(afterAck!, "Add to reply");
++        expect(renderOther("v1")).toBeNull();
++        expect(queueOf("agent-A").map((item) => item.text)).toEqual(["v2"]);
++        continue;
++      }
++
++      h.sendImpl = async () => {
++        throw new Error("declined");
++      };
++      clickAction(afterAck!, "Send");
++      await flush();
++      const afterReject = renderOther("v1");
++      expect(afterReject).not.toBeNull();
++      expect((afterReject!.props.children as El[])[0].props.value).toBe(expected);
++      setText(afterReject!, `${expected}!`);
++      expect((renderOther("v1")!.props.children as El[])[0].props.value).toBe(`${expected}!`);
++    }
++  });
++
++  it("R4: FollowUps with deferred setState deducts A, keeps B after lock hit, sends only B next, and preserves clear+recheck", async () => {
++    const d = holdSend();
++    const rt = getContextValue("agent-A");
++    resetHooks([followState([])], { deferUpdates: true });
++    const renderFollow = () => {
++      beginRender();
++      h.useCustomHooks = true;
++      h.currentRuntime = rt;
++      return FollowUps({ props: { prompts: ["A", "B"] } }) as unknown as El;
++    };
++    const toggle = (idx: number) => {
++      const row = (renderFollow().props.children as El[])[0].props.children as El[];
++      ((row[idx].props.children as El[])[0].props.onPress as () => void)();
++    };
++    const pressSendSelected = () => {
++      const btn = ((renderFollow().props.children as El[])[1].props.children as El[])[0];
++      (btn.props.onPress as () => void)();
++    };
++
++    toggle(0);
++    flushHookUpdates();
++    pressSendSelected();
++    expect(h.calls).toEqual([{ agentId: "agent-A", text: "A" }]);
++
++    // Check B (deferred) and trigger a lock-blocked click while A is still pending.
++    toggle(1);
++    pressSendSelected();
++    d.resolve();
++    await flush();
++    flushHookUpdates();
++    expect(selectedIndices()).toEqual([1]);
++
++    // Next manual send carries only B and clears B on ACK.
++    h.sendImpl = async () => {};
++    pressSendSelected();
++    await flush();
++    flushHookUpdates();
++    expect(h.calls).toEqual([
++      { agentId: "agent-A", text: "A" },
++      { agentId: "agent-A", text: "B" },
++    ]);
++    expect(selectedIndices()).toEqual([]);
++
++    // Clear + recheck same item during flight keeps the rechecked item after old ACK.
++    const d2 = holdSend();
++    toggle(0);
++    flushHookUpdates();
++    pressSendSelected();
++    const clearBtn = ((renderFollow().props.children as El[])[1].props.children as El[])[1];
++    (clearBtn.props.onPress as () => void)();
++    flushHookUpdates();
++    toggle(0);
++    flushHookUpdates();
++    d2.resolve();
++    await flush();
++    flushHookUpdates();
++    expect(selectedIndices()).toEqual([0]);
++  });
++});
