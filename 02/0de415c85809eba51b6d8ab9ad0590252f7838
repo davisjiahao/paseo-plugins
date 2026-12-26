@@ -1,0 +1,21 @@
+paseo-assistant-lab/tests/watch-vertical-slice.test.ts
+  s_98be9d15e71e7e::t_fea4446977e1c8 20,32-37,90-91,114-131
+paseo-assistant-lab/tests/watch-w4-w5-card-coordination.test.ts
+  s_98be9d15e71e7e::t_a10f6978d54cf5 284,304-307,311-313,315,360-361
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "020de415c85809eba51b6d8ab9ad0590252f7838",
+  "prompts": {},
+  "sessions": {
+    "s_98be9d15e71e7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b0bd-b130-71e2-86d1-b85c6b8041eb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
