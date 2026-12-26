@@ -15,6 +15,7 @@ import { // 改动原因：引入零 RN 状态权重与归桶纯函数（DEC-SSF
   mostUrgent,
   workspaceBucket,
 } from "./sidebar-status";
+import { buildWorkspaceCwdConflictMap, type CwdConflictInfo } from "./cwd-conflict";
 
 export type SidebarSortMode = "status" | "default" | "recent_activity" | "newest" | "name"; // 改动原因：扩充 status 为五档侧栏排序枚举；业务背景：SSF-001 按状态排序（纯函数省参仍保 default）；影响范围：sidebar-model.ts、ui-store.ts、sidebar-sort-submit.ts
 
@@ -80,6 +81,8 @@ export interface AgentLike {
   readonly parentAgent?: { readonly id: string; readonly key?: string; readonly hostId?: string | null } | null;
   readonly parentAgentId?: string | null;
   readonly background?: boolean;
+  readonly internal?: boolean;
+  readonly archivedAt?: string | null;
   readonly labels?: Readonly<Record<string, string>>;
   readonly createdAt?: string | null;
   readonly lastActivityAt?: string | null;
@@ -1525,6 +1528,8 @@ export interface UnifiedWorkspaceEntry<
   readonly sourceBadge?: WorkspaceSourceBadge | null;
   /** 通用外部插件声明并归一化后的工作区徽标列表（透传自 `workspace.externalBadges`）。 */
   readonly externalBadges?: readonly ExternalWorkspaceBadge[];
+  /** 同目录并发冲突预警（纯前端基于活跃会话与无隔离 local Git 目录计算）。 */
+  readonly cwdConflict?: CwdConflictInfo;
 }
 
 /**
@@ -2575,6 +2580,11 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
 }): UnifiedSidebarModel<W, A> {
   // 先按完整父链确定归属，再移除已由助理承接的父行，让剩余子会话成为可见根。
   const groupedAgents = groupAgentsByWorkspace(workspaces, multiRepoMap, agents);
+  const cwdConflictByWorkspaceKey = buildWorkspaceCwdConflictMap({
+    workspaces,
+    agents,
+    multiRepoMap,
+  });
   // 构建全局存活会话键集合与全局 L1 from-agent 接力索引，供同区 L2 兜底与 D1/D3 接力溯源共用
   const globalLiveAgentKeys = new Set<string>();
   for (const agent of agents) {
@@ -3062,6 +3072,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       ? prep.repoSessionGroups.map((g) => ({ ...g, agentForest: enrichForest(g.agentForest) }))
       : [];
 
+    const cwdConflict = cwdConflictByWorkspaceKey.get(prep.scopedKey);
     const entry: UnifiedWorkspaceEntry<W, A> = {
       scopedKey: prep.scopedKey,
       workspace: prep.workspace,
@@ -3078,6 +3089,7 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
       ...(prep.workspace.externalBadges && prep.workspace.externalBadges.length > 0
         ? { externalBadges: prep.workspace.externalBadges }
         : {}),
+      ...(cwdConflict ? { cwdConflict } : {}),
     };
     assembledEntryByKey.set(prep.scopedKey, entry);
     return entry;

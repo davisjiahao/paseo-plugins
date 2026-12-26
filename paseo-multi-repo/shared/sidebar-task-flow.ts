@@ -142,6 +142,30 @@ export interface TaskFlowDailyItem {
   readonly updatedAtMs: number;
 }
 
+export interface TaskFlowCwdConflictPeer {
+  readonly id: string;
+  readonly title: string;
+  readonly status: "initializing" | "idle" | "running" | "error" | "closed";
+  readonly workspaceId: string;
+}
+
+export interface TaskFlowCwdConflict {
+  readonly severity: "warn" | "high";
+  readonly peerCount: number;
+  readonly writerCount: number;
+  readonly runningCount: number;
+  readonly crossWorkspace: boolean;
+  readonly peers: readonly TaskFlowCwdConflictPeer[];
+  readonly summaryLabel: string;
+  readonly detailText: string;
+}
+
+/** 任务流输入接受原始冲突对象，但投影进卡片前会剥离 cwd/workspaceIds 并脱敏标题。 */
+export interface TaskFlowCwdConflictInput extends TaskFlowCwdConflict {
+  readonly cwd?: string;
+  readonly workspaceIds?: readonly string[];
+}
+
 export interface TaskFlowCard {
   readonly key: string;
   readonly workspaceId: string;
@@ -161,6 +185,8 @@ export interface TaskFlowCard {
   readonly externalSource?: string;
   /** 外部任务点击后通过原子信箱转发的目标页面参数。 */
   readonly externalOpen?: ExternalTaskOpenTarget;
+  /** 同目录并发冲突预警（可选，纯前端计算）。 */
+  readonly cwdConflict?: TaskFlowCwdConflict;
   readonly sessions: readonly TaskFlowSessionRow[];
 }
 
@@ -198,6 +224,7 @@ export interface BuildTaskFlowModelInput {
   readonly workspaces: readonly TaskFlowWorkspaceInput[];
   readonly agentsByWorkspaceKey: ReadonlyMap<string, readonly TaskFlowAgentInput[]>;
   readonly multiRepoByWorkspaceKey: ReadonlyMap<string, MultiRepoMeta>;
+  readonly cwdConflictByWorkspaceKey?: ReadonlyMap<string, TaskFlowCwdConflictInput>;
   readonly chatWorkspaceKeys?: ReadonlySet<string>;
   readonly botsWorkspaceKeys?: ReadonlySet<string>;
   readonly managedBotDirs?: ReadonlySet<string>;
@@ -709,10 +736,10 @@ export function sanitizeTaskFlowText(raw: string | null | undefined, maxLen = 80
   if (!firstLine) return "";
 
   const cleaned = firstLine
-    // 剔除 Unix 绝对路径与常见 worktree 路径片段
+    // 先保留完整网址，避免把其中的 /Users/、/home/ 当作本机路径；删除路径时保留相邻正文和标点。
     .replace(
-      /(?:^|[\s([{"'`])(?:~|\/(?:Users|home|var|tmp|private|opt|srv|etc|Volumes|Workspace|workspace))\/[^\s)\]}"'`,;]+/g,
-      " ",
+      /(https?:\/\/[^\s<>"'`，。；：！？、（）【】“”‘’《》]+)|(^|[\s([{"'`:=,;，。；：！？、（）【】“”‘’《》\p{Script=Han}])(?:~|\/(?:Users|home|var|tmp|private|opt|srv|etc|Volumes|Workspace|workspace))\/[^\s)\]}"'`,;，。；：！？、（）【】“”‘’《》]+/gu,
+      "$1$2",
     )
     // 剔除 Windows 绝对路径
     .replace(/\b[A-Za-z]:(?:\\|\/)[^\s)\]}"'`,;]+/g, " ")
@@ -1348,6 +1375,36 @@ function mapExternalTaskToCard(item: ExternalTaskFeedItem): TaskFlowCard {
   };
 }
 
+function sanitizeTaskFlowCwdConflict(conflict: TaskFlowCwdConflictInput): TaskFlowCwdConflict {
+  const peers: TaskFlowCwdConflictPeer[] = conflict.peers.map((peer) => ({
+    id: peer.id,
+    title: sanitizeTaskFlowText(peer.title, 64) || "会话",
+    status: peer.status,
+    workspaceId: peer.workspaceId,
+  }));
+  const workspaceCount =
+    conflict.workspaceIds && conflict.workspaceIds.length > 0
+      ? conflict.workspaceIds.length
+      : new Set(peers.map((peer) => peer.workspaceId)).size;
+  const visiblePeers = peers.slice(0, 4);
+  const detailLines = [
+    `共享目录（共 ${conflict.peerCount} 个会话，${workspaceCount} 个工作区）：`,
+    ...visiblePeers.map((peer) => `• ${peer.title}（${peer.status}）`),
+    ...(conflict.peerCount > 4 ? [`…等共 ${conflict.peerCount} 个会话`] : []),
+    "建议新建 worktree 隔离开发，避免同目录并发覆盖",
+  ];
+  return {
+    severity: conflict.severity,
+    peerCount: conflict.peerCount,
+    writerCount: conflict.writerCount,
+    runningCount: conflict.runningCount,
+    crossWorkspace: conflict.crossWorkspace,
+    peers,
+    summaryLabel: sanitizeTaskFlowText(conflict.summaryLabel, 48) || `同目录并发 ${conflict.peerCount}`,
+    detailText: detailLines.join("\n"),
+  };
+}
+
 /**
  * 纯函数：将工作区、多仓规划态与关联会话按双轨契约分流为 `dailyItems` 与 4 组 `rdGroups`，
  * 严格收紧「已交付」、拆分 3 天自动降温项、保留完整多会话列表，并精确统计未入流纯空底层目录数。
@@ -1362,6 +1419,7 @@ export function buildTaskFlowModel({
   managedBotDirs,
   melosWatchBindings,
   externalTasks,
+  cwdConflictByWorkspaceKey,
   nowMs = Date.now(),
 }: BuildTaskFlowModelInput): TaskFlowModel {
   const dailyItems: TaskFlowDailyItem[] = [];
@@ -1384,6 +1442,8 @@ export function buildTaskFlowModel({
       continue;
     }
 
+    const rawCwdConflict = cwdConflictByWorkspaceKey?.get(wsKey);
+    const cwdConflict = rawCwdConflict ? sanitizeTaskFlowCwdConflict(rawCwdConflict) : undefined;
     const meta = multiRepoByWorkspaceKey.get(wsKey);
     const workspaceAgents = (agentsByWorkspaceKey.get(wsKey) ?? []).filter(
       (a) => !a.background && !isArchivedTaskFlowAgent(a),
@@ -1520,6 +1580,7 @@ export function buildTaskFlowModel({
           updatedAtMs,
           targetAction: "open_agent",
           targetAgentId: agent.id,
+          ...(cwdConflict ? { cwdConflict } : {}),
           sessions,
         });
       }
@@ -1567,6 +1628,7 @@ export function buildTaskFlowModel({
       updatedAtMs,
       targetAction: classified.targetAction,
       ...(classified.targetAgentId ? { targetAgentId: classified.targetAgentId } : {}),
+      ...(cwdConflict ? { cwdConflict } : {}),
       sessions,
     });
   }

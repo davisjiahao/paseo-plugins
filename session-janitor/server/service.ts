@@ -123,7 +123,11 @@ export class JanitorService {
       this.lastScanAt = new Date(this.now()).toISOString();
       this.error = null;
       if (!this.settings.enabled) return;
-      const candidates = this.rows().filter((r) => r.action !== "keep" && r.dueAt && Date.parse(r.dueAt) <= this.now()).slice(0, 5);
+      // 先归档再用剩余名额清理旧记录，稳定排序保留同类会话的原始顺序。
+      const candidates = this.rows()
+        .filter((r) => r.action !== "keep" && r.dueAt && Date.parse(r.dueAt) <= this.now())
+        .sort((a, b) => Number(b.action === "archive") - Number(a.action === "archive"))
+        .slice(0, 5);
       const deadline = this.now() + 30_000;
       for (const candidate of candidates) {
         this.check(generation);

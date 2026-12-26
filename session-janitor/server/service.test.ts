@@ -63,6 +63,19 @@ describe("automatic cleanup", () => {
     expect(f.saved().receipts).toEqual({});
     await f.service.stop();
   });
+  it.each([2, 6])("prioritizes %i due archives before filling the five slots with older deletions", async (count) => {
+    const old = Array.from({ length: 6 }, (_, i) => agent(`old-${i}`, { archivedAt: new Date(start - DAY).toISOString() }));
+    const finished = Array.from({ length: count }, (_, i) => agent(`child-${i}`, { parentId: "parent" }));
+    const f = fixture([...old, agent("parent"), ...finished]);
+    await f.service.configure(f.settings);
+    f.advance(4 * DAY);
+    await f.service.scanNow();
+    expect(f.saved().history.map(({ action, id }) => [action, id])).toEqual([
+      ...finished.map(({ id }) => ["archive", id]),
+      ...old.map(({ id }) => ["delete", id]),
+    ].slice(0, 5));
+    await f.service.stop();
+  });
   it("archives dormant finished children after observing an idle stored parent", async () => {
     const snapshots = [agent("parent"), agent("child", { parentId: "parent" })].map((a) => metadata({ ...a, labels: a.parentId ? { "paseo.parent-agent-id": a.parentId } : {},
       pendingPermissions: [], activeTurn: undefined } as unknown as PaseoAgent));

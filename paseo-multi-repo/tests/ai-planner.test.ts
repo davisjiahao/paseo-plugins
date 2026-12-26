@@ -53,6 +53,39 @@ function makeValidPlanJson(overrides: Record<string, unknown> = {}): string { //
   }); // 结束序列化
 } // 结束 makeValidPlanJson
 
+function createManualTimeoutHarness() { // 改动原因：提供确定性手动假时钟（CR-P1-08 / TC-MRA001-07）；业务背景：仅在确认已停至目标挂起点后触发硬超时，消除真实 60ms/20ms 墙钟在慢初始化或高负载下的抢跑竞态；影响范围：tests/ai-planner.test.ts
+  let callback: (() => void) | null = null; // 捕获硬超时回调
+  let cleared = false; // 跟踪定时器是否已提前清理
+  return {
+    setTimeoutFn: (fn: () => void) => {
+      callback = fn; // 保存回调由测例手动触发
+      cleared = false; // 每次注册重置清理状态
+      return 1; // 稳定假句柄
+    },
+    clearTimeoutFn: () => {
+      cleared = true; // 标记已释放
+    },
+    trigger: (label: string) => {
+      assert.ok(callback, `${label} 应已注册硬超时定时器`); // 确保已注册
+      assert.equal(cleared, false, `${label} 硬超时定时器不应在触发前被清理`); // 确保未被提前销毁
+      callback(); // 手动快进触发硬超时
+    },
+  };
+}
+
+async function waitForStageOrEarlyExit(stagePromise: Promise<void>, runPromise: Promise<void>, stageLabel: string): Promise<void> { // 改动原因：等待挂起点信号时联动早退检测（CR-P1-08 / TC-MRA001-07）；业务背景：避免任务提前结束后永久等待挂起点导致 Node 事件循环排空并取消后续用例；影响范围：tests/ai-planner.test.ts
+  let reached = false; // 标记是否真正进入挂起点
+  const trackedStage = stagePromise.then(() => {
+    reached = true;
+  });
+  const earlyExit = runPromise.then(() => {
+    if (!reached) {
+      throw new Error(`任务在进入 ${stageLabel} 前已提前结束`); // 立即显式失败
+    }
+  });
+  await Promise.race([trackedStage, earlyExit]);
+}
+
 function makeSettings(overrides: Partial<MultiRepoSettings["ai"]> = {}): MultiRepoSettings { // 构造测试设置对象
   return { // 合并默认与覆写
     ...DEFAULT_MULTI_REPO_SETTINGS, // 默认项
@@ -490,9 +523,14 @@ test("TC-MRA001-07: 两次非法输出 failed(invalid_plan_output) 与假时钟�
   assert.equal(invalidHarness.getArchiveCalls(), 1);
 
   // 2) 假时钟驱动硬超时 -> 终态 failed(timeout)，无 cancelled 事件，必归档
-  let scheduledTimeoutCb: (() => void) | null = null;
+  let enteredTurnResolve!: () => void; // 确定性等待进入 turn 挂起点
+  const enteredTurn = new Promise<void>((r) => { enteredTurnResolve = r; });
+  const manualTimeout = createManualTimeoutHarness();
   const timeoutHarness = createMockPlannerHarness({
-    onRunTurn: async () => new Promise(() => { /* 模拟挂起 turn 永不自行返回 */ }),
+    onRunTurn: async () => {
+      enteredTurnResolve(); // 确认已完成创建并真正停在规划 turn
+      return new Promise(() => { /* 模拟挂起 turn 永不自行返回 */ });
+    },
   });
   const timeoutEvents: AiPlanEvent[] = [];
   const runPromise = runAiPlanJob(
@@ -502,19 +540,14 @@ test("TC-MRA001-07: 两次非法输出 failed(invalid_plan_output) 与假时钟�
       paseo: timeoutHarness.paseo,
       settings: makeSettings(),
       hydratePlanFn: timeoutHarness.passthroughHydrate,
-      setTimeoutFn: (fn: () => void) => {
-        scheduledTimeoutCb = fn; // 捕获硬超时回调交由假时钟手动触发
-        return 1 as unknown as ReturnType<typeof setTimeout>;
-      },
-      clearTimeoutFn: () => { /* 假时钟清理 */ },
+      setTimeoutFn: manualTimeout.setTimeoutFn,
+      clearTimeoutFn: manualTimeout.clearTimeoutFn,
     },
   );
 
-  // 等待进入 planning 并注册假时钟超时器
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(scheduledTimeoutCb, "应已注册硬超时定时器");
-  (scheduledTimeoutCb as () => void)(); // 假时钟快进触发硬超时
+  // 确认已进入 planning turn 挂起点再触发假时钟（避免 20ms 固定睡眠抢跑在 agents.create 之前）
+  await waitForStageOrEarlyExit(enteredTurn, runPromise, "TC-MRA001-07 onRunTurn");
+  manualTimeout.trigger("TC-MRA001-07"); // 假时钟快进触发硬超时
   await runPromise;
 
   assert.equal(timeoutEvents.some((e) => e.type === "cancelled"), false, "硬超时绝不能发出 cancelled 事件");
@@ -813,7 +846,7 @@ test("CR-P1-08: Planner 启动阶段 ready 永不 resolve 与 create 迟到返�
     { push: async (ev) => { evReadyCancel.push(ev); }, signal: new AbortController().signal },
     { paseo: readyCancelPaseo, settings: makeSettings(), registry: regReadyCancel },
   );
-  await readySubEnteredPromise; // 确定性等待进入 timelineSub.ready 挂起点
+  await waitForStageOrEarlyExit(readySubEnteredPromise, runReadyCancel, "ready-cancel timeline.subscribe"); // 确定性等待进入 timelineSub.ready 挂起点（兼防早退挂死）
   const cancelRes = regReadyCancel.cancel("job-p108-ready-cancel"); // 主动取消
   assert.equal(cancelRes.accepted, true); // 确认取消已受理
   await runReadyCancel; // 等待主流程完全收尾
@@ -824,38 +857,64 @@ test("CR-P1-08: Planner 启动阶段 ready 永不 resolve 与 create 迟到返�
   assert.equal(cwdAfterReadyCancel, false, "archive() 完成后 tempCwd 必须已彻底清理");
 
   // 场景 2：timeline.ready 永不 resolve + 硬超时 -> 返回 failed(timeout) 且归档清理
+  let capturedCwdReadyTimeout = ""; // 记录超时场景临时 cwd
   let readyTimeoutArchived = false; // 记录超时归档
-  const readyTimeoutPaseo: AiPlannerPaseoApi = { // 复用桩仅覆写 archive 标记
+  let readyTimeoutSubEntered!: () => void; // 确认真正停到 timeline.ready 后再触发假时钟
+  const readyTimeoutSubEnteredPromise = new Promise<void>((r) => { readyTimeoutSubEntered = r; });
+  const readyManualTimeout = createManualTimeoutHarness();
+  const readyTimeoutPaseo: AiPlannerPaseoApi = { // 复用桩仅覆写 archive 标记与进入信号
     ...readyCancelPaseo,
     agents: {
-      create: async () => ({
-        id: "ag-ready-hang-timeout", // 句柄 ID
-        subscribe: () => () => {},
-        timeline: { subscribe: () => Object.assign(() => {}, { ready: new Promise<void>(() => {}) }), refetch: async () => ({ entries: [] }) }, // 改动原因：对齐真实 SDK timelineSub.ready 永久挂起；业务背景：验证硬超时兜底；影响范围：tests/ai-planner.test.ts
-        run: async () => ({ lastMessage: null }), // 补齐真实 AgentHandle.run 签名
-        respondToPermission: async () => {},
-        archive: async () => { readyTimeoutArchived = true; return { archivedAt: new Date().toISOString() }; }, // 改动原因：记录归档调用并返回真实 SDK { archivedAt }；业务背景：满足 AiPlannerAgentHandleLike 契约；影响范围：tests/ai-planner.test.ts
-      }),
+      create: async (opts) => {
+        capturedCwdReadyTimeout = opts.cwd; // 记录临时 cwd
+        return {
+          id: "ag-ready-hang-timeout", // 句柄 ID
+          subscribe: () => () => {},
+          timeline: {
+            subscribe: () => {
+              readyTimeoutSubEntered(); // 通知主测例已停在 timelineSub.ready
+              return Object.assign(() => {}, { ready: new Promise<void>(() => {}) }); // 对齐真实 SDK timelineSub.ready 永久挂起
+            },
+            refetch: async () => ({ entries: [] }),
+          },
+          run: async () => ({ lastMessage: null }), // 补齐真实 AgentHandle.run 签名
+          respondToPermission: async () => {},
+          archive: async () => { readyTimeoutArchived = true; return { archivedAt: new Date().toISOString() }; }, // 改动原因：记录归档调用并返回真实 SDK { archivedAt }；业务背景：满足 AiPlannerAgentHandleLike 契约；影响范围：tests/ai-planner.test.ts
+        };
+      },
     },
   }; // 结束 readyTimeoutPaseo
   const evReadyTimeout: AiPlanEvent[] = []; // 收集事件
-  await runAiPlanJob(
+  const runReadyTimeout = runAiPlanJob(
     { jobId: "job-p108-ready-timeout", requirementText: "测试 ready 挂起超时", autoCreate: false },
     { push: async (ev) => { evReadyTimeout.push(ev); }, signal: new AbortController().signal },
-    { paseo: readyTimeoutPaseo, settings: makeSettings(), setTimeoutFn: (fn) => setTimeout(fn, 60), clearTimeoutFn: (h) => clearTimeout(h as ReturnType<typeof setTimeout>) }, // 改动原因：改用 AiPlannerDeps.setTimeoutFn/clearTimeoutFn 注入 60ms 加速时钟（CR-P1-08）；业务背景：AiPlannerDeps 不含 hardTimeoutMs 字段；影响范围：tests/ai-planner.test.ts
+    { paseo: readyTimeoutPaseo, settings: makeSettings(), setTimeoutFn: readyManualTimeout.setTimeoutFn, clearTimeoutFn: readyManualTimeout.clearTimeoutFn }, // 改动原因：改用手动假时钟并在确认进入 ready 后触发（CR-P1-08）；业务背景：消除 60ms 真实墙钟早于 create/ready 抢跑；影响范围：tests/ai-planner.test.ts
   );
+  await waitForStageOrEarlyExit(readyTimeoutSubEnteredPromise, runReadyTimeout, "ready-timeout timeline.subscribe");
+  readyManualTimeout.trigger("ready-timeout"); // 确认停在 timeline.ready 后触发硬超时
+  await runReadyTimeout;
+  assert.equal(evReadyTimeout.some((e) => e.type === "cancelled"), false, "ready 挂起超时绝不能发出 cancelled 终态");
   assert.equal(evReadyTimeout.some((e) => e.type === "failed" && e.code === "timeout"), true, "ready 挂起超时必须发出 failed(timeout)");
   assert.equal(readyTimeoutArchived, true, "ready 超时后必须归档后台会话");
+  assert.equal(await fs.stat(capturedCwdReadyTimeout).then(() => true).catch(() => false), false, "ready 超时归档完成后 tempCwd 必须已清理");
 
   // 场景 3：agents.create 在取消与超时之后才迟到返回 -> 立即发出终态，迟到句柄到达后依然触发唯一归档并随后清理 tempCwd
   for (const mode of ["cancel", "timeout"] as const) { // 分别覆盖取消与超时两种迟到 create 场景
     let lateCreateResolve!: (handle: Awaited<ReturnType<AiPlannerPaseoApi["agents"]["create"]>>) => void; // 控时器
-    let lateCreateEntered!: () => void; // 改动原因：用确定性信号等待 agents.create 真正启动后再触发取消（CR-P1-08）；业务背景：消除 30ms 固定睡眠在并发下早于 create 的竞态；影响范围：tests/ai-planner.test.ts
+    let lateCreateEntered!: () => void; // 改动原因：用确定性信号等待 agents.create 真正启动后再触发取消/假时钟（CR-P1-08）；业务背景：消除固定睡眠与 60ms 墙钟早于 create 的竞态；影响范围：tests/ai-planner.test.ts
     const lateCreateEnteredPromise = new Promise<void>((r) => { lateCreateEntered = r; }); // 同步信号
     let lateCwd = ""; // 记录迟到场景的临时目录
     let lateArchiveCount = 0; // 记录迟到句柄归档次数
+    let lateArchiveFinished = false; // 记录 archive() 是否已完整返回
+    let cwdExistedWhenLateArchiveStarted = false; // 记录迟到归档开始时临时 cwd 仍在
     let lateArchiveDone!: () => void; // 归档完成信号
     const lateArchiveDonePromise = new Promise<void>((r) => { lateArchiveDone = r; }); // 等待归档完成
+    let lateRmCalls = 0; // 记录 rmFn 调用次数
+    let archiveFinishedBeforeLateRm = false; // 校验清理严格晚于归档完成
+    let lateRmError: unknown = null; // 记录 rmFn 异常
+    let lateCleanupDone!: () => void; // rmFn 真正完成清理的信号（替代 30ms 猜时睡眠）
+    const lateCleanupDonePromise = new Promise<void>((r) => { lateCleanupDone = r; });
+    const lateManualTimeout = mode === "timeout" ? createManualTimeoutHarness() : null;
     const latePaseo: AiPlannerPaseoApi = {
       ...readyCancelPaseo,
       agents: {
@@ -873,18 +932,40 @@ test("CR-P1-08: Planner 启动阶段 ready 永不 resolve 与 create 迟到返�
     const runLate = runAiPlanJob(
       { jobId: `job-p108-late-${mode}`, requirementText: `测试 create 迟到 ${mode}`, autoCreate: false },
       { push: async (ev) => { evLate.push(ev); }, signal: new AbortController().signal },
-      { paseo: latePaseo, settings: makeSettings(), registry: regLate, ...(mode === "timeout" ? { setTimeoutFn: (fn) => setTimeout(fn, 60), clearTimeoutFn: (h) => clearTimeout(h as ReturnType<typeof setTimeout>) } : {}) }, // 改动原因：超时分支注入 60ms 加速时钟（CR-P1-08）；业务背景：避免等待默认 90s 超时；影响范围：tests/ai-planner.test.ts
+      {
+        paseo: latePaseo,
+        settings: makeSettings(),
+        registry: regLate,
+        rmFn: (async (target: Parameters<typeof fs.rm>[0], rmOpts?: Parameters<typeof fs.rm>[1]) => {
+          lateRmCalls += 1;
+          archiveFinishedBeforeLateRm = lateArchiveFinished; // 校验归档完成先于清理
+          try {
+            return await fs.rm(target, rmOpts); // 保持真实目录删除语义
+          } catch (err) {
+            lateRmError = err;
+            throw err;
+          } finally {
+            lateCleanupDone(); // 确定性通知清理结束
+          }
+        }) as typeof fs.rm,
+        ...(lateManualTimeout ? { setTimeoutFn: lateManualTimeout.setTimeoutFn, clearTimeoutFn: lateManualTimeout.clearTimeoutFn } : {}), // 超时分支注入手动假时钟（CR-P1-08）
+      },
     );
-    await lateCreateEnteredPromise; // 确定性等待进入 agents.create 挂起点
+    await waitForStageOrEarlyExit(lateCreateEnteredPromise, runLate, `create-late-${mode} agents.create`); // 确定性等待进入 agents.create 挂起点
     if (mode === "cancel") { // 取消分支在进入 create 后主动取消
-      regLate.cancel(`job-p108-late-${mode}`); // 取消挂起中的 create
-    } // 结束取消触发
+      const cancelResLate = regLate.cancel(`job-p108-late-${mode}`); // 取消挂起中的 create
+      assert.equal(cancelResLate.accepted, true, "create 挂起期间主动取消必须被受理");
+    } else { // 超时分支确认进入 create 后触发假时钟
+      lateManualTimeout!.trigger(`create-late-${mode}`);
+    } // 结束取消/超时触发
     await runLate; // 不应被挂起的 create 永久阻塞
     if (mode === "cancel") { // 校验取消终态
       assert.equal(evLate.some((e) => e.type === "cancelled"), true, "create 挂起取消应立即返回 cancelled");
     } else { // 校验超时终态
+      assert.equal(evLate.some((e) => e.type === "cancelled"), false, "create 挂起超时绝不能发出 cancelled 终态");
       assert.equal(evLate.some((e) => e.type === "failed" && e.code === "timeout"), true, "create 挂起超时应立即返回 failed(timeout)");
     } // 结束终态校验
+    assert.equal(lateRmCalls, 0, `create 尚未返回前 (${mode}) 不得提前调用 rmFn`);
     assert.equal(await fs.stat(lateCwd).then(() => true).catch(() => false), true, "create 尚未返回前应暂留 tempCwd 等待迟到句柄归档");
     lateCreateResolve({ // 此时模拟底层 create 迟到返回句柄
       id: `ag-late-${mode}`,
@@ -894,13 +975,20 @@ test("CR-P1-08: Planner 启动阶段 ready 永不 resolve 与 create 迟到返�
       respondToPermission: async () => {},
       archive: async () => { // 迟到句柄必须被归档并返回真实 SDK { archivedAt }
         lateArchiveCount += 1; // 计数
+        cwdExistedWhenLateArchiveStarted = await fs.stat(lateCwd).then(() => true).catch(() => false); // 校验归档开始前未提前删目录
+        await new Promise((r) => setImmediate(r)); // 保持真实异步归档边界（无墙钟睡眠）
+        lateArchiveFinished = true; // 标记归档完成
         lateArchiveDone(); // 发出完成信号
         return { archivedAt: new Date().toISOString() }; // 改动原因：补齐 archivedAt 返回字段满足类型契约；业务背景：消除 TS2322；影响范围：tests/ai-planner.test.ts
       },
     });
     await lateArchiveDonePromise; // 等待迟到归档完成
-    await new Promise((r) => setTimeout(r, 30)); // 等待延迟清理落盘
+    await lateCleanupDonePromise; // 确定性等待迟到归档后的 rmFn 真正完成清理
     assert.equal(lateArchiveCount, 1, `create 迟到 (${mode}) 返回的句柄必须恰归档 1 次`);
+    assert.equal(cwdExistedWhenLateArchiveStarted, true, `create 迟到 (${mode}) archive() 开始前 tempCwd 不得被提前清理`);
+    assert.equal(lateRmCalls, 1, `create 迟到 (${mode}) 归档完成后应恰清理 tempCwd 1 次`);
+    assert.equal(archiveFinishedBeforeLateRm, true, `create 迟到 (${mode}) 必须等待 archive() 完成后再调用 rmFn`);
+    assert.equal(lateRmError, null, `create 迟到 (${mode}) rmFn 清理不应抛错`);
     assert.equal(await fs.stat(lateCwd).then(() => true).catch(() => false), false, `迟到归档完成后 (${mode}) tempCwd 必须已清理`);
   } // 结束双场景循环
 
@@ -909,6 +997,7 @@ test("CR-P1-08: Planner 启动阶段 ready 永不 resolve 与 create 迟到返�
     let listModelsEntered!: () => void; // 确定性同步信号
     const listModelsEnteredPromise = new Promise<void>((r) => { listModelsEntered = r; }); // 等待进入 listModels
     const createdTempDirs: string[] = []; // 记录 mkdtemp 实际创建的全部临时目录
+    const listModelsManualTimeout = mode === "timeout" ? createManualTimeoutHarness() : null;
     const hangingModelsPaseo: AiPlannerPaseoApi = { // 构造 listModels 永不 resolve 的测试桩
       providers: {
         listAvailable: async () => ({ providers: [{ provider: "antigravity", available: true }] }), // 可用 Provider
@@ -936,18 +1025,21 @@ test("CR-P1-08: Planner 启动阶段 ready 永不 resolve 与 create 迟到返�
           createdTempDirs.push(dir); // 记录路径
           return dir; // 返回目录
         }) as typeof fs.mkdtemp, // 结束监听
-        ...(mode === "timeout" ? { setTimeoutFn: (fn) => setTimeout(fn, 60), clearTimeoutFn: (h) => clearTimeout(h as ReturnType<typeof setTimeout>) } : {}), // 超时分支注入 60ms 加速时钟
+        ...(listModelsManualTimeout ? { setTimeoutFn: listModelsManualTimeout.setTimeoutFn, clearTimeoutFn: listModelsManualTimeout.clearTimeoutFn } : {}), // 超时分支注入手动假时钟（CR-P1-08）
       },
     ); // 启动任务
-    await listModelsEnteredPromise; // 等待确实进入 listModels 挂起点
+    await waitForStageOrEarlyExit(listModelsEnteredPromise, runHang, `listModels-${mode} providers.listModels`); // 等待确实进入 listModels 挂起点
     if (mode === "cancel") { // 取消分支主动取消任务
       const cancelResHang = regHang.cancel(`job-p108-listmodels-${mode}`); // 触发取消
       assert.equal(cancelResHang.accepted, true, "listModels 挂起期间主动取消必须被受理"); // 受理断言
-    } // 结束取消分支
+    } else { // 超时分支确认停在 listModels 后触发假时钟
+      listModelsManualTimeout!.trigger(`listModels-${mode}`);
+    } // 结束取消/超时分支
     await runHang; // 必须在有界时间内结束而不被 listModels 永久阻塞
     if (mode === "cancel") { // 校验取消终态
       assert.equal(evHang.some((e) => e.type === "cancelled"), true, "listModels 挂起取消必须发出 cancelled 终态");
     } else { // 校验硬超时终态
+      assert.equal(evHang.some((e) => e.type === "cancelled"), false, "listModels 挂起硬超时绝不能发出 cancelled 终态");
       assert.equal(evHang.some((e) => e.type === "failed" && e.code === "timeout"), true, "listModels 挂起硬超时必须发出 failed(timeout) 终态");
     } // 结束终态校验
     assert.equal(createdTempDirs.length, 0, `listModels 挂起 (${mode}) 退出后应零临时目录创建`); // 零创建断言

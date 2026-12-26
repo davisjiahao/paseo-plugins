@@ -1460,7 +1460,7 @@ test("Bot defaultTrack 持久化与隔离红线：外部 paseo-bots 仅写本地
   }
 });
 
-test("Bot 新建会话性能与反馈：跳过冗余元数据写入、同步防重入锁与按 Bot 粒度 Loader2 创建态", async () => {
+test("Bot 新建会话性能与反馈：跳过冗余元数据写入、同步防重入锁与按 Bot 粒度 RefreshCw 创建态", async () => {
   const { buildMissingWorkspaceMetadataPatch } = await import("../client/sidebar/bots-teams-model");
   // 1. 已有相同键值时返回 null，避免触发冗余 workspace.metadata.update.request
   assert.equal(
@@ -1483,7 +1483,7 @@ test("Bot 新建会话性能与反馈：跳过冗余元数据写入、同步防�
     { "paseo.taskTrack": "daily" },
   );
 
-  // 3. BotsUnifiedSection 在 creatingBotId 命中时强制展示操作区并将对应 Bot 的 + 切为 Loader2
+  // 3. BotsUnifiedSection 在 creatingBotId 命中时强制展示操作区并将对应 Bot 的 + 切为 RefreshCw
   const { BotsUnifiedSection } = await import("../client/sidebar/BotsAndTeamsSidebarSection");
   const g = globalThis as Record<string, unknown>;
   g[stateSlotsKey] = [];
@@ -1555,7 +1555,7 @@ test("Bot 新建会话性能与反馈：跳过冗余元数据写入、同步防�
   assert.ok(botBBtn, "未选中的创建中 Bot 必须保持行内创建按钮可见");
   assert.equal(botBBtn?.props?.accessibilityLabel, "正在为 评审助手 新建会话...");
   const botBChild = botBBtn?.props?.children as { props?: { name?: string } } | undefined;
-  assert.equal(botBChild?.props?.name, "Loader2");
+  assert.equal(botBChild?.props?.name, "RefreshCw");
 
   const botABtn = nodes.find((n) => n.props?.testID === "sidebar-bot-new-session-btn");
   assert.ok(botABtn);

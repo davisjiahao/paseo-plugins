@@ -125,6 +125,7 @@ import {
   type TaskTrack,
 } from "../../shared/sidebar-task-flow";
 import { TaskFlowSidebar } from "./TaskFlowSidebar";
+import { buildWorkspaceCwdConflictMap, type CwdConflictInfo } from "./cwd-conflict";
 import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots + 项目工作区）
 import { assistantGroup, assistantFolderPreference } from "./assistant-rows";
 import { PersonalAssistantSection } from "./PersonalAssistantSection"; // 筛选栏上方单层「个人助理」卡片 + 独立会话管理面板
@@ -1497,6 +1498,13 @@ function DerivedWorkspaceBranch({
                 : undefined
             }
           />
+          <CwdConflictBadge
+            conflict={entry.cwdConflict}
+            workspaceId={ws.id}
+            themeColors={themeColors}
+            palette={palette}
+            compact={compactLayout}
+          />
           {caption ? (
             <Pressable
               hitSlop={8}
@@ -1864,6 +1872,96 @@ export function ExternalBadgeRow({
 }
 
 /**
+ * 同目录并发冲突预警紧凑胶囊（复用 ExternalBadgeRow 色板与 Icon，不撑高 36px 标题行）。
+ * 点击切换展开共享目录会话明细与切换 worktree 建议，并阻止冒泡避免误触打开工作区/会话。
+ */
+function CwdConflictBadge({
+  conflict,
+  workspaceId,
+  themeColors,
+  palette,
+  compact = false,
+  style,
+}: {
+  readonly conflict?: CwdConflictInfo;
+  readonly workspaceId: string;
+  readonly themeColors?: PluginTheme["colors"];
+  readonly palette: AtriumPalette;
+  readonly compact?: boolean;
+  readonly style?: ViewStyle;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (!conflict) return null;
+  const colors = resolveExternalBadgeThemeColors(themeColors, palette);
+  const tonePalette = resolveExternalBadgeTonePalette(
+    conflict.severity === "high" ? "bad" : "warn",
+    colors,
+  );
+  return (
+    <View style={[{ gap: 3, minWidth: 0, alignItems: "flex-start" }, style]}>
+      <Pressable
+        testID={`cwd-conflict-badge-${workspaceId}`}
+        accessibilityRole="button"
+        accessibilityLabel={`${conflict.summaryLabel}，${conflict.detailText}`}
+        accessibilityHint="点按查看共享目录会话明细"
+        aria-expanded={expanded}
+        accessibilityState={{ expanded }}
+        hitSlop={compact ? { top: 6, bottom: 6, left: 2, right: 2 } : { top: 4, bottom: 4, left: 1, right: 1 }}
+        onPress={(e) => {
+          e.stopPropagation();
+          setExpanded((prev) => !prev);
+        }}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 3,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: tonePalette.border,
+          backgroundColor: tonePalette.bg,
+          paddingHorizontal: 6,
+          paddingVertical: compact ? 2 : 1,
+          maxWidth: compact ? 180 : 148,
+          minWidth: 0,
+          opacity: pressed ? 0.72 : 1,
+        })}
+      >
+        <Icon name="AlertTriangle" size={10} color={tonePalette.text} />
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 10,
+            fontWeight: "600",
+            color: tonePalette.text,
+            flexShrink: 1,
+          }}
+        >
+          {conflict.summaryLabel}
+        </Text>
+      </Pressable>
+      {expanded ? (
+        <View
+          testID={`cwd-conflict-detail-${workspaceId}`}
+          style={{
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: tonePalette.border,
+            backgroundColor: tonePalette.bg,
+            paddingHorizontal: 6,
+            paddingVertical: 4,
+            maxWidth: "100%",
+          }}
+        >
+          <Text style={{ fontSize: 10, lineHeight: 14, color: tonePalette.text }}>
+            {conflict.detailText}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/**
  * MRH-001 方案 C1：D2 嵌套子工作区行（先 FolderGit2 图标再箭头 + WorktreeBadge + Plus/MoreHorizontal，严禁在 Plus 旁直接暴露工作区 Archive）。
  */
 function NestedChildWorkspaceBranch({
@@ -2162,6 +2260,13 @@ function NestedChildWorkspaceBranch({
                 ? (badge) => onOpenExternalBadgePanel(ws, badge)
                 : undefined
             }
+          />
+          <CwdConflictBadge
+            conflict={entry.cwdConflict}
+            workspaceId={ws.id}
+            themeColors={themeColors}
+            palette={palette}
+            compact={compactLayout}
           />
         </View>
       </Pressable>
@@ -2560,6 +2665,7 @@ function ExternalTaskFeedWatcher({
 export function MultiRepoWorkspaceSection({
   workspace,
   meta,
+  cwdConflict,
   unassignedAgentForest, // MSG-001：聚合工作区上半区渲染的未归位/跨仓会话森林（CONTRACT-MSG001-05）
   repoSessionGroups, // MSG-001：按 meta.repos 顺序排列的各子仓归位会话分组列表（CONTRACT-MSG001-05）
   collapsed,
@@ -2605,6 +2711,7 @@ export function MultiRepoWorkspaceSection({
 }: {
   readonly workspace: SidebarWorkspaceItem;
   readonly meta: MultiRepoMeta;
+  readonly cwdConflict?: CwdConflictInfo;
   readonly unassignedAgentForest: readonly AgentTreeNode<SidebarAgentItem>[]; // 聚合区会话森林
   readonly repoSessionGroups: readonly MultiRepoSessionGroup<SidebarAgentItem>[]; // 每仓会话分组
   readonly collapsed: boolean;
@@ -2951,6 +3058,14 @@ export function MultiRepoWorkspaceSection({
             ? (badge) => onOpenExternalBadgePanel(workspace, badge)
             : undefined
         }
+      />
+      <CwdConflictBadge
+        conflict={cwdConflict}
+        workspaceId={workspace.id}
+        themeColors={themeColors}
+        palette={palette}
+        compact={compactLayout}
+        style={{ paddingLeft: 32, paddingRight: 8, marginBottom: 4 }}
       />
 
       {/* L2 层级（MSG-001 Q4 拓扑）：上半区渲染聚合未归位会话树，下半区按子仓分组渲染子仓行及下挂会话树 */}
@@ -3984,6 +4099,7 @@ const REMOTE_ARCHIVE_BLOCKED_MESSAGE = "无法确认远程主机的多仓分类�
 export function SingleWorkspaceRow({
   workspace,
   meta,
+  cwdConflict,
   capabilities,
   agentForest,
   childWorkspaces,
@@ -4023,6 +4139,7 @@ export function SingleWorkspaceRow({
 }: {
   readonly workspace: SidebarWorkspaceItem;
   readonly meta: MultiRepoMeta | null;
+  readonly cwdConflict?: CwdConflictInfo;
   readonly capabilities: WorkspaceCapabilities; // P1-4: 1-repo 聚合工作区保持单仓外观但保留聚合操作菜单
   readonly agentForest: readonly AgentTreeNode<SidebarAgentItem>[];
   readonly childWorkspaces?: readonly UnifiedWorkspaceEntry<SidebarWorkspaceItem, SidebarAgentItem>[];
@@ -4276,6 +4393,13 @@ export function SingleWorkspaceRow({
                   ? (badge) => onOpenExternalBadgePanel(workspace, badge)
                   : undefined
               }
+            />
+            <CwdConflictBadge
+              conflict={cwdConflict}
+              workspaceId={workspace.id}
+              themeColors={themeColors}
+              palette={palette}
+              compact={compactLayout}
             />
 
             {caption ? (
@@ -4597,6 +4721,13 @@ export function SingleWorkspaceRow({
                 ? (badge) => onOpenExternalBadgePanel(workspace, badge)
                 : undefined
             }
+          />
+          <CwdConflictBadge
+            conflict={cwdConflict}
+            workspaceId={workspace.id}
+            themeColors={themeColors}
+            palette={palette}
+            compact={compactLayout}
           />
         </View>
       </Pressable>
@@ -5325,6 +5456,7 @@ export function MultiRepoSidebar({
         projectDisplayName: w.projectDisplayName ?? "",
         projectRootPath: w.projectRootPath ?? "",
         directory: w.directory,
+        projectKind: w.projectKind,
         kind: w.kind,
         name: w.name,
         title: w.title,
@@ -5334,6 +5466,7 @@ export function MultiRepoSidebar({
         createdAt: w.createdAt,
         lastPromptAt: w.lastPromptAt,
         ...(w.background ? { background: true } : {}),
+        ...(w.archivingAt ? { archivingAt: w.archivingAt } : {}),
         parentWorkspace: w.parentWorkspace ? { id: w.parentWorkspace.id, key: w.parentWorkspace.key } : null,
         ...(externalBadges.length > 0 ? { externalBadges } : {}),
         ...(hasTaskFlowMeta ? { metadata: taskFlowMeta } : {}),
@@ -5457,6 +5590,8 @@ export function MultiRepoSidebar({
         attentionReason: a.attentionReason,
         parentAgent: a.parentAgent ? { id: a.parentAgent.id, key: a.parentAgent.key, hostId: a.parentAgent.hostId } : null,
         parentAgentId: a.parentAgentId,
+        ...(a.background ? { background: true } : {}),
+        ...((a as { internal?: boolean }).internal === true ? { internal: true } : {}),
         archivedAt: (a as { archivedAt?: string | null }).archivedAt ?? null,
         // 兼容可选的当前轮起点；不以创建时间或最后活跃时间兜底。
         currentTurnStartedAt: "currentTurnStartedAt" in a && typeof a.currentTurnStartedAt === "string"
@@ -7041,6 +7176,11 @@ export function MultiRepoSidebar({
           hostId: currentHostId,
         }
       : undefined;
+    const cwdConflictByWorkspaceKey = buildWorkspaceCwdConflictMap({
+      workspaces: mergedTaskFlowWorkspaces,
+      agents: taskFlowAgents,
+      multiRepoMap,
+    });
     return buildTaskFlowModel({
       workspaces: enrichedTaskFlowWorkspaces,
       assistantAgentKeys: assistantRows.assistantAgentKeys,
@@ -7051,6 +7191,7 @@ export function MultiRepoSidebar({
       managedBotDirs,
       melosWatchBindings,
       externalTasks,
+      cwdConflictByWorkspaceKey,
     });
   }, [
     agents,
@@ -7510,6 +7651,7 @@ export function MultiRepoSidebar({
           key={wsKey}
           workspace={entry.workspace}
           meta={entry.meta}
+          cwdConflict={entry.cwdConflict}
           capabilities={capabilities}
           agentForest={entry.agentForest}
           childWorkspaces={entry.childWorkspaces}
@@ -7613,6 +7755,7 @@ export function MultiRepoSidebar({
           key={wsKey}
           workspace={entry.workspace}
           meta={entry.meta}
+          cwdConflict={entry.cwdConflict}
           unassignedAgentForest={entry.unassignedAgentForest} // MSG-001：传递聚合区未归位会话森林供上半区渲染
           repoSessionGroups={entry.repoSessionGroups} // MSG-001：传递各子仓归位会话分组供下半区挂载
           collapsed={Boolean(uiState.collapsedMultiWorkspaces[wsKey])}

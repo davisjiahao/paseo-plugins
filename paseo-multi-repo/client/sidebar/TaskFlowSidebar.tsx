@@ -8,6 +8,7 @@ import {
   formatDchatRelativeTime,
   isPerSessionTaskFlowCard,
   isTaskFlowCardSelected,
+  sanitizeTaskFlowText,
   stripLeadingIssueIdentifier,
   type DchatTwinSidebarSummary,
   type DchatTwinSummaryUrgentItem,
@@ -168,6 +169,7 @@ export function TaskFlowSidebar({
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Readonly<Record<string, true>>>({});
   const [cooledExpanded, setCooledExpanded] = useState(false);
+  const [expandedConflictKeys, setExpandedConflictKeys] = useState<Readonly<Record<string, true>>>({});
   const [collapsedMultiSessions, setCollapsedMultiSessions] = useState<
     Readonly<Record<string, true>>
   >({});
@@ -205,10 +207,36 @@ export function TaskFlowSidebar({
     });
   };
 
+  const toggleConflictExpanded = (cardKey: string) => {
+    setExpandedConflictKeys((prev) => {
+      if (prev[cardKey]) {
+        const next = { ...prev };
+        delete next[cardKey];
+        return next;
+      }
+      return { ...prev, [cardKey]: true };
+    });
+  };
+
   const renderRdCard = (card: TaskFlowCard, dimmed = false) => {
     const isPerSessionCard = isPerSessionTaskFlowCard(card);
     const isSelected = isTaskFlowCardSelected(card, activeWorkspaceKey, activeAgentKey);
     const cardToneColor = resolveToneColor(card.statusTone, palette);
+    const conflict = card.cwdConflict;
+    const conflictSummary = conflict
+      ? sanitizeTaskFlowText(conflict.summaryLabel, 48) || `同目录并发 ${conflict.peerCount}`
+      : "";
+    const conflictDetail = conflict
+      ? conflict.detailText
+          .split(/\r?\n/)
+          .map((line) => sanitizeTaskFlowText(line, 120))
+          .filter(Boolean)
+          .join("\n")
+      : "";
+    const conflictColor = conflict
+      ? resolveToneColor(conflict.severity === "high" ? "danger" : "warning", palette)
+      : palette.warning;
+    const conflictExpanded = Boolean(conflict && expandedConflictKeys[card.key]);
     const hasMultiSessions = card.sessions.length >= 2;
     const sessionsExpanded = hasSearchQuery || !collapsedMultiSessions[card.key];
     const displayTitle =
@@ -289,6 +317,37 @@ export function TaskFlowSidebar({
                   </Text>
                 </View>
               ) : null}
+              {conflict ? (
+                <Pressable
+                  testID={`task-flow-cwd-conflict-${card.workspaceId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${conflictSummary}，${conflictDetail}`}
+                  accessibilityHint="点按查看共享目录会话明细"
+                  aria-expanded={conflictExpanded}
+                  accessibilityState={{ expanded: conflictExpanded }}
+                  hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    toggleConflictExpanded(card.key);
+                  }}
+                  style={({ pressed }) => [
+                    styles.externalSourceBadge,
+                    {
+                      borderColor: conflictColor,
+                      backgroundColor: palette.background,
+                      opacity: pressed ? 0.72 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="AlertTriangle" size={9} color={conflictColor} />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.externalSourceBadgeText, { color: conflictColor }]}
+                  >
+                    {conflictSummary}
+                  </Text>
+                </Pressable>
+              ) : null}
               <Text
                 numberOfLines={1}
                 ellipsizeMode="tail"
@@ -314,6 +373,23 @@ export function TaskFlowSidebar({
               </View>
             ) : null}
           </Pressable>
+
+          {conflict && conflictExpanded ? (
+            <View
+              testID={`task-flow-cwd-conflict-detail-${card.workspaceId}`}
+              style={[
+                styles.cwdConflictDetail,
+                {
+                  borderColor: conflictColor,
+                  backgroundColor: palette.background,
+                },
+              ]}
+            >
+              <Text style={[styles.cwdConflictDetailText, { color: conflictColor }]}>
+                {conflictDetail}
+              </Text>
+            </View>
+          ) : null}
 
           {hasMultiSessions ? (
             <View style={[styles.subSessionWrap, { borderTopColor: palette.guide }]}>
@@ -1364,6 +1440,19 @@ const styles = StyleSheet.create({
   externalSourceBadgeText: {
     fontSize: 9,
     fontWeight: "700",
+  },
+  cwdConflictDetail: {
+    marginHorizontal: 8,
+    marginBottom: 6,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    minWidth: 0,
+  },
+  cwdConflictDetailText: {
+    fontSize: 10,
+    lineHeight: 14,
   },
   cardStatusText: {
     flex: 1,

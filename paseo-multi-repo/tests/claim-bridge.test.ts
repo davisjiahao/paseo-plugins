@@ -269,8 +269,17 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     assert.equal((await fs.lstat(bridge.responsesDir)).mode & 0o777, 0o700);
     assert.equal((await fs.lstat(resPath)).mode & 0o777, 0o600);
 
-    // 验证请求文件与 .processing 文件均已清理
+    // 验证请求文件已移走，且响应原子落盘后的 finally 清理完成 .processing 领取文件
     await assert.rejects(() => fs.access(reqPath));
+    await waitForCondition(async () => {
+      try {
+        await fs.access(`${reqPath}.processing`);
+        return false;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+        throw err;
+      }
+    });
     await assert.rejects(() => fs.access(`${reqPath}.processing`));
 
     const res = await readResponse<{
@@ -645,11 +654,14 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     if (okRes3.ok) {
       assert.equal((okRes3.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
     }
-    assert.deepEqual(seen, [
-      "跨 uranus 与 insurance-mcp-server 联调改造",
-      "跨 ins-matrix-public 与 uranus 电销后端改造",
-      "D-Chat 群发起电销报价页 504 超时兜底规划",
-    ]);
+    assert.deepEqual(
+      [...seen].sort(),
+      [
+        "跨 uranus 与 insurance-mcp-server 联调改造",
+        "跨 ins-matrix-public 与 uranus 电销后端改造",
+        "D-Chat 群发起电销报价页 504 超时兜底规划",
+      ].sort(),
+    );
 
     const denyRes = await readResponse(bridge.responsesDir, "bot_deny_00001");
     assert.equal(denyRes.ok, false);

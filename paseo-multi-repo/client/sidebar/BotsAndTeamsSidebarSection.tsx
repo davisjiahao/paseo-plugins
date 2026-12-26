@@ -313,7 +313,7 @@ export function BotsUnifiedSection<
                         ],
                       };
                       const newSessionIcon = isCreatingThisBot ? (
-                        <Icon name="Loader2" size={14} color={palette.accent} />
+                        <Icon name="RefreshCw" size={14} color={palette.accent} />
                       ) : (
                         <Icon name="Plus" size={14} color={palette.foreground} />
                       );
@@ -433,7 +433,7 @@ export function BotsUnifiedSection<
                             ]}
                           >
                             <Icon
-                              name={isCreatingThisBot ? "Loader2" : "Plus"}
+                              name={isCreatingThisBot ? "RefreshCw" : "Plus"}
                               size={11}
                               color={palette.accent}
                             />
