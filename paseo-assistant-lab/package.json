@@ -1,0 +1,31 @@
+{
+  "name": "paseo-assistant-lab",
+  "private": true,
+  "version": "0.1.0",
+  "description": "余光 P0 隔离实验 Paseo 插件：原生会话后台投递卡片、可核对依据、发布跟进与受控追问。",
+  "files": [
+    "paseo-plugin.json",
+    "README.md",
+    "VERIFICATION.md",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}
