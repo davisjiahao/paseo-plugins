@@ -220,7 +220,7 @@ describe("Provider Quota · 官方白名单路由与 Parser 实测", () => {
     const internalRelay = resolveOfficialQuotaTarget(
       makeStoredAccount({
         accountId: "intra_1",
-        baseUrl: "https://llm-proxy.intra.xiaojukeji.com/v1",
+        baseUrl: "https://llm-proxy.example.com/v1",
       }),
     );
     assert.equal(internalRelay.kind, "static");

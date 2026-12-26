@@ -387,8 +387,8 @@ async function reverifyReferenceReadonlyBeforeSend(
 }
 
 interface InFlightPlanRecord {
-  readonly melosIssueId?: string;
-  readonly melosIssueIdentifier?: string;
+  readonly externalIssueId?: string;
+  readonly externalIssueIdentifier?: string;
   readonly ledMode?: AssistantLedMode;
   readonly promise: Promise<AssistantPlanWorkspaceOutput>;
 }
@@ -1036,29 +1036,29 @@ async function findActiveAssistantWorkspaceByTaskKey(
 
 function assertNoTaskConflict(
   existing: {
-    readonly melosIssueId?: string;
-    readonly melosIssueIdentifier?: string;
+    readonly externalIssueId?: string;
+    readonly externalIssueIdentifier?: string;
     readonly assistantOrigin?: AssistantRouteOrigin;
     readonly ledMode?: AssistantLedMode;
   },
   incoming: {
-    readonly melosIssueId?: string;
-    readonly melosIssueIdentifier?: string;
+    readonly externalIssueId?: string;
+    readonly externalIssueIdentifier?: string;
     readonly ledMode?: AssistantLedMode;
   },
 ): void {
-  if (existing.melosIssueId && incoming.melosIssueId && existing.melosIssueId !== incoming.melosIssueId) {
+  if (existing.externalIssueId && incoming.externalIssueId && existing.externalIssueId !== incoming.externalIssueId) {
     throw new Error(
-      `[ASSISTANT_ROUTE_CONFLICT] 同 taskKey 已绑定不同 Melos 工单（已存在 ${existing.melosIssueId}，传入 ${incoming.melosIssueId}），拒绝误合并`,
+      `[ASSISTANT_ROUTE_CONFLICT] 同 taskKey 已绑定不同外部工单（已存在 ${existing.externalIssueId}，传入 ${incoming.externalIssueId}），拒绝误合并`,
     );
   }
   if (
-    existing.melosIssueIdentifier &&
-    incoming.melosIssueIdentifier &&
-    existing.melosIssueIdentifier.toUpperCase() !== incoming.melosIssueIdentifier.toUpperCase()
+    existing.externalIssueIdentifier &&
+    incoming.externalIssueIdentifier &&
+    existing.externalIssueIdentifier.toUpperCase() !== incoming.externalIssueIdentifier.toUpperCase()
   ) {
     throw new Error(
-      `[ASSISTANT_ROUTE_CONFLICT] 同 taskKey 已绑定不同 Melos 单号（已存在 ${existing.melosIssueIdentifier}，传入 ${incoming.melosIssueIdentifier}），拒绝误合并`,
+      `[ASSISTANT_ROUTE_CONFLICT] 同 taskKey 已绑定不同外部单号（已存在 ${existing.externalIssueIdentifier}，传入 ${incoming.externalIssueIdentifier}），拒绝误合并`,
     );
   }
   const existingLedMode = existing.ledMode ?? existing.assistantOrigin?.ledMode;
@@ -1200,7 +1200,7 @@ export function buildAssistantWorkspaceSnapshot(params: {
   }
 
   const panel = planningPhase === "planning" || planningPhase === "proposal_ready" ? "planning" : "workspace";
-  const hasMelos = Boolean(meta.melosIssueId || meta.melosIssueIdentifier || meta.melosProjectAlias);
+  const hasExternal = Boolean(meta.externalIssueId || meta.externalIssueIdentifier || meta.externalProjectAlias);
   const memberByRepoId = new Map((meta.projectState?.members ?? []).map((m) => [m.repoId, m]));
 
   // 若 planningSession 已失败但 projectState.stage 尚未刷新，在对外投影中确保呈现 failed 而非成功 planning；
@@ -1257,12 +1257,12 @@ export function buildAssistantWorkspaceSnapshot(params: {
       ...(preferredAgentId ? { agentId: preferredAgentId } : {}),
       panel,
     },
-    ...(hasMelos
+    ...(hasExternal
       ? {
-          melos: {
-            ...(meta.melosIssueId ? { issueId: meta.melosIssueId } : {}),
-            ...(meta.melosIssueIdentifier ? { issueIdentifier: meta.melosIssueIdentifier } : {}),
-            ...(meta.melosProjectAlias ? { projectAlias: meta.melosProjectAlias } : {}),
+          external: {
+            ...(meta.externalIssueId ? { issueId: meta.externalIssueId } : {}),
+            ...(meta.externalIssueIdentifier ? { issueIdentifier: meta.externalIssueIdentifier } : {}),
+            ...(meta.externalProjectAlias ? { projectAlias: meta.externalProjectAlias } : {}),
           },
         }
       : {}),
@@ -1336,8 +1336,8 @@ async function planWorkspaceVerified(
   const existingInFlight = routeRegistry.inFlightPlans.get(dedupKey);
   if (existingInFlight) {
     assertNoTaskConflict(existingInFlight, {
-      melosIssueId: input.melosIssueId,
-      melosIssueIdentifier: input.melosIssueIdentifier,
+      externalIssueId: input.externalIssueId,
+      externalIssueIdentifier: input.externalIssueIdentifier,
       ledMode: explicitLedMode,
     });
     const settled = await existingInFlight.promise;
@@ -1353,8 +1353,8 @@ async function planWorkspaceVerified(
     const existing = await findActiveAssistantWorkspaceByTaskKey(paseo, normalizedOrigin);
     if (existing) {
       assertNoTaskConflict(existing.meta, {
-        melosIssueId: input.melosIssueId,
-        melosIssueIdentifier: input.melosIssueIdentifier,
+        externalIssueId: input.externalIssueId,
+        externalIssueIdentifier: input.externalIssueIdentifier,
         ledMode: explicitLedMode,
       });
       let state = await getPlanningState(
@@ -1435,9 +1435,9 @@ async function planWorkspaceVerified(
         ...(input.title ? { title: input.title } : {}),
         ...(input.slug ? { slug: input.slug } : {}),
         ...(input.plannerProfileIdOverride ? { plannerProfileIdOverride: input.plannerProfileIdOverride } : {}),
-        ...(input.melosIssueId ? { melosIssueId: input.melosIssueId } : {}),
-        ...(input.melosIssueIdentifier ? { melosIssueIdentifier: input.melosIssueIdentifier } : {}),
-        ...(input.melosProjectAlias ? { melosProjectAlias: input.melosProjectAlias } : {}),
+        ...(input.externalIssueId ? { externalIssueId: input.externalIssueId } : {}),
+        ...(input.externalIssueIdentifier ? { externalIssueIdentifier: input.externalIssueIdentifier } : {}),
+        ...(input.externalProjectAlias ? { externalProjectAlias: input.externalProjectAlias } : {}),
         ...(input.releaseOrder ? { releaseOrder: input.releaseOrder } : {}),
         ...(input.mapSnapshotId ? { mapSnapshotId: input.mapSnapshotId } : {}),
         ...(input.seedContext ? { seedContext: input.seedContext } : {}),
@@ -1465,8 +1465,8 @@ async function planWorkspaceVerified(
   })();
 
   routeRegistry.inFlightPlans.set(dedupKey, {
-    melosIssueId: input.melosIssueId,
-    melosIssueIdentifier: input.melosIssueIdentifier,
+    externalIssueId: input.externalIssueId,
+    externalIssueIdentifier: input.externalIssueIdentifier,
     ledMode: requestedLedMode,
     promise: runPromise,
   });
@@ -4818,8 +4818,8 @@ export async function assistantRouteTask(
       const existingInFlightPlan = routeRegistry.inFlightPlans.get(dedupKey);
       if (existingInFlightPlan) {
         assertNoTaskConflict(existingInFlightPlan, {
-          melosIssueId: input.melosIssueId,
-          melosIssueIdentifier: input.melosIssueIdentifier,
+          externalIssueId: input.externalIssueId,
+          externalIssueIdentifier: input.externalIssueIdentifier,
           ledMode: input.ledMode ?? input.origin.ledMode,
         });
       }
@@ -4936,9 +4936,9 @@ export async function assistantRouteTask(
           ...(input.title ? { title: input.title } : {}),
           ...(input.slug ? { slug: input.slug } : {}),
           ...(input.plannerProfileIdOverride ? { plannerProfileIdOverride: input.plannerProfileIdOverride } : {}),
-          ...(input.melosIssueId ? { melosIssueId: input.melosIssueId } : {}),
-          ...(input.melosIssueIdentifier ? { melosIssueIdentifier: input.melosIssueIdentifier } : {}),
-          ...(input.melosProjectAlias ? { melosProjectAlias: input.melosProjectAlias } : {}),
+          ...(input.externalIssueId ? { externalIssueId: input.externalIssueId } : {}),
+          ...(input.externalIssueIdentifier ? { externalIssueIdentifier: input.externalIssueIdentifier } : {}),
+          ...(input.externalProjectAlias ? { externalProjectAlias: input.externalProjectAlias } : {}),
           ...(input.releaseOrder ? { releaseOrder: input.releaseOrder } : {}),
           ...(input.mapSnapshotId ? { mapSnapshotId: input.mapSnapshotId } : {}),
           ...(input.seedContext ? { seedContext: input.seedContext } : {}),
@@ -4985,9 +4985,9 @@ export async function assistantRouteTask(
       ...(input.title ? { title: input.title } : {}),
       ...(input.slug ? { slug: input.slug } : {}),
       ...(input.plannerProfileIdOverride ? { plannerProfileIdOverride: input.plannerProfileIdOverride } : {}),
-      ...(input.melosIssueId ? { melosIssueId: input.melosIssueId } : {}),
-      ...(input.melosIssueIdentifier ? { melosIssueIdentifier: input.melosIssueIdentifier } : {}),
-      ...(input.melosProjectAlias ? { melosProjectAlias: input.melosProjectAlias } : {}),
+      ...(input.externalIssueId ? { externalIssueId: input.externalIssueId } : {}),
+      ...(input.externalIssueIdentifier ? { externalIssueIdentifier: input.externalIssueIdentifier } : {}),
+      ...(input.externalProjectAlias ? { externalProjectAlias: input.externalProjectAlias } : {}),
       ...(input.releaseOrder ? { releaseOrder: input.releaseOrder } : {}),
       ...(input.mapSnapshotId ? { mapSnapshotId: input.mapSnapshotId } : {}),
       ...(input.seedContext ? { seedContext: input.seedContext } : {}),

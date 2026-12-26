@@ -2788,7 +2788,8 @@ export function buildUnifiedSidebarModel<W extends WorkspaceLike, A extends Agen
     return !(ws.projectKind === "git" || prep.matchedProject?.kind === "git" || prep.gitInfo ||
       ws.branch || ws.diffStat || ws.parentWorkspace || ws.externalBadges?.length ||
       ["worktree", "local_checkout", "checkout"].includes(ws.kind) ||
-      meta?.["paseo.taskTrack"] === "rd" || meta?.["melos.issueId"] || meta?.["melos.issueIdentifier"]);
+      meta?.["paseo.taskTrack"] === "rd" || meta?.["external.issueId"] || meta?.["external.issueIdentifier"] ||
+      Object.entries(meta ?? {}).some(([k, v]) => /^[a-z][a-z0-9_-]{0,31}\.(?:issueId|issueIdentifier)$/i.test(k) && Boolean(v)));
   };
 
   const candidateByKey = new Map<string, PreparedWorkspace>();

@@ -1027,7 +1027,7 @@ const gitProjectWaitQueue: Array<() => void> = [];
 
 /**
  * 从 `git rev-parse --path-format=absolute --git-common-dir` 输出提取真实仓库展示名：
- * - 去尾斜杠后若以 `/.git` 结尾，取其父目录 basename（如 `/path/insurance-mcp-server/.git` -> `insurance-mcp-server`）；
+ * - 去尾斜杠后若以 `/.git` 结尾，取其父目录 basename（如 `/path/example-service/.git` -> `example-service`）；
  * - 若裸仓以 `.git` 结尾，去掉 `.git` 后缀取 basename（如 `/repos/foo.git` -> `foo`）；
  * - 其余情况直接取 basename。
  * 原因：Paseo 对 worktree 工作区可能只暴露随机 hash 名，需通过 commonDir 还原真实项目名。

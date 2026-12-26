@@ -1,0 +1,40 @@
+{
+  "sourceId": "sample-optional-provider",
+  "contractVersion": 1,
+  "status": "ready",
+  "observedAt": "2026-12-25T10:05:00.000Z",
+  "ttlMs": 1800000,
+  "observations": [
+    {
+      "sourceId": "sample-optional-provider",
+      "matterId": "matter-sample-001",
+      "actionKey": "confirm_review",
+      "roundKey": "round-1",
+      "sourceSeq": 1,
+      "observedAt": "2026-12-25T10:04:00.000Z",
+      "kind": "actionable",
+      "state": "waiting_decision",
+      "countsAsTodo": true,
+      "title": "样例可选来源待确认事项",
+      "summary": "离线合成契约样例，不涉及任何真实外部账号或内网服务。",
+      "statusLabel": "待确认",
+      "priority": "normal",
+      "targetRef": "sample-ref-001",
+      "evidenceRefs": [
+        {
+          "refId": "sample-ev-001",
+          "label": "离线合成依据",
+          "observedAt": "2026-12-25T10:04:00.000Z"
+        }
+      ],
+      "stale": false,
+      "authDomain": {
+        "hostId": "host-sample",
+        "userScope": "user-sample",
+        "assistantId": "assistant-primary-01",
+        "engineId": "hermes-acp",
+        "authGeneration": 2
+      }
+    }
+  ]
+}

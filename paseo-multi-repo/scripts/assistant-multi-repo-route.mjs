@@ -864,9 +864,9 @@ async function buildPlanPayload(rawObj, cli, paseoHome) {
   for (const key of [
     "slug",
     "plannerProfileIdOverride",
-    "melosIssueId",
-    "melosIssueIdentifier",
-    "melosProjectAlias",
+    "externalIssueId",
+    "externalIssueIdentifier",
+    "externalProjectAlias",
     "mapSnapshotId",
   ]) {
     if (typeof rawObj[key] === "string" && rawObj[key].trim()) {

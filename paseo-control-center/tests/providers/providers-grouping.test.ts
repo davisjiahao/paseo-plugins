@@ -88,7 +88,7 @@ describe("T02 · groupAccountsByVendor 厂商归组与健康统计", () => {
         accountId: "llm-1",
         label: "llm-proxy",
         protocol: "anthropic_messages",
-        baseUrl: "https://llm-proxy.intra.xiaojukeji.com/v1",
+        baseUrl: "https://llm-proxy.intra.example.com/v1",
       }),
       makeAccount({
         accountId: "or-1",

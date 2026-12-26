@@ -12,7 +12,9 @@ import {
   ATTENTION_MAX_EVENT_BYTES,
   buildSessionDockAlertActions,
   emitAttentionEvent,
+  extractIssueIdFromMetadata,
   extractIssueIdentifierFromMetadata,
+  isValidAttentionBridgeCallerPlugin,
   resolveAttentionBridgeDir,
   resolveAttentionEventsDir,
   sanitizeAttentionText,
@@ -123,7 +125,7 @@ function makeSnapshot(
     status: "running",
     parentAgentId: null,
     labels: {},
-    metadata: { "melos.issueIdentifier": "BAOX-1098" },
+    metadata: { "external.issueIdentifier": "BAOX-1098" },
     background: false,
     internal: false,
     archivedAt: null,
@@ -344,12 +346,26 @@ async function waitForFinalizedEvents(
 test("attention-client: 目录环境变量/默认路径、原子写入 0o700/0o600、脱敏、32KB 截断与 P3 拒收", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sd-attn-unit-"));
   const prevEnv = process.env[ATTENTION_BRIDGE_ENV_VAR];
+  const prevHome = process.env.PASEO_HOME;
   try {
     delete process.env[ATTENTION_BRIDGE_ENV_VAR];
+    delete process.env.PASEO_HOME;
+    assert.equal(ATTENTION_BRIDGE_ENV_VAR, "PASEO_ATTENTION_BRIDGE_DIR");
     assert.equal(
       resolveAttentionEventsDir(),
-      path.join(os.homedir(), ".paseo", "plugin-data", "dchat-bridge", "attention-bridge", "events"),
+      path.join(os.homedir(), ".paseo", "plugin-data", "attention-bridge", "events"),
     );
+
+    // 仅配置宿主目录时，提醒必须落在当前实例的信箱，不能串到用户默认目录。
+    process.env.PASEO_HOME = tmpDir;
+    const instanceEvents = path.join(tmpDir, "plugin-data", "attention-bridge", "events");
+    assert.equal(resolveAttentionEventsDir(), instanceEvents);
+    const instanceResult = await emitAttentionEvent({
+      priority: "P0", kind: "instance_alert", title: "当前实例", summary: "仅此实例", dedupKey: "instance:1",
+    });
+    assert.ok(instanceResult.ok);
+    assert.equal(path.dirname(instanceResult.filePath), instanceEvents);
+    assert.equal((await readdir(instanceEvents)).length, 1);
 
     const customBridge = path.join(tmpDir, "custom-bridge");
     process.env[ATTENTION_BRIDGE_ENV_VAR] = customBridge;
@@ -422,9 +438,12 @@ test("attention-client: 目录环境变量/默认路径、原子写入 0o700/0o6
       {
         priority: "P0",
         kind: "session_dock_alert",
-        title: "超长告警",
+        title: "超长告警".repeat(50),
         summary: "中".repeat(20_000),
-        dedupKey: "session_dock:big:1",
+        dedupKey: "x".repeat(190),
+        resolveDedupKey: "y".repeat(190),
+        escalateAfterSeconds: 0.15,
+        actions: [{ id: "open", label: "查".repeat(60), actionType: "open_paseo", payload: { note: "n".repeat(300) } }],
       },
       { maxEventBytes: ATTENTION_MAX_EVENT_BYTES },
     );
@@ -432,23 +451,88 @@ test("attention-client: 目录环境变量/默认路径、原子写入 0o700/0o6
     if (bigRes.ok) {
       const rawBytes = await readFile(bigRes.filePath);
       assert.equal(rawBytes.byteLength <= ATTENTION_MAX_EVENT_BYTES, true);
+      const bounded: AttentionBridgeEvent = JSON.parse(rawBytes.toString("utf8"));
+      assert.equal(bounded.title.length, 160);
+      assert.equal(bounded.summary.length, 1000);
+      assert.equal(bounded.dedupKey.length, 160);
+      assert.equal(bounded.resolveDedupKey?.length, 160);
+      assert.equal(bounded.escalateAfterSeconds, undefined);
+      assert.equal(bounded.actions?.[0]?.label.length, 48);
+      assert.equal(String(bounded.actions?.[0]?.payload.note).length, 256);
+      const invalid = await emitAttentionEvent({
+        priority: "P0", kind: "alert", title: "告警", summary: "", dedupKey: "bad-action",
+        actions: [{ id: "x".repeat(49), label: "查看", actionType: "open_paseo", payload: {} }],
+      });
+      assert.deepEqual(invalid, { ok: false, reason: "invalid_actions" });
     }
 
-    // 4. metadata issueIdentifier 提取兼容
-    assert.equal(extractIssueIdentifierFromMetadata({ "melos.issueIdentifier": "BAOX-1102" }), "BAOX-1102");
-    assert.equal(extractIssueIdentifierFromMetadata({ melosIssueIdentifier: "CRM-42" }), "CRM-42");
+    // 4. metadata issueIdentifier / issueId 提取兼容（通用键、contracts 键与动态前缀）
+    assert.equal(extractIssueIdentifierFromMetadata({ "external.issueIdentifier": "BAOX-1102" }), "BAOX-1102");
+    assert.equal(extractIssueIdentifierFromMetadata({ "paseo.externalIssueIdentifier": "EXT-1103" }), "EXT-1103");
+    assert.equal(extractIssueIdentifierFromMetadata({ externalIssueIdentifier: "CRM-42" }), "CRM-42");
+    assert.equal(extractIssueIdentifierFromMetadata({ issueIdentifier: "GEN-99" }), "GEN-99");
+    assert.equal(extractIssueIdentifierFromMetadata({ "tracker.issueIdentifier": "TRK-11" }), "TRK-11");
+    assert.equal(extractIssueIdentifierFromMetadata({ trackerIssueIdentifier: "TRK-12" }), "TRK-12");
     assert.equal(
-      extractIssueIdentifierFromMetadata({ multiRepo: { melosIssueIdentifier: "INS-7" } }),
+      extractIssueIdentifierFromMetadata({ multiRepo: { externalIssueIdentifier: "INS-7" } }),
       "INS-7",
     );
+    assert.equal(
+      extractIssueIdentifierFromMetadata({ multiRepo: { "custom.issueIdentifier": "INS-8" } }),
+      "INS-8",
+    );
+    assert.equal(
+      extractIssueIdentifierFromMetadata({ multiRepo: { customIssueIdentifier: "INS-9" } }),
+      "INS-9",
+    );
+    assert.equal(
+      extractIssueIdentifierFromMetadata({
+        "alpha.issueIdentifier": "ALPHA-1",
+        "external.issueIdentifier": "EXT-PRIORITY",
+      }),
+      "EXT-PRIORITY",
+    );
+    assert.equal(extractIssueIdFromMetadata({ "external.issueId": "id-ext-1" }), "id-ext-1");
+    assert.equal(extractIssueIdFromMetadata({ "paseo.externalIssueId": "id-paseo-2" }), "id-paseo-2");
+    assert.equal(extractIssueIdFromMetadata({ externalIssueId: "id-flat-3" }), "id-flat-3");
+    assert.equal(extractIssueIdFromMetadata({ issueId: "id-gen-4" }), "id-gen-4");
+    assert.equal(extractIssueIdFromMetadata({ "jira.issueId": "id-dyn-5" }), "id-dyn-5");
+    assert.equal(extractIssueIdFromMetadata({ multiRepo: { "jira.issueId": "id-mr-6" } }), "id-mr-6");
+    assert.equal(extractIssueIdFromMetadata({ multiRepo: { trackerIssueId: "id-mr-7" } }), "id-mr-7");
     assert.equal(extractIssueIdentifierFromMetadata({}), undefined);
+    assert.equal(extractIssueIdFromMetadata({}), undefined);
 
     // 5. sanitizeAttentionText 幂等
     const once = sanitizeAttentionText("/Users/alice/foo awt_abcd1234");
     assert.equal(sanitizeAttentionText(once), once);
+
+    // 6. callerPlugin 安全插件标识校验（拒绝非法值）
+    assert.equal(isValidAttentionBridgeCallerPlugin("session-dock"), true);
+    assert.equal(isValidAttentionBridgeCallerPlugin("work-hub"), true);
+    assert.equal(isValidAttentionBridgeCallerPlugin("Invalid_Plugin"), false);
+    assert.equal(isValidAttentionBridgeCallerPlugin("../escape"), false);
+    assert.equal(isValidAttentionBridgeCallerPlugin("-leading-dash"), false);
+    assert.equal(isValidAttentionBridgeCallerPlugin(""), false);
+    assert.equal(isValidAttentionBridgeCallerPlugin("a".repeat(65)), false);
+    const badCallerRes = await emitAttentionEvent(
+      {
+        priority: "P0",
+        kind: "session_dock_alert",
+        title: "bad caller",
+        summary: "should fail",
+        dedupKey: "k-bad-caller",
+      },
+      { callerPlugin: "Bad_Caller!" },
+    );
+    assert.equal(badCallerRes.ok, false);
+    if (!badCallerRes.ok) {
+      assert.equal(badCallerRes.reason, "invalid_caller_plugin");
+    }
   } finally {
     if (prevEnv === undefined) delete process.env[ATTENTION_BRIDGE_ENV_VAR];
     else process.env[ATTENTION_BRIDGE_ENV_VAR] = prevEnv;
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -583,7 +667,7 @@ test("15s 监工高危告警: looping(关闭 autoSteer)/stuck/repeat_fail 推 P0
       "agent-repeat": {
         snapshot: makeSnapshot({
           id: "agent-repeat",
-          metadata: { "melos.issueIdentifier": "BAOX-2001" },
+          metadata: { "external.issueIdentifier": "BAOX-2001" },
           activeTurn: { turnId: "t-rep" },
           updatedAt: new Date(nowMs).toISOString(),
         }),
@@ -592,7 +676,7 @@ test("15s 监工高危告警: looping(关闭 autoSteer)/stuck/repeat_fail 推 P0
       "agent-stuck": {
         snapshot: makeSnapshot({
           id: "agent-stuck",
-          metadata: { "melos.issueIdentifier": "BAOX-3001" },
+          metadata: { "external.issueIdentifier": "BAOX-3001" },
           activeTurn: { turnId: "t-stuck" },
           updatedAt: new Date(nowMs - 12 * 60_000).toISOString(),
         }),

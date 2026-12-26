@@ -544,17 +544,17 @@ export type PlanningConfirmSubmitDecision =
 
 /**
  * 统一构造「确认并准备仓库」提交决策：
- * - 勾选 0 仓：自动走 `unlockPlanningSessionRpc`（0 仓跳过拉仓、不创建 Melos 父单）；
- * - 勾选 >=1 仓：校验草稿与可选 Melos 参数，透传原 `role`/`baseBranch`/`branchMode`，构造 `approveAndCommitPlanRpc` 入参。
+ * - 勾选 0 仓：自动走 `unlockPlanningSessionRpc`（0 仓跳过拉仓、不创建外部父单）；
+ * - 勾选 >=1 仓：校验草稿与可选外部工单参数，透传原 `role`/`baseBranch`/`branchMode`，构造 `approveAndCommitPlanRpc` 入参。
  */
 export function buildPlanningConfirmSubmitDecision(input: {
   readonly workspaceId: string;
   readonly meta: MultiRepoMeta;
   readonly draftRepos: readonly WorkspacePlanRepo[];
   readonly manualOverrideConfirmed: boolean;
-  readonly createMelosIssue: boolean;
-  readonly melosProjectAlias: string;
-  readonly melosIssueTitle: string;
+  readonly createExternalIssue: boolean;
+  readonly externalProjectAlias: string;
+  readonly externalIssueTitle: string;
 }): PlanningConfirmSubmitDecision {
   const selected = input.draftRepos.filter((r) => r.selected);
   if (selected.length === 0) {
@@ -571,14 +571,14 @@ export function buildPlanningConfirmSubmitDecision(input: {
   if (!validation.valid) {
     return { mode: "blocked", reason: validation.message ?? "当前仓库配置校验未通过" };
   }
-  const hasBoundMelos = Boolean(input.meta.melosIssueIdentifier);
-  const shouldCreateMelos = !hasBoundMelos && input.createMelosIssue;
-  if (shouldCreateMelos && !input.melosProjectAlias.trim()) {
-    return { mode: "blocked", reason: "请先选择 Melos 项目，或关闭同步创建 Melos 父单开关" };
+  const hasBoundExternal = Boolean(input.meta.externalIssueIdentifier);
+  const shouldCreateExternal = !hasBoundExternal && input.createExternalIssue;
+  if (shouldCreateExternal && !input.externalProjectAlias.trim()) {
+    return { mode: "blocked", reason: "请先选择外部项目，或关闭同步创建外部父单开关" };
   }
   const summaryDesc = input.meta.pendingPlan?.summary?.trim();
   const resolvedTitle =
-    input.melosIssueTitle.trim() ||
+    input.externalIssueTitle.trim() ||
     summaryDesc?.split(/\r?\n/)[0]?.trim().slice(0, 120) ||
     input.meta.slug;
   return {
@@ -590,15 +590,15 @@ export function buildPlanningConfirmSubmitDecision(input: {
         : {}),
       repos: [...input.draftRepos],
       manualOverrideConfirmed: input.manualOverrideConfirmed,
-      ...(shouldCreateMelos
+      ...(shouldCreateExternal
         ? {
-            createMelosIssue: true,
-            melosProjectAlias: input.melosProjectAlias.trim(),
-            melosIssueTitle: resolvedTitle,
-            ...(summaryDesc ? { melosIssueDescription: summaryDesc } : {}),
+            createExternalIssue: true,
+            externalProjectAlias: input.externalProjectAlias.trim(),
+            externalIssueTitle: resolvedTitle,
+            ...(summaryDesc ? { externalIssueDescription: summaryDesc } : {}),
           }
         : {
-            createMelosIssue: false,
+            createExternalIssue: false,
           }),
     },
   };

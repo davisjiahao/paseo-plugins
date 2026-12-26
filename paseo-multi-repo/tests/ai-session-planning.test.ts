@@ -23,9 +23,9 @@ import {
   watchPlanningProgress,
 } from "../server/ai-session-planning";
 import {
-  MelosKickoffError,
-  type MelosKickoffClient,
-} from "../server/melos-kickoff-client";
+  ExternalKickoffError,
+  type ExternalKickoffClient,
+} from "../server/external-kickoff-client";
 import { MultiRepoIndex, subscribeWorkspaceTopologyEvents } from "../server/multi-repo-index";
 import { detachRepo } from "../server/provisioner";
 import {
@@ -1027,6 +1027,12 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.equal(refreshed.planningPhase, "proposal_ready", "无活跃批任务时 getPlanningState 应强制刷新并回写缓存");
   });
 
+  // 仅模拟宿主已注册项目，保留真实 Git 工作树与脏文件检查，避免依赖本机守护进程。
+  function registeredTestRepo(projectRootPath: string) {
+    const projects = [{ projectId: "test-svc-a", projectRootPath }];
+    return { paseo: { projects: { list: async () => ({ projects }) } } };
+  }
+
   it("CR P1-5: 残留干净 worktree 支持安全清理后重试，含未提交改动则拒绝覆盖并提示", async () => {
     const tmp = await mkTmp("mra002-cr-p1-5-");
     const baseDir = path.join(tmp, "multi-workspaces");
@@ -1064,7 +1070,7 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       { workspaceId: started.workspaceId, expectedPlanVersion: 1 },
-      { registry, index },
+      { registry, index, projectBrowserDeps: registeredTestRepo(repoA) },
     );
     assert.equal(res1.accepted, true);
     const task1 = registry.activeBatchTasks.get(started.workspaceId);
@@ -1100,7 +1106,7 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       { workspaceId: startedDirty.workspaceId, expectedPlanVersion: 1 },
-      { registry, index },
+      { registry, index, projectBrowserDeps: registeredTestRepo(repoA) },
     );
     assert.equal(res2.accepted, true);
     const task2 = registry.activeBatchTasks.get(startedDirty.workspaceId);
@@ -1154,7 +1160,7 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       { workspaceId: started.workspaceId, expectedPlanVersion: 1 },
-      { registry, index },
+      { registry, index, projectBrowserDeps: registeredTestRepo(repoA) },
     );
     assert.equal(res.accepted, true);
     const task = registry.activeBatchTasks.get(started.workspaceId);
@@ -1284,7 +1290,7 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       { workspaceId: started.workspaceId, expectedPlanVersion: 1 },
-      { registry: restartedRegistry, index: restartedIndex },
+      { registry: restartedRegistry, index: restartedIndex, projectBrowserDeps: registeredTestRepo(repoA) },
     );
     assert.equal(retryRes.accepted, true);
     const task = restartedRegistry.activeBatchTasks.get(started.workspaceId);
@@ -1815,7 +1821,7 @@ describe("MRA-002 server ai-session-planning", () => {
     const started = await startAiSessionPlanning(
       fullAccessApi,
       settings,
-      { requirementText: "排查生产 RDS 慢查询并跟进工单" },
+      { requirementText: "排查生产数据库慢查询并跟进工单" },
       { registry, index },
     );
     await waitForPlanningSessionSettled(registry, fullAccessApi, started.workspaceId, index);
@@ -1829,7 +1835,7 @@ describe("MRA-002 server ai-session-planning", () => {
 
     const initPrompt = rec.sentMessages[0]!;
     assert.match(initPrompt, /需求规划与排查阶段/);
-    assert.match(initPrompt, /RDS\/运维\/Melos 工单/);
+    assert.match(initPrompt, /运维\/外部项目管理工单/);
     assert.doesNotMatch(initPrompt, /严禁调用任何写操作工具/);
     assert.doesNotMatch(initPrompt, /建单\/改单/);
 
@@ -1858,7 +1864,7 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.ok(opened);
     const sysPrompt = (opened.appendSystemPrompt ?? []).join("\n");
     assert.match(sysPrompt, /\[Multi-Repo Planning\]/);
-    assert.match(sysPrompt, /提报 RDS\/运维工单/);
+    assert.match(sysPrompt, /提报运维工单或更新外部项目管理工单/);
     assert.doesNotMatch(sysPrompt, /严禁调用任何写操作工具/);
     assert.doesNotMatch(sysPrompt, /建单\/改单/);
 
@@ -2738,43 +2744,43 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.doesNotMatch((openRes.appendSystemPrompt ?? []).join("\n"), /\[Multi-Repo Planning\]/);
   });
 
-  it("Contract-2 approveAndCommitPlan: 勾选建单原子写 workspace.metadata（含扁平 melos.*）与 agent.metadata，且 Lead Prompt 带单号与交付策略", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-melos-kickoff-"));
+  it("Contract-2 approveAndCommitPlan: 勾选建单原子写 workspace.metadata（含扁平 external.*）与 agent.metadata，且 Lead Prompt 带单号与交付策略", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-external-kickoff-"));
     tempDirs.push(tmp);
-    const repoDir = await createTempGitRepo(tmp, "uranus", "main");
+    const repoDir = await createTempGitRepo(tmp, "order-svc", "main");
     const baseDir = path.join(tmp, "multi-ws");
 
     const { api, workspaces, agents } = createMockPaseo({
-      projects: [{ projectId: "proj-uranus", projectDisplayName: "uranus", projectRootPath: repoDir }],
+      projects: [{ projectId: "proj-order", projectDisplayName: "order-svc", projectRootPath: repoDir }],
     });
     const settings = makeSettings(baseDir);
     const registry = new AiSessionPlanningRegistry();
     const index = new MultiRepoIndex();
 
     let kickoffCreateCalls = 0;
-    const mockKickoffClient: MelosKickoffClient = {
-      async recommendMelosProject() {
+    const mockKickoffClient: ExternalKickoffClient = {
+      async recommendExternalProject() {
         return {
           available: true,
-          recommendedProjectAlias: "crm",
-          recommendedProjectName: "国内CRM",
+          recommendedProjectAlias: "acme-core",
+          recommendedProjectName: "核心交易平台",
           confidence: "high",
-          matchedRepos: ["uranus"],
-          availableProjects: [{ alias: "crm", name: "国内CRM", matchedRepoCount: 1 }],
+          matchedRepos: ["order-svc"],
+          availableProjects: [{ alias: "acme-core", name: "核心交易平台", matchedRepoCount: 1 }],
         };
       },
       async createParentForKickoff(input) {
         kickoffCreateCalls += 1;
-        assert.equal(input.projectAlias, "crm");
-        assert.equal(input.title, "车险续保报价增加优惠券叠加试算");
+        assert.equal(input.projectAlias, "acme-core");
+        assert.equal(input.title, "订单结算增加优惠券叠加试算");
         assert.equal(input.deliveryStrategy, "local_cr_then_cloud_qa");
         assert.equal(input.devMode, "human");
         assert.equal(input.repos?.length, 1);
         return {
           issueId: "issue-uuid-1102",
-          issueIdentifier: "BAOX-1102",
-          projectAlias: "crm",
-          projectName: "国内CRM",
+          issueIdentifier: "PROJ-1102",
+          projectAlias: "acme-core",
+          projectName: "核心交易平台",
           workspaceId: input.workspaceId,
           devMode: "human",
           paseoAckPosted: true,
@@ -2785,7 +2791,7 @@ describe("MRA-002 server ai-session-planning", () => {
     const started = await startAiSessionPlanning(
       api,
       settings,
-      { requirementText: "车险续保报价页增加优惠券叠加试算与风控拦截，涉及 uranus 仓库" },
+      { requirementText: "订单结算页增加优惠券叠加试算与风控拦截，涉及 order-svc 仓库" },
       { registry, index },
     );
     // 等待异步 planning 会话就绪
@@ -2804,11 +2810,11 @@ describe("MRA-002 server ai-session-planning", () => {
         queriedTools: ["service_map_query"],
         repos: [
           {
-            alias: "uranus",
-            projectId: "proj-uranus",
+            alias: "order-svc",
+            projectId: "proj-order",
             repoRoot: repoDir,
             baseBranch: "main",
-            branch: "feat/baox-1102-coupon",
+            branch: "feat/proj-1102-coupon",
             selected: true,
           },
         ],
@@ -2821,28 +2827,28 @@ describe("MRA-002 server ai-session-planning", () => {
       settings,
       {
         workspaceId: started.workspaceId,
-        createMelosIssue: true,
-        melosProjectAlias: "crm",
-        melosIssueTitle: "车险续保报价增加优惠券叠加试算",
+        createExternalIssue: true,
+        externalProjectAlias: "acme-core",
+        externalIssueTitle: "订单结算增加优惠券叠加试算",
         deliveryStrategy: "local_cr_then_cloud_qa",
       },
-      { registry, index, melosKickoffClient: mockKickoffClient },
+      { registry, index, externalKickoffClient: mockKickoffClient },
     );
 
     assert.equal(kickoffCreateCalls, 1);
     assert.equal(committed.planningPhase, "provisioning");
-    assert.equal(committed.meta.melosIssueId, "issue-uuid-1102");
-    assert.equal(committed.meta.melosIssueIdentifier, "BAOX-1102");
-    assert.equal(committed.meta.melosProjectAlias, "crm");
-    assert.equal(committed.meta.melosDevMode, "human");
+    assert.equal(committed.meta.externalIssueId, "issue-uuid-1102");
+    assert.equal(committed.meta.externalIssueIdentifier, "PROJ-1102");
+    assert.equal(committed.meta.externalProjectAlias, "acme-core");
+    assert.equal(committed.meta.externalDevMode, "human");
     assert.equal(committed.meta.deliveryStrategy, "local_cr_then_cloud_qa");
 
-    // 校验 workspace.metadata 顶层扁平 melos.* 键已原子回写
+    // 校验 workspace.metadata 顶层扁平 external.* 键已原子回写
     const wsMeta = workspaces.get(started.workspaceId)!.metadata;
-    assert.equal(wsMeta["melos.issueId"], "issue-uuid-1102");
-    assert.equal(wsMeta["melos.issueIdentifier"], "BAOX-1102");
-    assert.equal(wsMeta["melos.projectAlias"], "crm");
-    assert.equal(wsMeta["melos.devMode"], "human");
+    assert.equal(wsMeta["external.issueId"], "issue-uuid-1102");
+    assert.equal(wsMeta["external.issueIdentifier"], "PROJ-1102");
+    assert.equal(wsMeta["external.projectAlias"], "acme-core");
+    assert.equal(wsMeta["external.devMode"], "human");
 
     // 等待后台建仓完成并启动 Lead 会话
     const activeTask = registry.activeBatchTasks.get(started.workspaceId);
@@ -2850,43 +2856,43 @@ describe("MRA-002 server ai-session-planning", () => {
 
     const leadAgent = [...agents.values()].find((a) => a.metadata?.multiRepoRole === "lead");
     assert.ok(leadAgent, "建仓完成后应启动开发 Lead 会话");
-    assert.equal(leadAgent.metadata?.["melos.issueId"], "issue-uuid-1102");
-    assert.equal(leadAgent.metadata?.["melos.issueIdentifier"], "BAOX-1102");
-    assert.equal(leadAgent.metadata?.["melos.projectAlias"], "crm");
-    assert.equal(leadAgent.metadata?.["melos.devMode"], "human");
+    assert.equal(leadAgent.metadata?.["external.issueId"], "issue-uuid-1102");
+    assert.equal(leadAgent.metadata?.["external.issueIdentifier"], "PROJ-1102");
+    assert.equal(leadAgent.metadata?.["external.projectAlias"], "acme-core");
+    assert.equal(leadAgent.metadata?.["external.devMode"], "human");
     assert.ok(leadAgent.sentMessages.length >= 1);
-    assert.match(leadAgent.sentMessages[0]!, /BAOX-1102/);
+    assert.match(leadAgent.sentMessages[0]!, /PROJ-1102/);
     assert.match(leadAgent.sentMessages[0]!, /local_cr_then_cloud_qa/);
 
     registry.disposeAll();
   });
 
   it("Contract-2 approveAndCommitPlan: 建单失败不切 provisioning 且不污染 batchProgress，允许重试或取消勾选继续", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-melos-fail-"));
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-external-fail-"));
     tempDirs.push(tmp);
-    const repoDir = await createTempGitRepo(tmp, "uranus", "main");
+    const repoDir = await createTempGitRepo(tmp, "order-svc", "main");
     const baseDir = path.join(tmp, "multi-ws");
 
     const { api, workspaces } = createMockPaseo({
-      projects: [{ projectId: "proj-uranus", projectDisplayName: "uranus", projectRootPath: repoDir }],
+      projects: [{ projectId: "proj-order", projectDisplayName: "order-svc", projectRootPath: repoDir }],
     });
     const settings = makeSettings(baseDir);
     const registry = new AiSessionPlanningRegistry();
     const index = new MultiRepoIndex();
 
-    const failingKickoffClient: MelosKickoffClient = {
-      async recommendMelosProject() {
+    const failingKickoffClient: ExternalKickoffClient = {
+      async recommendExternalProject() {
         return {
           available: false,
           recommendedProjectAlias: null,
           confidence: "none",
           matchedRepos: [],
           availableProjects: [],
-          reason: "melos-hub offline",
+          reason: "external tracker offline",
         };
       },
       async createParentForKickoff() {
-        throw new MelosKickoffError("MELOS_KICKOFF_UNAVAILABLE", "melos-hub 服务未启动", {
+        throw new ExternalKickoffError("EXTERNAL_KICKOFF_UNAVAILABLE", "外部项目管理桥接服务未启动", {
           unavailable: true,
         });
       },
@@ -2895,7 +2901,7 @@ describe("MRA-002 server ai-session-planning", () => {
     const started = await startAiSessionPlanning(
       api,
       settings,
-      { requirementText: "电销外呼记录导出字段补全手机号脱敏" },
+      { requirementText: "外呼记录导出字段补全手机号脱敏" },
       { registry, index },
     );
     await new Promise((r) => setTimeout(r, 40));
@@ -2910,8 +2916,8 @@ describe("MRA-002 server ai-session-planning", () => {
         queriedTools: ["service_map_query"],
         repos: [
           {
-            alias: "uranus",
-            projectId: "proj-uranus",
+            alias: "order-svc",
+            projectId: "proj-order",
             repoRoot: repoDir,
             baseBranch: "main",
             branch: "feat/phone-mask",
@@ -2929,26 +2935,26 @@ describe("MRA-002 server ai-session-planning", () => {
           settings,
           {
             workspaceId: started.workspaceId,
-            createMelosIssue: true,
-            melosProjectAlias: "crm",
-            melosIssueTitle: "手机号脱敏补全",
+            createExternalIssue: true,
+            externalProjectAlias: "acme-core",
+            externalIssueTitle: "手机号脱敏补全",
           },
-          { registry, index, melosKickoffClient: failingKickoffClient },
+          { registry, index, externalKickoffClient: failingKickoffClient },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_UNAVAILABLE");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_UNAVAILABLE");
         return true;
       },
     );
 
-    // 验证状态完全未污染：仍停在 proposal_ready，无 batchProgress，无 melos.*
+    // 验证状态完全未污染：仍停在 proposal_ready，无 batchProgress，无 external.*
     const wsRec = workspaces.get(started.workspaceId)!;
     const metaAfterFail = wsRec.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
     assert.equal(metaAfterFail.planningPhase, "proposal_ready");
     assert.equal(metaAfterFail.batchProgress, undefined);
-    assert.equal(metaAfterFail.melosIssueId, undefined);
-    assert.equal(wsRec.metadata["melos.issueId"], undefined);
+    assert.equal(metaAfterFail.externalIssueId, undefined);
+    assert.equal(wsRec.metadata["external.issueId"], undefined);
     assert.equal(registry.activeBatchTasks.has(started.workspaceId), false);
 
     // 用户取消勾选建单后重试直接成功开工
@@ -2957,10 +2963,10 @@ describe("MRA-002 server ai-session-planning", () => {
       settings,
       {
         workspaceId: started.workspaceId,
-        createMelosIssue: false,
+        createExternalIssue: false,
         deliveryStrategy: "local_only",
       },
-      { registry, index, melosKickoffClient: failingKickoffClient },
+      { registry, index, externalKickoffClient: failingKickoffClient },
     );
     assert.equal(retryOk.planningPhase, "provisioning");
     assert.equal(retryOk.meta.deliveryStrategy, "local_only");
@@ -2970,28 +2976,28 @@ describe("MRA-002 server ai-session-planning", () => {
     registry.disposeAll();
   });
 
-  it("Contract-2 幂等与双路径一致：已有 melosIssueId 时 startAiSessionPlanning 同步写扁平键、approveAndCommitPlan 绝不重复建单，且 0 仓 unlock 不建单", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-melos-idem-"));
+  it("Contract-2 幂等与双路径一致：已有 externalIssueId 时 startAiSessionPlanning 同步写扁平键、approveAndCommitPlan 绝不重复建单，且 0 仓 unlock 不建单", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-external-idem-"));
     tempDirs.push(tmp);
-    const repoDir = await createTempGitRepo(tmp, "uranus", "main");
+    const repoDir = await createTempGitRepo(tmp, "order-svc", "main");
     const baseDir = path.join(tmp, "multi-ws");
 
     const { api, workspaces, agents } = createMockPaseo({
-      projects: [{ projectId: "proj-uranus", projectDisplayName: "uranus", projectRootPath: repoDir }],
+      projects: [{ projectId: "proj-order", projectDisplayName: "order-svc", projectRootPath: repoDir }],
     });
     const settings = makeSettings(baseDir);
     const registry = new AiSessionPlanningRegistry();
     const index = new MultiRepoIndex();
 
     let kickoffCreateCalls = 0;
-    const spyKickoffClient: MelosKickoffClient = {
-      async recommendMelosProject() {
+    const spyKickoffClient: ExternalKickoffClient = {
+      async recommendExternalProject() {
         return {
           available: true,
-          recommendedProjectAlias: "crm",
+          recommendedProjectAlias: "acme-core",
           confidence: "high",
-          matchedRepos: ["uranus"],
-          availableProjects: [{ alias: "crm", name: "国内CRM", matchedRepoCount: 1 }],
+          matchedRepos: ["order-svc"],
+          availableProjects: [{ alias: "acme-core", name: "核心交易平台", matchedRepoCount: 1 }],
         };
       },
       async createParentForKickoff() {
@@ -3000,33 +3006,33 @@ describe("MRA-002 server ai-session-planning", () => {
       },
     };
 
-    // 路径 A：经 claim-bridge 传入已有 melosIssueId
+    // 路径 A：经 claim-bridge 传入已有 externalIssueId
     const started = await startAiSessionPlanning(
       api,
       settings,
       {
-        requirementText: "核保回执 MQ 消费幂等重试补齐",
-        melosIssueId: "issue-existing-1098",
-        melosIssueIdentifier: "BAOX-1098",
-        melosProjectAlias: "crm",
+        requirementText: "支付回执 MQ 消费幂等重试补齐",
+        externalIssueId: "issue-existing-1098",
+        externalIssueIdentifier: "PROJ-1098",
+        externalProjectAlias: "acme-core",
       },
       { registry, index },
     );
     await new Promise((r) => setTimeout(r, 40));
 
-    // 校验 startAiSessionPlanning 已同步补写扁平 melos.* 键到 workspace.metadata 与 planning agent.metadata
+    // 校验 startAiSessionPlanning 已同步补写扁平 external.* 键到 workspace.metadata 与 planning agent.metadata
     const wsMeta = workspaces.get(started.workspaceId)!.metadata;
-    assert.equal(wsMeta["melos.issueId"], "issue-existing-1098");
-    assert.equal(wsMeta["melos.issueIdentifier"], "BAOX-1098");
-    assert.equal(wsMeta["melos.projectAlias"], "crm");
-    assert.equal(wsMeta["melos.devMode"], "human");
+    assert.equal(wsMeta["external.issueId"], "issue-existing-1098");
+    assert.equal(wsMeta["external.issueIdentifier"], "PROJ-1098");
+    assert.equal(wsMeta["external.projectAlias"], "acme-core");
+    assert.equal(wsMeta["external.devMode"], "human");
 
     const planAgent = [...agents.values()].find((a) => a.workspaceId === started.workspaceId);
     assert.ok(planAgent);
-    assert.equal(planAgent.metadata?.["melos.issueId"], "issue-existing-1098");
-    assert.equal(planAgent.metadata?.["melos.issueIdentifier"], "BAOX-1098");
-    assert.equal(planAgent.metadata?.["melos.projectAlias"], "crm");
-    assert.equal(planAgent.metadata?.["melos.devMode"], "human");
+    assert.equal(planAgent.metadata?.["external.issueId"], "issue-existing-1098");
+    assert.equal(planAgent.metadata?.["external.issueIdentifier"], "PROJ-1098");
+    assert.equal(planAgent.metadata?.["external.projectAlias"], "acme-core");
+    assert.equal(planAgent.metadata?.["external.devMode"], "human");
 
     await submitPlanningProposal(
       api,
@@ -3038,11 +3044,11 @@ describe("MRA-002 server ai-session-planning", () => {
         queriedTools: ["service_map_query"],
         repos: [
           {
-            alias: "uranus",
-            projectId: "proj-uranus",
+            alias: "order-svc",
+            projectId: "proj-order",
             repoRoot: repoDir,
             baseBranch: "main",
-            branch: "feat/baox-1098",
+            branch: "feat/proj-1098",
             selected: true,
           },
         ],
@@ -3050,19 +3056,19 @@ describe("MRA-002 server ai-session-planning", () => {
       { registry, index },
     );
 
-    // 即使传入 createMelosIssue: true 也必须幂等跳过建单
+    // 即使传入 createExternalIssue: true 也必须幂等跳过建单
     await approveAndCommitPlan(
       api,
       settings,
       {
         workspaceId: started.workspaceId,
-        createMelosIssue: true,
-        melosProjectAlias: "crm",
-        melosIssueTitle: "重复标题不应建单",
+        createExternalIssue: true,
+        externalProjectAlias: "acme-core",
+        externalIssueTitle: "重复标题不应建单",
       },
-      { registry, index, melosKickoffClient: spyKickoffClient },
+      { registry, index, externalKickoffClient: spyKickoffClient },
     );
-    assert.equal(kickoffCreateCalls, 0, "已有 melosIssueId 绝不得重复建单");
+    assert.equal(kickoffCreateCalls, 0, "已有 externalIssueId 绝不得重复建单");
 
     const activeTask = registry.activeBatchTasks.get(started.workspaceId);
     if (activeTask) await activeTask.promise;
@@ -3071,14 +3077,14 @@ describe("MRA-002 server ai-session-planning", () => {
       (a) => a.workspaceId === started.workspaceId && a.metadata?.multiRepoRole === "lead",
     );
     assert.ok(leadAgent);
-    assert.equal(leadAgent.metadata?.["melos.issueId"], "issue-existing-1098");
-    assert.equal(leadAgent.metadata?.["melos.issueIdentifier"], "BAOX-1098");
+    assert.equal(leadAgent.metadata?.["external.issueId"], "issue-existing-1098");
+    assert.equal(leadAgent.metadata?.["external.issueIdentifier"], "PROJ-1098");
 
     // 路径 B：0 仓模式走 unlockPlanningSession 绝不建单
     const zeroWs = await startAiSessionPlanning(
       api,
       settings,
-      { requirementText: "纯咨询调研 Apollo 配置回滚机制" },
+      { requirementText: "纯咨询调研配置中心回滚机制" },
       { registry, index },
     );
     await new Promise((r) => setTimeout(r, 40));
@@ -3087,25 +3093,25 @@ describe("MRA-002 server ai-session-planning", () => {
       api,
       settings,
       { workspaceId: zeroWs.workspaceId },
-      { registry, index, melosKickoffClient: spyKickoffClient },
+      { registry, index, externalKickoffClient: spyKickoffClient },
     );
     assert.equal(unlocked.unlocked, true);
     assert.equal(unlocked.planningPhase, "ready");
-    assert.equal(unlocked.meta.melosIssueId, undefined);
-    assert.equal(workspaces.get(zeroWs.workspaceId)!.metadata["melos.issueId"], undefined);
+    assert.equal(unlocked.meta.externalIssueId, undefined);
+    assert.equal(workspaces.get(zeroWs.workspaceId)!.metadata["external.issueId"], undefined);
     assert.equal(kickoffCreateCalls, 0, "0 仓 unlockPlanningSession 绝不得建单");
 
     registry.disposeAll();
   });
 
   it("CR P1-1: createParentForKickoff 成功后若本地 setMetadata 失败，重试同 planVersion 复用暂存零重复建单", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-melos-p1-1-"));
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-external-p1-1-"));
     tempDirs.push(tmp);
-    const repoDir = await createTempGitRepo(tmp, "uranus", "main");
+    const repoDir = await createTempGitRepo(tmp, "order-svc", "main");
     const baseDir = path.join(tmp, "multi-ws");
 
     const { api, workspaces, agents } = createMockPaseo({
-      projects: [{ projectId: "proj-uranus", projectDisplayName: "uranus", projectRootPath: repoDir }],
+      projects: [{ projectId: "proj-order", projectDisplayName: "order-svc", projectRootPath: repoDir }],
     });
     const settings = makeSettings(baseDir);
     const registry = new AiSessionPlanningRegistry();
@@ -3113,14 +3119,14 @@ describe("MRA-002 server ai-session-planning", () => {
 
     let kickoffCreateCalls = 0;
     const seenIdempotencyKeys: string[] = [];
-    const mockKickoffClient: MelosKickoffClient = {
-      async recommendMelosProject() {
+    const mockKickoffClient: ExternalKickoffClient = {
+      async recommendExternalProject() {
         return {
           available: true,
-          recommendedProjectAlias: "crm",
+          recommendedProjectAlias: "acme-core",
           confidence: "high",
-          matchedRepos: ["uranus"],
-          availableProjects: [{ alias: "crm", name: "国内CRM", matchedRepoCount: 1 }],
+          matchedRepos: ["order-svc"],
+          availableProjects: [{ alias: "acme-core", name: "核心交易平台", matchedRepoCount: 1 }],
         };
       },
       async createParentForKickoff(input) {
@@ -3128,9 +3134,9 @@ describe("MRA-002 server ai-session-planning", () => {
         if (input.idempotencyKey) seenIdempotencyKeys.push(input.idempotencyKey);
         return {
           issueId: "issue-uuid-retry-once",
-          issueIdentifier: "BAOX-1201",
+          issueIdentifier: "PROJ-1201",
           projectAlias: input.projectAlias,
-          projectName: "国内CRM",
+          projectName: "核心交易平台",
           workspaceId: input.workspaceId,
           devMode: "human",
           paseoAckPosted: true,
@@ -3141,7 +3147,7 @@ describe("MRA-002 server ai-session-planning", () => {
     const started = await startAiSessionPlanning(
       api,
       settings,
-      { requirementText: "续保出单前校验幂等重试与父单暂存复用" },
+      { requirementText: "结算前校验幂等重试与父单暂存复用" },
       { registry, index },
     );
     await new Promise((r) => setTimeout(r, 40));
@@ -3151,16 +3157,16 @@ describe("MRA-002 server ai-session-planning", () => {
       settings,
       started.workspaceId,
       {
-        summary: "出单幂等复用方案",
+        summary: "结算幂等复用方案",
         planSource: "service_map",
         queriedTools: ["service_map_query"],
         repos: [
           {
-            alias: "uranus",
-            projectId: "proj-uranus",
+            alias: "order-svc",
+            projectId: "proj-order",
             repoRoot: repoDir,
             baseBranch: "main",
-            branch: "feat/baox-1201-retry",
+            branch: "feat/proj-1201-retry",
             selected: true,
           },
         ],
@@ -3203,11 +3209,11 @@ describe("MRA-002 server ai-session-planning", () => {
           settings,
           {
             workspaceId: started.workspaceId,
-            createMelosIssue: true,
-            melosProjectAlias: "crm",
-            melosIssueTitle: "出单幂等复用验证",
+            createExternalIssue: true,
+            externalProjectAlias: "acme-core",
+            externalIssueTitle: "结算幂等复用验证",
           },
-          { registry, index, melosKickoffClient: mockKickoffClient },
+          { registry, index, externalKickoffClient: mockKickoffClient },
         ),
       /模拟宿主 setMetadata 写入失败/,
     );
@@ -3215,12 +3221,12 @@ describe("MRA-002 server ai-session-planning", () => {
     assert.equal(kickoffCreateCalls, 1);
     assert.deepEqual(seenIdempotencyKeys, [`kickoff:${started.workspaceId}:v1`]);
 
-    // 验证失败后本地工作区仍处于 proposal_ready 且未污染 melos.*
+    // 验证失败后本地工作区仍处于 proposal_ready 且未污染 external.*
     const wsAfterFail = workspaces.get(started.workspaceId)!;
     const metaAfterFail = wsAfterFail.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
     assert.equal(metaAfterFail.planningPhase, "proposal_ready");
-    assert.equal(metaAfterFail.melosIssueId, undefined);
-    assert.equal(wsAfterFail.metadata["melos.issueId"], undefined);
+    assert.equal(metaAfterFail.externalIssueId, undefined);
+    assert.equal(wsAfterFail.metadata["external.issueId"], undefined);
 
     // 重试同一 planVersion：应命中待提交暂存直接复用父单，零二次调用 createParentForKickoff
     const retryOk = await approveAndCommitPlan(
@@ -3228,24 +3234,24 @@ describe("MRA-002 server ai-session-planning", () => {
       settings,
       {
         workspaceId: started.workspaceId,
-        createMelosIssue: true,
-        melosProjectAlias: "crm",
-        melosIssueTitle: "出单幂等复用验证",
+        createExternalIssue: true,
+        externalProjectAlias: "acme-core",
+        externalIssueTitle: "结算幂等复用验证",
       },
-      { registry, index, melosKickoffClient: mockKickoffClient },
+      { registry, index, externalKickoffClient: mockKickoffClient },
     );
 
     assert.equal(kickoffCreateCalls, 1, "写盘失败后重试同 planVersion 严禁重复建单");
     assert.equal(retryOk.planningPhase, "provisioning");
-    assert.equal(retryOk.meta.melosIssueId, "issue-uuid-retry-once");
-    assert.equal(retryOk.meta.melosIssueIdentifier, "BAOX-1201");
-    assert.equal(retryOk.meta.melosProjectAlias, "crm");
+    assert.equal(retryOk.meta.externalIssueId, "issue-uuid-retry-once");
+    assert.equal(retryOk.meta.externalIssueIdentifier, "PROJ-1201");
+    assert.equal(retryOk.meta.externalProjectAlias, "acme-core");
 
     const wsAfterRetry = workspaces.get(started.workspaceId)!;
-    assert.equal(wsAfterRetry.metadata["melos.issueId"], "issue-uuid-retry-once");
-    assert.equal(wsAfterRetry.metadata["melos.issueIdentifier"], "BAOX-1201");
-    assert.equal(wsAfterRetry.metadata["melos.projectAlias"], "crm");
-    assert.equal(wsAfterRetry.metadata["melos.devMode"], "human");
+    assert.equal(wsAfterRetry.metadata["external.issueId"], "issue-uuid-retry-once");
+    assert.equal(wsAfterRetry.metadata["external.issueIdentifier"], "PROJ-1201");
+    assert.equal(wsAfterRetry.metadata["external.projectAlias"], "acme-core");
+    assert.equal(wsAfterRetry.metadata["external.devMode"], "human");
 
     const activeTask = registry.activeBatchTasks.get(started.workspaceId);
     if (activeTask) await activeTask.promise;
@@ -3254,46 +3260,46 @@ describe("MRA-002 server ai-session-planning", () => {
       (a) => a.workspaceId === started.workspaceId && a.metadata?.multiRepoRole === "lead",
     );
     assert.ok(leadAgent);
-    assert.equal(leadAgent.metadata?.["melos.issueId"], "issue-uuid-retry-once");
-    assert.equal(leadAgent.metadata?.["melos.issueIdentifier"], "BAOX-1201");
+    assert.equal(leadAgent.metadata?.["external.issueId"], "issue-uuid-retry-once");
+    assert.equal(leadAgent.metadata?.["external.issueIdentifier"], "PROJ-1201");
 
     registry.disposeAll();
   });
 
   it("R2 P1-1: 同 planVersion 写盘失败后重试改选 projectAlias 必须 fail-closed 报错且不进入 provisioning", async () => {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-melos-r2-p1-1-"));
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mra002-external-r2-p1-1-"));
     tempDirs.push(tmp);
-    const repoDir = await createTempGitRepo(tmp, "uranus", "main");
+    const repoDir = await createTempGitRepo(tmp, "order-svc", "main");
     const baseDir = path.join(tmp, "multi-ws");
 
     const { api, workspaces } = createMockPaseo({
-      projects: [{ projectId: "proj-uranus", projectDisplayName: "uranus", projectRootPath: repoDir }],
+      projects: [{ projectId: "proj-order", projectDisplayName: "order-svc", projectRootPath: repoDir }],
     });
     const settings = makeSettings(baseDir);
     const registry = new AiSessionPlanningRegistry();
     const index = new MultiRepoIndex();
 
     let kickoffCreateCalls = 0;
-    const mockKickoffClient: MelosKickoffClient = {
-      async recommendMelosProject() {
+    const mockKickoffClient: ExternalKickoffClient = {
+      async recommendExternalProject() {
         return {
           available: true,
-          recommendedProjectAlias: "crm",
+          recommendedProjectAlias: "acme-core",
           confidence: "high",
-          matchedRepos: ["uranus"],
+          matchedRepos: ["order-svc"],
           availableProjects: [
-            { alias: "crm", name: "国内CRM", matchedRepoCount: 1 },
-            { alias: "ops", name: "MCP 问题排查", matchedRepoCount: 0 },
+            { alias: "acme-core", name: "核心交易平台", matchedRepoCount: 1 },
+            { alias: "ops", name: "平台问题排查", matchedRepoCount: 0 },
           ],
         };
       },
       async createParentForKickoff(input) {
         kickoffCreateCalls += 1;
         return {
-          issueId: "issue-uuid-crm-only",
-          issueIdentifier: "BAOX-1202",
+          issueId: "issue-uuid-core-only",
+          issueIdentifier: "PROJ-1202",
           projectAlias: input.projectAlias,
-          projectName: "国内CRM",
+          projectName: "核心交易平台",
           workspaceId: input.workspaceId,
           devMode: "human",
           paseoAckPosted: true,
@@ -3319,11 +3325,11 @@ describe("MRA-002 server ai-session-planning", () => {
         queriedTools: ["service_map_query"],
         repos: [
           {
-            alias: "uranus",
-            projectId: "proj-uranus",
+            alias: "order-svc",
+            projectId: "proj-order",
             repoRoot: repoDir,
             baseBranch: "main",
-            branch: "feat/baox-1202-conflict",
+            branch: "feat/proj-1202-conflict",
             selected: true,
           },
         ],
@@ -3365,17 +3371,17 @@ describe("MRA-002 server ai-session-planning", () => {
           settings,
           {
             workspaceId: started.workspaceId,
-            createMelosIssue: true,
-            melosProjectAlias: "crm",
-            melosIssueTitle: "跨项目冲突验证",
+            createExternalIssue: true,
+            externalProjectAlias: "acme-core",
+            externalIssueTitle: "跨项目冲突验证",
           },
-          { registry, index, melosKickoffClient: mockKickoffClient },
+          { registry, index, externalKickoffClient: mockKickoffClient },
         ),
       /模拟宿主 setMetadata 写入失败/,
     );
     assert.equal(kickoffCreateCalls, 1);
 
-    // 同一 planVersion 重试时改选 ops：必须拒绝复用 crm 父单并保持 proposal_ready
+    // 同一 planVersion 重试时改选 ops：必须拒绝复用 acme-core 父单并保持 proposal_ready
     await assert.rejects(
       () =>
         approveAndCommitPlan(
@@ -3383,18 +3389,18 @@ describe("MRA-002 server ai-session-planning", () => {
           settings,
           {
             workspaceId: started.workspaceId,
-            createMelosIssue: true,
-            melosProjectAlias: "ops",
-            melosIssueTitle: "跨项目冲突验证",
+            createExternalIssue: true,
+            externalProjectAlias: "ops",
+            externalIssueTitle: "跨项目冲突验证",
           },
-          { registry, index, melosKickoffClient: mockKickoffClient },
+          { registry, index, externalKickoffClient: mockKickoffClient },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_CREATE_FAILED");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_CREATE_FAILED");
         assert.equal(err.upstreamCode, "IDEMPOTENCY_CONFLICT");
         assert.match(err.message, /IDEMPOTENCY_CONFLICT/);
-        assert.match(err.message, /crm/);
+        assert.match(err.message, /acme-core/);
         assert.match(err.message, /ops/);
         return true;
       },
@@ -3404,9 +3410,9 @@ describe("MRA-002 server ai-session-planning", () => {
     const wsAfterConflict = workspaces.get(started.workspaceId)!;
     const metaAfterConflict = wsAfterConflict.metadata.multiRepo as import("../shared/schema").MultiRepoMeta;
     assert.equal(metaAfterConflict.planningPhase, "proposal_ready");
-    assert.equal(metaAfterConflict.melosIssueId, undefined);
-    assert.equal(wsAfterConflict.metadata["melos.issueId"], undefined);
-    assert.equal(wsAfterConflict.metadata["melos.projectAlias"], undefined);
+    assert.equal(metaAfterConflict.externalIssueId, undefined);
+    assert.equal(wsAfterConflict.metadata["external.issueId"], undefined);
+    assert.equal(wsAfterConflict.metadata["external.projectAlias"], undefined);
 
     registry.disposeAll();
   });

@@ -1145,7 +1145,7 @@ describe("S4: 普通规划与旧桥接禁冒充 assistantOrigin + 专用入口�
         requestId,
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + 60_000).toISOString(),
-        callerPlugin: "melos-hub",
+        callerPlugin: "paseo-yuguang",
         input: inputPayload,
       };
       await fs.mkdir(bridge.requestsDir, { recursive: true, mode: 0o700 });
@@ -1179,7 +1179,7 @@ describe("S4: 普通规划与旧桥接禁冒充 assistantOrigin + 专用入口�
 
       // 正例：旧非助理路径不带 assistantOrigin 保持 100% 兼容
       const ok = await sendBridgePlan("req_s4_legacy_01", {
-        requirementText: "普通 Melos 吃单多仓规划（无 assistantOrigin）",
+        requirementText: "普通外部工单多仓规划（无 assistantOrigin）",
       });
       assert.equal(ok.ok, true, "旧非助理路径必须保持兼容");
       assert.equal(executeCount, 1);

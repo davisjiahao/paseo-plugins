@@ -9,6 +9,8 @@ import {
   type MultiRepoMeta,
   type WorkspacePlanningPhase,
 } from "./schema";
+import { isSafeOpenTargetUrl, type OpenTarget } from "./source-adapter-v1";
+import type { SummaryItem } from "./yuguang-readonly-summary-v1";
 
 export type TaskTrack = "daily" | "rd";
 
@@ -30,31 +32,31 @@ export const DAILY_CATEGORY_META_KEY = "paseo.dailyCategory";
 /** 研发轨「已交付」卡片超过 3 天自动降入 cooledItems 折叠区。 */
 export const DELIVERED_COOL_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 
-export interface MelosWatchBindings {
+export interface ExternalWatchBindings {
   readonly byWorkspaceId?: Readonly<Record<string, string>>;
   readonly byAgentId?: Readonly<Record<string, string>>;
   /** 若指定，则仅对匹配该 hostId 的工作区生效，避免跨 Host ID 误匹配。 */
   readonly hostId?: string | null;
 }
 
-/** 安全 Melos 单号前缀正则（用于 externalBadges["melos-hub"] 文本提取并规范化为大写）。 */
-export const SAFE_MELOS_ISSUE_IDENTIFIER_RE =
+/** 安全外部工单单号前缀正则（用于外部工作区徽标文本提取并规范化为大写）。 */
+export const SAFE_EXTERNAL_ISSUE_IDENTIFIER_RE =
   /^([A-Z][A-Z0-9]{1,15}-\d{1,8})(?=\s|$|[·•:：\-–—])/i;
 
-const SAFE_MELOS_ISSUE_EXACT_RE = /^[A-Z][A-Z0-9]{1,15}-\d{1,8}$/i;
+const SAFE_EXTERNAL_ISSUE_EXACT_RE = /^[A-Z][A-Z0-9]{1,15}-\d{1,8}$/i;
 
 /**
- * 严格整串校验并规范化 Melos 单号（如 `baox-123` → `BAOX-123`）。
+ * 严格整串校验并规范化外部工单单号（如 `proj-123` → `PROJ-123`）。
  * 拒绝路径、任意文本、前后缀拼接与超长数字，防止非受控 metadata 误触发研发分轨或泄露到卡片。
  */
 export function normalizeSafeIssueIdentifier(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || !SAFE_MELOS_ISSUE_EXACT_RE.test(trimmed)) return undefined;
+  if (!trimmed || !SAFE_EXTERNAL_ISSUE_EXACT_RE.test(trimmed)) return undefined;
   return trimmed.toUpperCase();
 }
-const EXPLICIT_MELOS_PREFIX_ISSUE_RE =
-  /^(?:\[Melos\]|【Melos】)\s*([A-Z][A-Z0-9]{1,15}-\d{1,8})(?=\s|$|[·•:：\-–—])/i;
+const EXPLICIT_EXTERNAL_PREFIX_ISSUE_RE =
+  /^(?:\[[A-Za-z][A-Za-z0-9_-]{1,24}\]|【[^】]{1,24}】)\s*([A-Z][A-Z0-9]{1,15}-\d{1,8})(?=\s|$|[·•:：\-–—])/i;
 const HIGH_CONFIDENCE_BRANCH_ISSUE_RE =
   /(?:^|\/)([A-Za-z]{2,15}[A-Za-z0-9]{0,5}-\d{1,8})(?=$|[-/_])/;
 const HIGH_CONFIDENCE_UPPER_NAME_ISSUE_RE =
@@ -157,12 +159,19 @@ export interface TaskFlowCard {
   readonly updatedAtMs: number;
   readonly targetAction: TaskFlowTargetAction;
   readonly targetAgentId?: string;
-  /** 外部任务源标识（如 "melos-hub"），非空时表示该卡片来自外部只读任务源。 */
+  /** 外部任务源标识（单段插件源 ID），非空时表示该卡片来自外部只读任务源。 */
   readonly externalSource?: string;
+  /** 外部任务源展示名（由任务源声明的 `displayName` 动态提供）。 */
+  readonly externalSourceDisplayName?: string;
   /** 外部任务点击后通过原子信箱转发的目标页面参数。 */
   readonly externalOpen?: ExternalTaskOpenTarget;
   readonly sessions: readonly TaskFlowSessionRow[];
 }
+
+export type ExternalTaskFeedCardInput = ExternalTaskFeedItem & {
+  readonly source?: string;
+  readonly sourceDisplayName?: string;
+};
 
 export interface TaskFlowGroup {
   readonly key: TaskFlowGroupKey;
@@ -190,7 +199,7 @@ export interface ClassifySidebarTaskTrackInput {
   readonly isChatEntry?: boolean;
   readonly isBotsEntry?: boolean;
   readonly managedBotDirs?: ReadonlySet<string>;
-  readonly melosWatchBindings?: MelosWatchBindings;
+  readonly externalWatchBindings?: ExternalWatchBindings;
 }
 
 export interface BuildTaskFlowModelInput {
@@ -201,9 +210,9 @@ export interface BuildTaskFlowModelInput {
   readonly chatWorkspaceKeys?: ReadonlySet<string>;
   readonly botsWorkspaceKeys?: ReadonlySet<string>;
   readonly managedBotDirs?: ReadonlySet<string>;
-  readonly melosWatchBindings?: MelosWatchBindings;
-  /** 外部任务源（如 Melos 全空间活跃单）合入研发任务流。 */
-  readonly externalTasks?: readonly ExternalTaskFeedItem[];
+  readonly externalWatchBindings?: ExternalWatchBindings;
+  /** 多源外部任务流（如任意外部任务源推送的活跃单）合入研发任务流。 */
+  readonly externalTasks?: readonly ExternalTaskFeedCardInput[];
   readonly nowMs?: number;
 }
 
@@ -219,11 +228,13 @@ const GROUP_META: ReadonlyArray<{
   { key: "discussing", label: "探索中", hint: "只读规划 / 草稿", tone: "muted" },
 ];
 
-const MELOS_ISSUE_ID_META_KEYS = ["melosIssueId", "melos.issueId"] as const;
-const MELOS_ISSUE_IDENTIFIER_META_KEYS = [
-  "melos.issueIdentifier",
-  "melosIssueIdentifier",
+const EXTERNAL_ISSUE_ID_META_KEYS = ["external.issueId", "externalIssueId"] as const;
+const EXTERNAL_ISSUE_IDENTIFIER_META_KEYS = [
+  "external.issueIdentifier",
+  "externalIssueIdentifier",
 ] as const;
+const VENDOR_ISSUE_ID_KEY_RE = /^[a-z][a-z0-9_-]{0,31}\.issueId$/i;
+const VENDOR_ISSUE_IDENTIFIER_KEY_RE = /^[a-z][a-z0-9_-]{0,31}\.issueIdentifier$/i;
 
 const BOT_ID_META_KEYS = ["botId", "paseo.botId", "paseoBotsId"] as const;
 
@@ -235,7 +246,7 @@ const VALID_DAILY_CATEGORIES = new Set<DailyCategory>([
   "general",
 ]);
 
-/** 与 melos-hub / DUAL-TRACK-CONTRACTS.md §2.1 完全一致的日常分类关键词正则。 */
+/** 与双轨分流契约完全一致的日常分类关键词正则。 */
 export const DAILY_WEEKLY_REPORT_RE = /周报|weekly\s*report|本周交付|本周工作|工作总结|月报/i;
 export const DAILY_WRITING_RE =
   /润色|改写|翻译|起草|文案|写作|文档整理|polish|rewrite|translate/i;
@@ -274,18 +285,34 @@ function readSafeMetaIssueIdentifier(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): string | undefined {
   if (!metadata) return undefined;
-  for (const key of MELOS_ISSUE_IDENTIFIER_META_KEYS) {
+  for (const key of EXTERNAL_ISSUE_IDENTIFIER_META_KEYS) {
+    const normalized = normalizeSafeIssueIdentifier(metadata[key]);
+    if (normalized) return normalized;
+  }
+  const vendorKeys = Object.keys(metadata)
+    .filter((key) => VENDOR_ISSUE_IDENTIFIER_KEY_RE.test(key))
+    .sort();
+  for (const key of vendorKeys) {
     const normalized = normalizeSafeIssueIdentifier(metadata[key]);
     if (normalized) return normalized;
   }
   return undefined;
 }
 
-function hasMelosMetaBinding(
+function hasExternalIssueMetaBinding(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): boolean {
   if (!metadata) return false;
-  if (hasNonEmptyMetaValue(metadata, MELOS_ISSUE_ID_META_KEYS)) return true;
+  if (hasNonEmptyMetaValue(metadata, EXTERNAL_ISSUE_ID_META_KEYS)) return true;
+  for (const [key, val] of Object.entries(metadata)) {
+    if (
+      VENDOR_ISSUE_ID_KEY_RE.test(key) &&
+      typeof val === "string" &&
+      val.trim().length > 0
+    ) {
+      return true;
+    }
+  }
   return Boolean(readSafeMetaIssueIdentifier(metadata));
 }
 
@@ -324,7 +351,7 @@ const MANAGED_BOTS_DIR_RE =
   /(?:^|\/)(?:paseo-bots\/shared\/bots|personal-assistants\/bots|plugin-data\/paseo-multi-repo\/bots)(?:\/|$)/i;
 
 /**
- * 判断路径是否命中受管 Bots 目录契约边界（与 melos-hub `MANAGED_BOTS_DIR_RE` 保持大小写不敏感同口径，绝不凭 displayName 放行）。
+ * 判断路径是否命中受管 Bots 目录契约边界（大小写不敏感同口径，绝不凭 displayName 放行）。
  */
 export function isManagedBotPathHint(raw?: string | null): boolean {
   const norm = normalizePathForMatch(raw);
@@ -422,15 +449,14 @@ function isHighConfidenceIssueCandidate(rawId: string): boolean {
   return !NON_ISSUE_KEY_PREFIX_RE.test(prefix);
 }
 
-function extractExternalBadgeMelosIdentifier(ws: TaskFlowWorkspaceInput): string | undefined {
+function extractExternalBadgeIssueIdentifier(ws: TaskFlowWorkspaceInput): string | undefined {
   const badges = ws.externalBadges;
   if (!badges || badges.length === 0) return undefined;
   for (const badge of badges) {
-    if (badge.pluginId !== "melos-hub") continue;
     const label = typeof badge.label === "string" ? badge.label.trim() : "";
     if (!label) continue;
-    const match = SAFE_MELOS_ISSUE_IDENTIFIER_RE.exec(label);
-    if (match?.[1]) {
+    const match = SAFE_EXTERNAL_ISSUE_IDENTIFIER_RE.exec(label);
+    if (match?.[1] && isHighConfidenceIssueCandidate(match[1])) {
       return match[1].toUpperCase();
     }
   }
@@ -479,23 +505,23 @@ function isConversationWorkspace(
   );
 }
 
-function extractWatchStateMelosIdentifier(
+function extractWatchStateIssueIdentifier(
   ws: TaskFlowWorkspaceInput,
   agents: readonly TaskFlowAgentInput[],
-  melosWatchBindings?: MelosWatchBindings,
+  externalWatchBindings?: ExternalWatchBindings,
   includeWorkspaceBinding = true,
 ): string | undefined {
-  if (!melosWatchBindings) return undefined;
-  if (melosWatchBindings.hostId && ws.hostId !== melosWatchBindings.hostId) {
+  if (!externalWatchBindings) return undefined;
+  if (externalWatchBindings.hostId && ws.hostId !== externalWatchBindings.hostId) {
     return undefined;
   }
   if (includeWorkspaceBinding) {
-    const byWs = normalizeSafeIssueIdentifier(melosWatchBindings.byWorkspaceId?.[ws.id]);
+    const byWs = normalizeSafeIssueIdentifier(externalWatchBindings.byWorkspaceId?.[ws.id]);
     if (byWs) {
       return byWs;
     }
   }
-  const byAgentMap = melosWatchBindings.byAgentId;
+  const byAgentMap = externalWatchBindings.byAgentId;
   if (!byAgentMap) return undefined;
   const orderedAgents =
     agents.length > 1
@@ -510,7 +536,7 @@ function extractWatchStateMelosIdentifier(
   return undefined;
 }
 
-function extractExplicitMelosPrefixIdentifier(
+function extractExplicitExternalPrefixIdentifier(
   ws: TaskFlowWorkspaceInput,
   agents: readonly TaskFlowAgentInput[],
   includeWorkspaceTitle = true,
@@ -523,8 +549,8 @@ function extractExplicitMelosPrefixIdentifier(
   }
   for (const raw of candidates) {
     if (!raw) continue;
-    const match = EXPLICIT_MELOS_PREFIX_ISSUE_RE.exec(raw.trim());
-    if (match?.[1]) {
+    const match = EXPLICIT_EXTERNAL_PREFIX_ISSUE_RE.exec(raw.trim());
+    if (match?.[1] && isHighConfidenceIssueCandidate(match[1])) {
       return match[1].toUpperCase();
     }
   }
@@ -535,7 +561,7 @@ function extractHighConfidenceTextIssueIdentifier(
   ws: TaskFlowWorkspaceInput,
   agents: readonly TaskFlowAgentInput[],
 ): string | undefined {
-  const explicitPrefix = extractExplicitMelosPrefixIdentifier(ws, agents);
+  const explicitPrefix = extractExplicitExternalPrefixIdentifier(ws, agents);
   if (explicitPrefix) return explicitPrefix;
 
   const branch = ws.branch?.trim();
@@ -569,28 +595,31 @@ function extractHighConfidenceTextIssueIdentifier(
   return undefined;
 }
 
-function hasMelosBinding(
+function hasExternalIssueBinding(
   ws: TaskFlowWorkspaceInput,
   meta: MultiRepoMeta | undefined,
   visibleAgents: readonly TaskFlowAgentInput[],
-  melosWatchBindings?: MelosWatchBindings,
+  externalWatchBindings?: ExternalWatchBindings,
 ): boolean {
-  if (meta?.melosIssueId?.trim() || normalizeSafeIssueIdentifier(meta?.melosIssueIdentifier)) {
+  if (
+    meta?.externalIssueId?.trim() ||
+    normalizeSafeIssueIdentifier(meta?.externalIssueIdentifier)
+  ) {
     return true;
   }
-  if (hasMelosMetaBinding(ws.metadata)) {
+  if (hasExternalIssueMetaBinding(ws.metadata)) {
     return true;
   }
-  if (visibleAgents.some((agent) => hasMelosMetaBinding(agent.metadata))) {
+  if (visibleAgents.some((agent) => hasExternalIssueMetaBinding(agent.metadata))) {
     return true;
   }
-  if (extractExternalBadgeMelosIdentifier(ws)) {
+  if (extractExternalBadgeIssueIdentifier(ws)) {
     return true;
   }
-  if (extractWatchStateMelosIdentifier(ws, visibleAgents, melosWatchBindings)) {
+  if (extractWatchStateIssueIdentifier(ws, visibleAgents, externalWatchBindings)) {
     return true;
   }
-  if (extractExplicitMelosPrefixIdentifier(ws, visibleAgents)) {
+  if (extractExplicitExternalPrefixIdentifier(ws, visibleAgents)) {
     return true;
   }
   return false;
@@ -610,13 +639,13 @@ function hasBotIdentity(
 }
 
 /**
- * 确定性双轨分流（工作区级口径，与 melos-hub / DUAL-TRACK-CONTRACTS.md §2 V2.1 对齐）：
- * 1. Melos 绑定或任意多仓规划/执行态 → 强制 `rd`；
+ * 确定性双轨分流（工作区级口径，与双轨分流契约 V2.1 对齐）：
+ * 1. 外部工单绑定或任意多仓规划/执行态 → 强制 `rd`；
  * 2. 显式 `agent.metadata["paseo.taskTrack"]`（多可见 Agent 冲突时 `rd` 优先）；
  * 3. 显式 `workspace.metadata["paseo.taskTrack"]`（Bot `defaultTrack="rd"` 仅作新会话默认，不强推历史）；
  * 4. 自由对话目录（basename `.paseo-chat`/`paseo-chat` 或 `isChatEntry`）或受管 Bots → `daily`；
  * 5. 真实代码仓特征（worktree/local_checkout/checkout/非空 branch/diffStat/isGitRepo）→ `rd`；
- * 6. 其余无 Melos/无多仓/无分支普通目录 → `daily`。
+ * 6. 其余无外部工单/无多仓/无分支普通目录 → `daily`。
  */
 export function classifySidebarTaskTrack({
   workspace,
@@ -625,13 +654,13 @@ export function classifySidebarTaskTrack({
   isChatEntry = false,
   isBotsEntry = false,
   managedBotDirs,
-  melosWatchBindings,
+  externalWatchBindings,
 }: ClassifySidebarTaskTrackInput): TaskTrack {
   const visibleAgents = agents.filter((a) => !a.background);
 
-  // 1. Melos 工单绑定（含 externalBadges["melos-hub"] / watch_state / 显式 [Melos] 前缀）或多仓规划/执行态强制归研发轨
+  // 1. 外部工单绑定（含 externalBadges / externalWatchBindings / 显式外部前缀）或多仓规划/执行态强制归研发轨
   if (
-    hasMelosBinding(workspace, meta, visibleAgents, melosWatchBindings) ||
+    hasExternalIssueBinding(workspace, meta, visibleAgents, externalWatchBindings) ||
     hasMultiRepoPlanningOrReposMeta(meta)
   ) {
     return "rd";
@@ -678,8 +707,8 @@ function escapeRegExp(raw: string): string {
 }
 
 /**
- * 当研发任务卡右侧角标已展示 Melos 单号时，去除标题前导重复单号前缀（如 `CRM-101 · ` / `CRM-101 ` / `[CRM-101] `）。
- * 若去除后标题为空，保留原标题以避免空标题卡片；且绝不误截 `CRM-1010` 等更长单号。
+ * 当研发任务卡右侧角标已展示外部工单单号时，去除标题前导重复单号前缀（如 `PROJ-101 · ` / `PROJ-101 ` / `[PROJ-101] `）。
+ * 若去除后标题为空，保留原标题以避免空标题卡片；且绝不误截 `PROJ-1010` 等更长单号。
  */
 export function stripLeadingIssueIdentifier(
   title: string,
@@ -690,7 +719,7 @@ export function stripLeadingIssueIdentifier(
   if (!trimmedTitle || !id) return trimmedTitle;
   const escaped = escapeRegExp(id);
   const leadingRe = new RegExp(
-    `^(?:(?:\\[Melos\\]|【Melos】)\\s*)?(?:(?:\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\))\\s*(?:[·•:：|\\-–—]+\\s*)?|${escaped}(?:\\s*[·•:：|\\-–—]+\\s*|\\s+))`,
+    `^(?:(?:\\[[A-Za-z][A-Za-z0-9_-]{1,24}\\]|【[^】]{1,24}】)\\s*)?(?:(?:\\[${escaped}\\]|【${escaped}】|\\(${escaped}\\))\\s*(?:[·•:：|\\-–—]+\\s*)?|${escaped}(?:\\s*[·•:：|\\-–—]+\\s*|\\s+))`,
     "i",
   );
   const stripped = trimmedTitle.replace(leadingRe, "").trim();
@@ -748,21 +777,21 @@ export function formatRelativeTaskTime(updatedAtMs: number, nowMs: number): stri
 }
 
 /**
- * Bot/自由对话工作区单会话分轨：显式 agent paseo.taskTrack 优先；其次仅认该会话自身可信 Melos 绑定/前缀；
+ * Bot/自由对话工作区单会话分轨：显式 agent paseo.taskTrack 优先；其次仅认该会话自身可信外部工单绑定/前缀；
  * 其余一律维持 daily（绝不回退 workspace.metadata["paseo.taskTrack"]="rd"，防止旧历史会话被批量带走）。
  */
 function classifyConversationSessionTrack(
   ws: TaskFlowWorkspaceInput,
   agent: TaskFlowAgentInput,
-  melosWatchBindings?: MelosWatchBindings,
+  externalWatchBindings?: ExternalWatchBindings,
 ): TaskTrack {
   const agentTrack = readExplicitTrack(agent.metadata);
   if (agentTrack) return agentTrack;
 
   if (
-    hasMelosMetaBinding(agent.metadata) ||
-    extractWatchStateMelosIdentifier(ws, [agent], melosWatchBindings, false) ||
-    extractExplicitMelosPrefixIdentifier(ws, [agent], false)
+    hasExternalIssueMetaBinding(agent.metadata) ||
+    extractWatchStateIssueIdentifier(ws, [agent], externalWatchBindings, false) ||
+    extractExplicitExternalPrefixIdentifier(ws, [agent], false)
   ) {
     return "rd";
   }
@@ -771,41 +800,46 @@ function classifyConversationSessionTrack(
 }
 
 /**
- * 单会话可信 Melos 单号提取：优先自身绑定（metadata / watch_state byAgentId / 显式 [Melos] 前缀），
- * 其次工作区级可信绑定；绝不包含兄弟会话私有绑定，也不对裸 ABC-123 / BAOX-123 做文本猜测。
+ * 单会话可信外部工单单号提取：优先自身绑定（metadata / watch_state byAgentId / 显式外部前缀），
+ * 其次工作区级可信绑定；绝不包含兄弟会话私有绑定，也不对裸文本做猜测。
  */
 function extractSessionIssueIdentifier(
   meta: MultiRepoMeta | undefined,
   ws: TaskFlowWorkspaceInput,
   agent: TaskFlowAgentInput,
-  melosWatchBindings?: MelosWatchBindings,
+  externalWatchBindings?: ExternalWatchBindings,
 ): string | undefined {
   const fromAgentMeta = readSafeMetaIssueIdentifier(agent.metadata);
   if (fromAgentMeta) return fromAgentMeta;
-  const fromAgentWatch = extractWatchStateMelosIdentifier(ws, [agent], melosWatchBindings, false);
+  const fromAgentWatch = extractWatchStateIssueIdentifier(
+    ws,
+    [agent],
+    externalWatchBindings,
+    false,
+  );
   if (fromAgentWatch) return fromAgentWatch;
-  const fromAgentPrefix = extractExplicitMelosPrefixIdentifier(ws, [agent], false);
+  const fromAgentPrefix = extractExplicitExternalPrefixIdentifier(ws, [agent], false);
   if (fromAgentPrefix) return fromAgentPrefix;
 
-  const fromMultiRepoMeta = normalizeSafeIssueIdentifier(meta?.melosIssueIdentifier);
+  const fromMultiRepoMeta = normalizeSafeIssueIdentifier(meta?.externalIssueIdentifier);
   if (fromMultiRepoMeta) return fromMultiRepoMeta;
   const fromWsMeta = readSafeMetaIssueIdentifier(ws.metadata);
   if (fromWsMeta) return fromWsMeta;
-  const fromBadge = extractExternalBadgeMelosIdentifier(ws);
+  const fromBadge = extractExternalBadgeIssueIdentifier(ws);
   if (fromBadge) return fromBadge;
-  const fromWsWatch = extractWatchStateMelosIdentifier(ws, [], melosWatchBindings, true);
+  const fromWsWatch = extractWatchStateIssueIdentifier(ws, [], externalWatchBindings, true);
   if (fromWsWatch) return fromWsWatch;
-  return extractExplicitMelosPrefixIdentifier(ws, [], true);
+  return extractExplicitExternalPrefixIdentifier(ws, [], true);
 }
 
 function extractIssueIdentifier(
   meta: MultiRepoMeta | undefined,
   ws: TaskFlowWorkspaceInput,
   agents: readonly TaskFlowAgentInput[],
-  melosWatchBindings?: MelosWatchBindings,
+  externalWatchBindings?: ExternalWatchBindings,
   track: TaskTrack = "rd",
 ): string | undefined {
-  const fromMultiRepoMeta = normalizeSafeIssueIdentifier(meta?.melosIssueIdentifier);
+  const fromMultiRepoMeta = normalizeSafeIssueIdentifier(meta?.externalIssueIdentifier);
   if (fromMultiRepoMeta) return fromMultiRepoMeta;
   const fromWsMeta = readSafeMetaIssueIdentifier(ws.metadata);
   if (fromWsMeta) return fromWsMeta;
@@ -813,18 +847,18 @@ function extractIssueIdentifier(
     const fromAgentMeta = readSafeMetaIssueIdentifier(agent.metadata);
     if (fromAgentMeta) return fromAgentMeta;
   }
-  const fromBadge = extractExternalBadgeMelosIdentifier(ws);
+  const fromBadge = extractExternalBadgeIssueIdentifier(ws);
   if (fromBadge) {
     return fromBadge;
   }
-  const fromWatchState = extractWatchStateMelosIdentifier(ws, agents, melosWatchBindings);
+  const fromWatchState = extractWatchStateIssueIdentifier(ws, agents, externalWatchBindings);
   if (fromWatchState) {
     return fromWatchState;
   }
   if (track === "rd") {
     return extractHighConfidenceTextIssueIdentifier(ws, agents);
   }
-  return extractExplicitMelosPrefixIdentifier(ws, agents);
+  return extractExplicitExternalPrefixIdentifier(ws, agents);
 }
 
 function resolveSessionStatus(
@@ -1047,7 +1081,7 @@ function resolveTaskTitle(
     const cleaned = sanitizeTaskFlowText(candidate, 72);
     if (cleaned) return cleaned;
   }
-  const safeMetaIssueId = normalizeSafeIssueIdentifier(meta?.melosIssueIdentifier);
+  const safeMetaIssueId = normalizeSafeIssueIdentifier(meta?.externalIssueIdentifier);
   return safeMetaIssueId ? `需求 ${safeMetaIssueId}` : "未命名需求";
 }
 
@@ -1316,9 +1350,10 @@ function classifyExternalTaskCategory(
   }
 }
 
-/** 将外部任务源条目转换为统一 TaskFlowCard（零路径泄露，携带 externalSource 与 externalOpen）。 */
-function mapExternalTaskToCard(item: ExternalTaskFeedItem): TaskFlowCard {
-  const source = item.open.pluginId;
+/** 将外部任务源条目转换为统一 TaskFlowCard（零路径泄露，携带 externalSource / externalSourceDisplayName 与 externalOpen）。 */
+function mapExternalTaskToCard(item: ExternalTaskFeedCardInput): TaskFlowCard {
+  const source = item.source?.trim() || item.open.pluginId;
+  const sourceDisplayName = item.sourceDisplayName?.trim() || undefined;
   const key = `external:${source}:${item.id}`;
   const { group, urgencyRank, statusTone } = classifyExternalTaskCategory(
     item.statusCategory,
@@ -1343,6 +1378,7 @@ function mapExternalTaskToCard(item: ExternalTaskFeedItem): TaskFlowCard {
     updatedAtMs,
     targetAction: "external_open",
     externalSource: source,
+    ...(sourceDisplayName ? { externalSourceDisplayName: sourceDisplayName } : {}),
     externalOpen: item.open,
     sessions: [],
   };
@@ -1360,7 +1396,7 @@ export function buildTaskFlowModel({
   chatWorkspaceKeys,
   botsWorkspaceKeys,
   managedBotDirs,
-  melosWatchBindings,
+  externalWatchBindings,
   externalTasks,
   nowMs = Date.now(),
 }: BuildTaskFlowModelInput): TaskFlowModel {
@@ -1396,7 +1432,7 @@ export function buildTaskFlowModel({
       dailyItems.push({
         key: `${wsKey}:${agent.id}`, workspaceId: ws.id, hostId: ws.hostId, agentId: agent.id,
         title, status: agent.status, dailyCategory: resolveDailyCategory(ws, agent, title, false),
-        issueIdentifier: extractSessionIssueIdentifier(meta, ws, agent, melosWatchBindings),
+        issueIdentifier: extractSessionIssueIdentifier(meta, ws, agent, externalWatchBindings),
         ...resolveSessionStatus(agent, "daily"), updatedAtMs, relativeTime: formatRelativeTaskTime(updatedAtMs, nowMs),
       });
       return false;
@@ -1421,7 +1457,7 @@ export function buildTaskFlowModel({
           isChatEntry,
           isBotsEntry,
           managedBotDirs,
-          melosWatchBindings,
+          externalWatchBindings,
         });
 
     if (isConversation || track === "daily") {
@@ -1434,9 +1470,14 @@ export function buildTaskFlowModel({
       const isBotWorkspace = hasBotIdentity(ws, rawVisibleAgents, isBotsEntry, managedBotDirs);
       for (const agent of displayAgents) {
         const sessionTrack: TaskTrack = isConversation
-          ? classifyConversationSessionTrack(ws, agent, melosWatchBindings)
+          ? classifyConversationSessionTrack(ws, agent, externalWatchBindings)
           : "daily";
-        const issueIdentifier = extractSessionIssueIdentifier(meta, ws, agent, melosWatchBindings);
+        const issueIdentifier = extractSessionIssueIdentifier(
+          meta,
+          ws,
+          agent,
+          externalWatchBindings,
+        );
         const updatedAtMs =
           getAgentActivityMs(agent) ||
           Math.max(parseTimestampMs(ws.lastPromptAt), parseTimestampMs(ws.createdAt));
@@ -1526,7 +1567,7 @@ export function buildTaskFlowModel({
       continue;
     }
 
-    // 子会话过滤与 Melos 绑定识别并存：展示使用 displayAgents，绑定仍检查 rawVisibleAgents。
+    // 子会话过滤与外部工单绑定识别并存：展示使用 displayAgents，绑定仍检查 rawVisibleAgents。
     if (!meta && displayAgents.length === 0) {
       if (!ws.background) {
         hiddenWorkspaceCount += 1;
@@ -1535,7 +1576,13 @@ export function buildTaskFlowModel({
     }
 
     const primaryAgent = pickPrimaryAgent(displayAgents, meta);
-    const issueIdentifier = extractIssueIdentifier(meta, ws, rawVisibleAgents, melosWatchBindings, track ?? "rd");
+    const issueIdentifier = extractIssueIdentifier(
+      meta,
+      ws,
+      rawVisibleAgents,
+      externalWatchBindings,
+      track ?? "rd",
+    );
     const updatedAtMs = resolveUpdatedAtMs(ws, meta, displayAgents);
     const classified = classifyWorkspaceTask(ws, meta, displayAgents, primaryAgent);
     const rawCardTitle = resolveTaskTitle(ws, meta, primaryAgent);
@@ -1659,7 +1706,14 @@ function matchesNeedle(fields: ReadonlyArray<string | undefined>, needle: string
 function cardMatchesNeedle(card: TaskFlowCard, needle: string): boolean {
   if (
     matchesNeedle(
-      [card.title, card.issueIdentifier, card.statusText, card.rightTag, card.externalSource],
+      [
+        card.title,
+        card.issueIdentifier,
+        card.statusText,
+        card.rightTag,
+        card.externalSource,
+        card.externalSourceDisplayName,
+      ],
       needle,
     )
   ) {
@@ -1743,88 +1797,15 @@ export function filterTaskFlowModel(model: TaskFlowModel, query: string): TaskFl
   };
 }
 
-export type DchatTwinAiDraftStatus = "idle" | "generating" | "ready" | "failed";
+const SAFE_PLUGIN_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const SAFE_SCREEN_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const SAFE_ENTITY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_PARAM_KEY_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 /**
- * Work Hub D-Chat 数字分身跨插件只读摘要条目（对应 SPEC §2.1 `sidebar-summary.json`）。
- * 纯数据结构，供服务端读取器、RPC 契约与 V2 任务流侧栏共享。
+ * 格式化个人助理摘要项的相对时间（如 `44分钟前` / `2天前`）。
  */
-export interface DchatTwinSummaryUrgentItem {
-  readonly id: string;
-  readonly title: string;
-  readonly senderName: string;
-  readonly channelType: "dm" | "group";
-  readonly kind: string;
-  readonly level: "L0" | "L1" | "L2";
-  readonly linkedIssueIdentifier?: string;
-  readonly displayRef?: string;
-  readonly aiDraftStatus?: DchatTwinAiDraftStatus;
-  readonly aiSummary?: string;
-  readonly updatedAt: string;
-}
-
-/**
- * 归一化后的 D-Chat 数字分身侧栏摘要（含 TTL 过期标记 `stale` 与可选 V0.4 扩展字段）。
- */
-export interface DchatTwinSidebarSummary {
-  readonly personalScope?:"dchat-local";
-  readonly verified?:boolean;
-  readonly lastApprovalAt?:string;
-  readonly lastReceiveAt?:string;
-  readonly version: 1;
-  readonly updatedAt: string;
-  readonly stale: boolean;
-  readonly listening: boolean;
-  readonly dmEnabled: boolean;
-  readonly whitelistGroupCount: number;
-  readonly pendingCount: number;
-  readonly urgentApprovalCount: number;
-  readonly autoHandledTodayCount: number;
-  readonly archivedCount?: number;
-  readonly windowDays?: number;
-  readonly botBoundLabel?: string;
-  readonly aiAutoDraftEnabled?: boolean;
-  readonly urgentItems: readonly DchatTwinSummaryUrgentItem[];
-}
-
-/** D-Chat 数字分身条目 ID 最大长度与安全字符集（兼容 5 平台真实 ID，拦截控制字符/空白/引号/</>/\）。 */
-export const MAX_DCHAT_ITEM_ID_LENGTH = 256;
-export const SAFE_DCHAT_ITEM_ID_RE = /^[A-Za-z0-9._:/?=&+%@,-]{1,256}$/;
-
-/** 跨插件同 renderer 窗口直达 D-Chat 分身收件箱的一次性意图槽与事件名（10s TTL，消费即删）。 */
-export const DCHAT_TWIN_PENDING_NAV_KEY = "__paseoDchatTwinPendingNav" as const;
-export const DCHAT_TWIN_NAV_EVENT_NAME = "paseo:dchat-twin-nav" as const;
-export const DCHAT_TWIN_PENDING_NAV_TTL_MS = 10_000;
-
-export interface PendingDchatTwinNavIntent {
-  readonly track: "dchat";
-  readonly dchatItemId?: string;
-  readonly createdAt: number;
-}
-
-/**
- * 从审批条目 ID 中安全提取用于卡片区分的单号/标识（绝不暴露原始路径、token 或 query）。
- * 针对 Apollo `/conf/<a/b/c>/<configId>/publish/<publishId>` 优先取 configId，避免多条同 publishId 撞号。
- */
-export function extractDchatUrgentDisplayRef(
-  item: Pick<DchatTwinSummaryUrgentItem, "id">,
-): string | null {
-  const id = item.id.trim();
-  if (!id.startsWith("approver:")) return null;
-  const apolloMatch = /^approver:apollo:\/conf\/\d+\/\d+\/\d+\/(\d+)(?:[/?:]|$)/.exec(id);
-  if (apolloMatch?.[1]) return `#${apolloMatch[1]}`;
-  const rdsMatch = /^approver:rds:[^:]+:[^:]+:(\d+)(?:[/?:]|$)/.exec(id);
-  if (rdsMatch?.[1]) return `#${rdsMatch[1]}`;
-  const platformNumMatch = /^approver:(?:oe_cr|odin_approve|odin_dc):(\d+)(?:[/?:]|$)/.exec(id);
-  if (platformNumMatch?.[1]) return `#${platformNumMatch[1]}`;
-  const tailNumMatch = /:(\d{3,12})$/.exec(id);
-  return tailNumMatch?.[1] ? `#${tailNumMatch[1]}` : null;
-}
-
-/**
- * 格式化 D-Chat 数字分身预览项相对时间（如 `44分钟前` / `2天前`）。
- */
-export function formatDchatRelativeTime(
+export function formatAssistantRelativeTime(
   updatedAtIso: string | null | undefined,
   nowMs = Date.now(),
 ): string {
@@ -1842,125 +1823,138 @@ export function formatDchatRelativeTime(
 }
 
 /**
- * 按任务流搜索关键词过滤 D-Chat 高优待拍板条目（空查询原样返回）。
+ * 按任务流搜索关键词过滤余光个人助理摘要条目（按 `sourceId:matterId:actionKey` 去重，空查询原样返回）。
  */
-export function filterDchatTwinUrgentItems(
-  items: readonly DchatTwinSummaryUrgentItem[],
+export function filterSummaryItems(
+  items: readonly SummaryItem[],
   query: string,
-): readonly DchatTwinSummaryUrgentItem[] {
+): readonly SummaryItem[] {
   const needle = query.trim().toLowerCase();
-  const unique = [...new Map(items.map(item => [item.id, item])).values()];
+  const unique = [
+    ...new Map(
+      items.map((item) => [`${item.sourceId}:${item.matterId}:${item.actionKey}`, item]),
+    ).values(),
+  ];
   if (!needle) return unique;
   return unique.filter((item) =>
     matchesNeedle(
       [
         item.title,
-        item.senderName,
-        item.linkedIssueIdentifier,
-        item.id,
-        item.displayRef,
-        item.aiSummary,
-        extractDchatUrgentDisplayRef(item) ?? undefined,
-        item.level,
-        item.kind,
-        "dchat",
+        item.statusLabel,
+        item.sourceId,
+        item.matterId,
+        item.actionKey,
+        item.bucket,
+        item.priority,
       ],
       needle,
     ),
   );
 }
 
-/**
- * 构造打开 Work Hub D-Chat 分身收件箱的标准屏幕参数（严格校验 ID 安全字符集与长度）。
- */
-export function buildDchatTwinScreenParams(dchatItemId?: string): Record<string, string> {
-  const params: Record<string, string> = {
-    tab: "tasks",
-    track: "dchat",
-  };
-  const cleanId = dchatItemId?.trim();
-  if (cleanId && SAFE_DCHAT_ITEM_ID_RE.test(cleanId)) {
-    params.dchatItemId = cleanId;
-  }
-  return params;
+function normalizeHostIdSegment(hostId: string | null | undefined): string | null {
+  const cleanHostId = typeof hostId === "string" ? hostId.trim() : "";
+  if (!cleanHostId || /[\s/?#\0]/.test(cleanHostId)) return null;
+  return cleanHostId;
 }
 
 /**
- * 写入跨插件一次性 D-Chat 跳转意图（仅限同 renderer 窗口的 globalThis 属性，消费即删）。
+ * 基于当前宿主 Web pathname（须含 `/h/<hostId>` 前缀）生成通用跨插件直达页面 URL。
+ * query 参数按宿主约定统一加 `param.` 前缀，并附 `param.navSeq` 确保重复点击可触发路由消费。
  */
-export function writePendingDchatTwinNav(
-  hostGlobal: Record<string, unknown>,
-  dchatItemId?: string,
-  nowMs = Date.now(),
-): void {
-  const cleanId = dchatItemId?.trim();
-  const safeId = cleanId && SAFE_DCHAT_ITEM_ID_RE.test(cleanId) ? cleanId : undefined;
-  const intent: PendingDchatTwinNavIntent = {
-    track: "dchat",
-    ...(safeId ? { dchatItemId: safeId } : {}),
-    createdAt: nowMs,
-  };
-  hostGlobal[DCHAT_TWIN_PENDING_NAV_KEY] = intent;
-}
-
-/**
- * 清除未送达的跨插件 D-Chat 跳转意图，防止后续手动打开 Work Hub 时误跳。
- */
-export function clearPendingDchatTwinNav(hostGlobal: Record<string, unknown>): void {
-  delete hostGlobal[DCHAT_TWIN_PENDING_NAV_KEY];
-}
-
-/**
- * 向同 renderer 窗口派发 D-Chat 直达意图事件（已挂载的 `melos-board` 可即时消费切轨）。
- */
-export function dispatchDchatTwinNavEvent(hostGlobal: {
-  readonly dispatchEvent?: (event: unknown) => boolean;
-  readonly Event?: new (type: string) => unknown;
-}): void {
-  if (typeof hostGlobal.dispatchEvent !== "function" || typeof hostGlobal.Event !== "function") {
-    return;
-  }
-  hostGlobal.dispatchEvent(new hostGlobal.Event(DCHAT_TWIN_NAV_EVENT_NAME));
-}
-
-/**
- * 基于当前宿主 Web pathname（须含 `/h/<hostId>` 前缀）生成直达 Work Hub D-Chat 轨道的 URL。
- * Paseo 宿主模块 2769 `pluginScreenParamsFromRoute` 强制要求 query 参数携带 `param.` 前缀，
- * 并附 `param.navSeq` 确保重复点击同一条目也能触发路由与参数消费。
- * 无法识别 host 前缀时返回 null，交由调用方降级点击左侧 Work Hub 导航项打开主屏。
- */
-export function buildDchatTwinSurfaceUrl(
+export function buildPluginScreenSurfaceUrl(
   pathname: string | null | undefined,
-  dchatItemId?: string,
+  pluginId: string,
+  screenId: string,
+  params?: Readonly<Record<string, string>>,
   navSeq?: number,
 ): string | null {
   if (!pathname) return null;
   const hostPrefixMatch = /^(\/h\/[^/?#]+)/.exec(pathname.trim());
   if (!hostPrefixMatch) return null;
-  const params = buildDchatTwinScreenParams(dchatItemId);
+
+  const cleanPluginId = pluginId.trim();
+  const cleanScreenId = screenId.trim();
+  if (!SAFE_PLUGIN_SEGMENT_RE.test(cleanPluginId) || !SAFE_SCREEN_SEGMENT_RE.test(cleanScreenId)) {
+    return null;
+  }
+
   const seq =
     typeof navSeq === "number" && Number.isFinite(navSeq) ? Math.trunc(navSeq) : Date.now();
-  const queryParts = Object.entries({ ...params, navSeq: String(seq) }).map(
-    ([key, value]) => `param.${encodeURIComponent(key)}=${encodeURIComponent(value)}`,
-  );
-  return `${hostPrefixMatch[1]}/plugin/melos-hub/surface/melos-board?${queryParts.join("&")}`;
+  const queryParts: string[] = [];
+  if (params) {
+    for (const [rawKey, rawValue] of Object.entries(params)) {
+      const key = rawKey.trim();
+      if (!SAFE_PARAM_KEY_RE.test(key) || typeof rawValue !== "string") continue;
+      const value = rawValue.trim();
+      if (!value || value.length > 256 || /[\x00-\x1f\x7f]/.test(value)) continue;
+      queryParts.push(`param.${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+    }
+  }
+  queryParts.push(`param.navSeq=${encodeURIComponent(String(seq))}`);
+
+  return `${hostPrefixMatch[1]}/plugin/${encodeURIComponent(cleanPluginId)}/surface/${encodeURIComponent(cleanScreenId)}?${queryParts.join("&")}`;
 }
 
 /**
- * 构造供宿主 `openExternalUrl` 跨插件直达 Work Hub D-Chat 轨道的 `paseo://` 深链。
- * 无有效 `hostId` 或含非法路径/空白分隔符时返回 null，绝不拼装不安全深链。
+ * 构造供宿主 `openExternalUrl` 跨插件直达任意受控插件页面的 `paseo://` 深链。
+ * 无有效 `hostId`、`pluginId` 或 `screenId` 时返回 null，绝不拼装不安全深链。
  */
-export function buildDchatTwinExternalUrl(
+export function buildPluginScreenExternalUrl(
   hostId: string | null | undefined,
-  dchatItemId?: string,
+  pluginId: string,
+  screenId: string,
+  params?: Readonly<Record<string, string>>,
   navSeq?: number,
 ): string | null {
-  const cleanHostId = typeof hostId === "string" ? hostId.trim() : "";
-  if (!cleanHostId || /[\s/?#\0]/.test(cleanHostId)) return null;
-  const surfaceUrl = buildDchatTwinSurfaceUrl(
+  const cleanHostId = normalizeHostIdSegment(hostId);
+  if (!cleanHostId) return null;
+  const surfaceUrl = buildPluginScreenSurfaceUrl(
     `/h/${encodeURIComponent(cleanHostId)}`,
-    dchatItemId,
+    pluginId,
+    screenId,
+    params,
     navSeq,
   );
   return surfaceUrl ? `paseo:/${surfaceUrl}` : null;
+}
+
+/**
+ * 将余光 v1.1 标准 `OpenTarget` 解析为安全的 `paseo://` 或 `https://` 跳转链接。
+ * 严格拒绝 `javascript:` / `file:` / `data:`、非法 hostId 或路径穿越字符。
+ */
+export function resolveOpenTargetUrl(
+  openTarget: OpenTarget | null | undefined,
+  hostId: string | null | undefined,
+  navSeq?: number,
+): string | null {
+  if (!openTarget) return null;
+  const cleanHostId = normalizeHostIdSegment(hostId);
+
+  switch (openTarget.kind) {
+    case "plugin_screen": {
+      if (!openTarget.pluginId || !openTarget.screenId) return null;
+      const params = openTarget.itemId ? { itemId: openTarget.itemId } : undefined;
+      return buildPluginScreenExternalUrl(
+        cleanHostId,
+        openTarget.pluginId,
+        openTarget.screenId,
+        params,
+        navSeq,
+      );
+    }
+    case "agent_session": {
+      if (!cleanHostId || !openTarget.agentId) return null;
+      const agentId = openTarget.agentId.trim();
+      if (!SAFE_ENTITY_ID_RE.test(agentId)) return null;
+      return `paseo://h/${encodeURIComponent(cleanHostId)}/agent/${encodeURIComponent(agentId)}`;
+    }
+    case "external_url": {
+      const rawUrl = openTarget.url?.trim();
+      if (!rawUrl || !isSafeOpenTargetUrl(rawUrl)) return null;
+      return rawUrl;
+    }
+    default:
+      return null;
+  }
 }

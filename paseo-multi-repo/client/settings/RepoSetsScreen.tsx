@@ -951,7 +951,7 @@ export function RepoSetsScreen({ theme, host, layout }: PluginSurfaceProps) {
                   setAiDraft((prev) => ({ ...prev, readonlyMcpServersText })); // 更新 MCP 列表
                   if (aiError) setAiError(null); // 清除旧错误
                 }}
-                placeholder="例如：cooper-readonly, issue-reader" // 示例占位
+                placeholder="例如：docs-readonly, issue-reader" // 示例占位
                 placeholderTextColor={theme.colors.foregroundMuted} // 占位色
                 accessibilityLabel="候选只读 MCP 白名单" // 无障碍名
                 style={[

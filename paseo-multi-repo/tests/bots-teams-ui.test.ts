@@ -576,7 +576,7 @@ test("V4 最左侧 40px 竖向图标栏：重复 Eye 根治、0 空心圆、侧�
   assert.equal(resolveGlobalNavIcon("", "plugin-sidebar-agent-observatory-archives"), "Archive");
   assert.equal(resolveGlobalNavIcon("", "plugin-sidebar-agent-observatory-schedule-runs"), "Clock");
   assert.equal(resolveGlobalNavIcon("Control Center", "plugin-sidebar-paseo-control-center-main"), "SlidersHorizontal");
-  assert.equal(resolveGlobalNavIcon("Work Hub", "plugin-sidebar-melos-hub-home"), "Briefcase");
+  assert.equal(resolveGlobalNavIcon("Issue Hub", "plugin-sidebar-issue-hub-home"), "Briefcase");
   assert.equal(resolveGlobalNavIcon("Gen-UI Gallery", "plugin-sidebar-genui-local-gallery"), "Sparkles");
   assert.equal(resolveGlobalNavIcon("Skills", "plugin-sidebar-skills"), "Puzzle");
   assert.equal(resolveGlobalNavIcon("设置", "plugin-sidebar-settings"), "Settings");
@@ -665,7 +665,7 @@ test("V4 最左侧 40px 竖向图标栏：重复 Eye 根治、0 空心圆、侧�
         makeBtn({ text: "设置" }), // 必须排除
         makeBtn({ text: "添加" }), // 必须排除
         makeBtn({ text: "Control Center", testId: "plugin-sidebar-paseo-control-center-pcc" }),
-        makeBtn({ text: "Work Hub", testId: "plugin-sidebar-melos-hub-work-hub" }),
+        makeBtn({ text: "Issue Hub", testId: "plugin-sidebar-issue-hub-home" }),
         makeBtn({ text: "Gen-UI Gallery", testId: "plugin-sidebar-genui-local-gallery" }),
         makeBtn({ text: "新建工作区", testId: "plugin-sidebar-paseo-multi-repo-new-multi-repo-workspace" }),
         makeBtn({ text: "个人助手 · 设置", inBotsGrid: true }),
@@ -757,7 +757,7 @@ test("V4 最左侧 40px 竖向图标栏：重复 Eye 根治、0 空心圆、侧�
       { label: "已归档会话", badge: null, icon: "Archive" },
       { label: "定时运行", badge: null, icon: "Clock" },
       { label: "Control Center", badge: null, icon: "SlidersHorizontal" },
-      { label: "Work Hub", badge: null, icon: "Briefcase" },
+      { label: "Issue Hub", badge: null, icon: "Briefcase" },
       { label: "Gen-UI Gallery", badge: null, icon: "Sparkles" },
     ],
   );

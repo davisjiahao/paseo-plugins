@@ -83,12 +83,12 @@ function makeAgent(
 }
 
 test("1. classifySidebarTaskTrack 遵循冻结契约 5 级确定性优先级", () => {
-  // (1) Melos 绑定优先于显式 taskTrack=daily 与受管 Bots 路径
+  // (1) 外部工单绑定优先于显式 taskTrack=daily 与受管 Bots 路径
   assert.equal(
     classifySidebarTaskTrack({
       workspace: makeWs("w1", {
         directory: "/Users/dev/.paseo-chat",
-        metadata: { [TASK_TRACK_META_KEY]: "daily", "melos.issueIdentifier": "BAOX-9001" },
+        metadata: { [TASK_TRACK_META_KEY]: "daily", "external.issueIdentifier": "BAOX-9001" },
       }),
       isChatEntry: true,
     }),
@@ -121,16 +121,16 @@ test("1. classifySidebarTaskTrack 遵循冻结契约 5 级确定性优先级", (
     }),
     "rd",
   );
-  // (1c) Agent 上的 Melos metadata 同样强制归 rd
+  // (1c) Agent 上的外部工单 metadata 同样强制归 rd
   assert.equal(
     classifySidebarTaskTrack({
       workspace: makeWs("w4", { directory: "/Users/dev/notes" }),
-      agents: [makeAgent("a1", "w4", { metadata: { "melos.issueId": "iss-123" } })],
+      agents: [makeAgent("a1", "w4", { metadata: { "external.issueId": "iss-123" } })],
     }),
     "rd",
   );
 
-  // (2) 无 Melos / 无多仓时显式 taskTrack 生效（覆盖 git 与 chat 特征）
+  // (2) 无外部工单 / 无多仓时显式 taskTrack 生效（覆盖 git 与 chat 特征）
   assert.equal(
     classifySidebarTaskTrack({
       workspace: makeWs("w5", {
@@ -423,7 +423,7 @@ test("3. 多会话完整展开、proposal_ready 强制直达规划、dailyItems 
     [
       keyOf("ws-multi"),
       makeMeta({
-        melosIssueIdentifier: "BAOX-4012",
+        externalIssueIdentifier: "BAOX-4012",
         devLeadSession: { agentId: "ag-lead", status: "active" },
         repos: [
           {
@@ -572,7 +572,7 @@ test("4. filterTaskFlowModel 支持标题/单号/状态/Bot 名/子会话标题�
           makeAgent("ag-1", "ws-a", {
             title: "数据库索引排查",
             status: "running",
-            metadata: { "melos.issueIdentifier": "BAOX-7788" },
+            metadata: { "external.issueIdentifier": "BAOX-7788" },
           }),
         ],
       ],
@@ -653,11 +653,11 @@ test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线
     assert.equal(taskFlowSrc.includes(required), true, `TaskFlowSidebar 缺少 ${required}`);
   }
 
-  // MultiRepoSidebar 接线：Bot 真名/defaultTrack 注入与 melos-watch-state 兜底透传
+  // MultiRepoSidebar 接线：Bot 真名/defaultTrack 注入与 external-watch-state 兜底透传
   assert.match(sidebarSrc, /matchBotForWorkspace\(ws,\s*effectiveBotsState\.effectiveBots\)/);
   assert.match(sidebarSrc, /botDefaultTrack:\s*matchedBot\.defaultTrack/);
-  assert.match(sidebarSrc, /useRpc\(getMelosWatchBindingsRpc\)/);
-  assert.match(sidebarSrc, /melosWatchBindings,/);
+  assert.match(sidebarSrc, /useRpc\(getExternalWatchBindingsRpc\)/);
+  assert.match(sidebarSrc, /externalWatchBindings,/);
 
   // MultiRepoSidebar 路由守卫：open_planning 必须先于 targetAgentId 分支（下线独立规划大屏后直入规划会话或失败恢复路径）
   const handlerStart = sidebarSrc.indexOf("const handleOpenTaskFlowCard = useCallback(");
@@ -703,7 +703,7 @@ test("5. TaskFlowSidebar 与 MultiRepoSidebar 零 HTML DOM 与关键双轨接线
   assert.equal(drawerSrc.includes("新会话默认轨道"), true);
 });
 
-test("6. V2.1 跨仓 Parity 矩阵（与 melos-hub / 契约 §2 & §2.1 100% 同口径）", () => {
+test("6. V2.1 跨仓 Parity 矩阵（与外部工单平台 / 契约 §2 & §2.1 100% 同口径）", () => {
   // Agent 显式轨道优先于 Workspace 显式轨道
   assert.equal(
     classifySidebarTaskTrack({
@@ -979,12 +979,12 @@ test("8. P1-3 buildBotSessionCreateOptions 显式写入双轨元数据 + 视觉�
       [keyOf("ws-progress"), [makeAgent("ag-d3", "ws-progress", { status: "running" })]],
     ]),
     multiRepoByWorkspaceKey: new Map([
-      [keyOf("ws-dedup-1"), makeMeta({ melosIssueIdentifier: "CRM-101" })],
-      [keyOf("ws-dedup-2"), makeMeta({ melosIssueIdentifier: "CRM-102" })],
+      [keyOf("ws-dedup-1"), makeMeta({ externalIssueIdentifier: "CRM-101" })],
+      [keyOf("ws-dedup-2"), makeMeta({ externalIssueIdentifier: "CRM-102" })],
       [
         keyOf("ws-progress"),
         makeMeta({
-          melosIssueIdentifier: "CRM-103",
+          externalIssueIdentifier: "CRM-103",
           batchProgress: {
             txnId: "tx-p",
             status: "running",
@@ -1111,7 +1111,7 @@ test("8. P1-3 buildBotSessionCreateOptions 显式写入双轨元数据 + 视觉�
   assert.equal("title" in buildBotSessionCreateOptions("antigravity/gemini-4-neon", "weekly_report"), false);
 });
 
-test("9. R3 回归：移除 Bots displayName/source/botName 旁路且受管路径正则大小写不敏感对齐 Melos", () => {
+test("9. R3 回归：移除 Bots displayName/source/botName 旁路且受管路径正则大小写不敏感对齐跨仓契约", () => {
   // 普通目录 + main 分支 + projectDisplayName="Bots"（及 source/botName 旁路）须按代码仓特征返回 rd
   assert.equal(
     classifySidebarTaskTrack({
@@ -1357,12 +1357,12 @@ test("11. Bot defaultTrack 优先级边界 + 真名注入与路径脱敏 + 研�
   assert.equal(JSON.stringify(model).includes("/Users/"), false);
 });
 
-test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先级与去重及误识别负例", () => {
+test("12. externalBadges + watch_state 兜底绑定、单号优先级与去重及误识别负例", () => {
   const wsFromBadge = makeWs("ws-ext-badge", {
     kind: "directory",
     directory: "/Users/dev/plain-folder",
     title: "BAOX-8821 · 订单中心重构",
-    externalBadges: [{ pluginId: "melos-hub", label: "baox-8821 · 开发中", tone: "info" }],
+    externalBadges: [{ pluginId: "issue-hub", label: "baox-8821 · 开发中", tone: "info" }],
   });
   const wsFromWatchWs = makeWs("ws-watch-id", {
     kind: "directory",
@@ -1379,17 +1379,17 @@ test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先�
     branch: "feat/baox-4321-sidebar",
     title: "侧栏单号兜底",
   });
-  const wsExplicitMelosPrefix = makeWs("ws-melos-prefix", {
+  const wsExplicitExternalPrefix = makeWs("ws-ext-prefix", {
     kind: "directory",
     directory: "/Users/dev/plain-prefix",
-    title: "[Melos] BAOX-6600 核保链路排查",
+    title: "[Issue] BAOX-6600 核保链路排查",
   });
   const wsPriorityCheck = makeWs("ws-priority", {
     kind: "worktree",
     branch: "feat/crm-555-low",
     title: "优先级核验",
-    externalBadges: [{ pluginId: "melos-hub", label: "CRM-444 · 徽标", tone: "info" }],
-    metadata: { "melos.issueIdentifier": "CRM-222" },
+    externalBadges: [{ pluginId: "issue-hub", label: "CRM-444 · 徽标", tone: "info" }],
+    metadata: { "external.issueIdentifier": "CRM-222" },
   });
   // 负例：非单号 externalBadge、普通快捷对话含 ABC-123、rd 工作区通用名称 ws-100/feat/p1-2
   const wsBadBadge = makeWs("ws-bad-badge", {
@@ -1397,8 +1397,8 @@ test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先�
     directory: "/Users/dev/plain-bad-badge",
     title: "普通日常讨论",
     externalBadges: [
-      { pluginId: "melos-hub", label: "Melos 同步中", tone: "neutral" },
-      { pluginId: "other-plugin", label: "BAOX-9999", tone: "info" },
+      { pluginId: "issue-hub", label: "工单同步中", tone: "neutral" },
+      { pluginId: "other-plugin", label: "WS-9999", tone: "info" },
     ],
   });
   const wsDailyWithCode = makeWs("ws-daily-code", {
@@ -1413,7 +1413,7 @@ test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先�
     title: "重构脚手架",
   });
 
-  const melosWatchBindings = {
+  const externalWatchBindings = {
     byWorkspaceId: {
       "ws-watch-id": "baox-9001",
       "ws-priority": "CRM-500",
@@ -1428,7 +1428,7 @@ test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先�
   assert.equal(
     classifySidebarTaskTrack({
       workspace: { ...wsFromWatchWs, hostId: "other-host" },
-      melosWatchBindings,
+      externalWatchBindings,
     }),
     "daily",
   );
@@ -1439,7 +1439,7 @@ test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先�
       wsFromWatchWs,
       wsFromWatchAgent,
       wsFromBranch,
-      wsExplicitMelosPrefix,
+      wsExplicitExternalPrefix,
       wsPriorityCheck,
       wsBadBadge,
       wsDailyWithCode,
@@ -1450,23 +1450,23 @@ test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先�
       [keyOf(wsFromWatchWs.id), [makeAgent("ag-w1", wsFromWatchWs.id)]],
       [keyOf(wsFromWatchAgent.id), [makeAgent("ag-watch-1", wsFromWatchAgent.id)]],
       [keyOf(wsFromBranch.id), [makeAgent("ag-br1", wsFromBranch.id)]],
-      [keyOf(wsExplicitMelosPrefix.id), [makeAgent("ag-mp1", wsExplicitMelosPrefix.id)]],
+      [keyOf(wsExplicitExternalPrefix.id), [makeAgent("ag-mp1", wsExplicitExternalPrefix.id)]],
       [keyOf(wsPriorityCheck.id), [makeAgent("ag-pr1", wsPriorityCheck.id)]],
       [keyOf(wsBadBadge.id), [makeAgent("ag-bb1", wsBadBadge.id, { title: "帮润色一段文案" })]],
       [keyOf(wsDailyWithCode.id), [makeAgent("ag-dc1", wsDailyWithCode.id, { title: "ABC-123 怎么写周报" })]],
       [keyOf(wsRdGenericName.id), [makeAgent("ag-gn1", wsRdGenericName.id)]],
     ]),
     multiRepoByWorkspaceKey: new Map([
-      [keyOf(wsPriorityCheck.id), makeMeta({ melosIssueIdentifier: "CRM-111" })],
+      [keyOf(wsPriorityCheck.id), makeMeta({ externalIssueIdentifier: "CRM-111" })],
     ]),
-    melosWatchBindings,
+    externalWatchBindings,
     nowMs: NOW_MS,
   });
 
   const allRdCards = model.rdGroups.flatMap((g) => [...g.items, ...g.cooledItems]);
   const cardByWs = new Map(allRdCards.map((c) => [c.workspaceId, c]));
 
-  // externalBadges["melos-hub"] 识别并去重标题
+  // externalBadges 识别并去重标题
   assert.equal(cardByWs.get("ws-ext-badge")?.issueIdentifier, "BAOX-8821");
   assert.equal(cardByWs.get("ws-ext-badge")?.rightTag, "BAOX-8821");
   assert.equal(cardByWs.get("ws-ext-badge")?.title, "订单中心重构");
@@ -1476,10 +1476,10 @@ test("12. externalBadges['melos-hub'] + watch_state 兜底绑定、单号优先�
   assert.equal(cardByWs.get("ws-watch-ag")?.issueIdentifier, "CRM-302");
   assert.equal(cardByWs.get("ws-watch-ag")?.title, "列表导出");
 
-  // branch 高置信与 [Melos] 前缀识别
+  // branch 高置信与显式外部前缀识别
   assert.equal(cardByWs.get("ws-branch-only")?.issueIdentifier, "BAOX-4321");
-  assert.equal(cardByWs.get("ws-melos-prefix")?.issueIdentifier, "BAOX-6600");
-  assert.equal(cardByWs.get("ws-melos-prefix")?.title, "核保链路排查");
+  assert.equal(cardByWs.get("ws-ext-prefix")?.issueIdentifier, "BAOX-6600");
+  assert.equal(cardByWs.get("ws-ext-prefix")?.title, "核保链路排查");
 
   // 优先级：multiRepoMeta > metadata > externalBadges > watch_state > branch
   assert.equal(cardByWs.get("ws-priority")?.issueIdentifier, "CRM-111");
@@ -1687,7 +1687,7 @@ test("15. 隐藏已完成与已归档子会话（保留活跃/告警子会话与
       [keyOf("ws-bot"), [dailyMain, dailyFinishedSub]],
     ]),
     multiRepoByWorkspaceKey: new Map([
-      [keyOf("ws-baox"), makeMeta({ melosIssueIdentifier: "BAOX-1634" })],
+      [keyOf("ws-baox"), makeMeta({ externalIssueIdentifier: "BAOX-1634" })],
     ]),
     nowMs: NOW_MS,
   });
@@ -1738,12 +1738,12 @@ test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用
     indicator: "failed",
     metadata: { [TASK_TRACK_META_KEY]: "daily" },
   });
-  const wsBoundBot = makeWs("ws-bot-shared-melos", {
+  const wsBoundBot = makeWs("ws-bot-shared-ext", {
     kind: "directory",
     directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-shared",
     background: true,
     botName: "值班助手",
-    externalBadges: [{ pluginId: "melos-hub", label: "BAOX-5555 · 联调中", tone: "info" }],
+    externalBadges: [{ pluginId: "issue-hub", label: "BAOX-5555 · 联调中", tone: "info" }],
   });
   const chatWs = makeWs("ws-chat-mix", {
     kind: "directory",
@@ -1764,7 +1764,7 @@ test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用
     title: "普通研发多会话工作区",
   });
 
-  const melosWatchBindings = {
+  const externalWatchBindings = {
     byWorkspaceId: {},
     byAgentId: {
       "ag-bot-watch": "baox-1001",
@@ -1787,7 +1787,7 @@ test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用
           }),
           makeAgent("ag-bot-prefix", botWs.id, {
             status: "idle",
-            title: "[Melos] BAOX-2002 核保字段对齐",
+            title: "[Issue] BAOX-2002 核保字段对齐",
             lastActivityAt: "2026-12-23T11:40:00.000Z",
           }),
           makeAgent("ag-bot-rd-abc", botWs.id, {
@@ -1822,7 +1822,7 @@ test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用
           makeAgent("ag-chat-bare-baox", chatWs.id, { status: "idle", title: "BAOX-7788 普通聊一聊" }),
           makeAgent("ag-chat-daily-override", chatWs.id, {
             status: "idle",
-            title: "[Melos] BAOX-3003 显式日常优先",
+            title: "[Issue] BAOX-3003 显式日常优先",
             metadata: { [TASK_TRACK_META_KEY]: "daily" },
           }),
         ],
@@ -1850,11 +1850,11 @@ test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用
       ],
     ]),
     multiRepoByWorkspaceKey: new Map(),
-    melosWatchBindings,
+    externalWatchBindings,
     nowMs: NOW_MS,
   });
 
-  // 1) 混合三会话：daily 留日常且无兄弟单号，watch 与 [Melos] 前缀各自独立成卡、直达各自 agent、状态不被聚合 indicator=failed 污染
+  // 1) 混合三会话：daily 留日常且无兄弟单号，watch 与显式外部前缀各自独立成卡、直达各自 agent、状态不被聚合 indicator=failed 污染
   const dailyById = new Map(model.dailyItems.map((i) => [i.agentId, i]));
   assert.equal(dailyById.get("ag-bot-daily")?.issueIdentifier, undefined);
   assert.equal(dailyById.has("ag-bot-watch"), false);
@@ -1886,7 +1886,7 @@ test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用
   assert.equal(rdAbcCard.issueIdentifier, undefined);
   assert.equal(rdAbcCard.title, "ABC-123 显式研发不误抽单号");
 
-  // 2) 日常会话显示工作区可信 Melos 单号并去重标题（不含兄弟私有绑定）；兄弟研发会话显示自身私有单号；显式 rd 无自有绑定时继承工作区单号且不误抽 ABC-123
+  // 2) 日常会话显示工作区可信外部单号并去重标题（不含兄弟私有绑定）；兄弟研发会话显示自身私有单号；显式 rd 无自有绑定时继承工作区单号且不误抽 ABC-123
   assert.equal(dailyById.get("ag-shared-daily")?.issueIdentifier, "BAOX-5555");
   assert.equal(dailyById.get("ag-shared-daily")?.title, "同步上线窗口");
   assert.equal(filterTaskFlowModel(model, "baox-5555").totalDailyItems, 1);
@@ -1898,7 +1898,7 @@ test("16. Bot/自由对话按单会话分轨、独立研发卡、单号不串用
   assert.ok(sharedRdCard);
   assert.equal(sharedRdCard.issueIdentifier, "BAOX-5555");
 
-  // 3) 自由对话负例：ABC-123 与裸 BAOX-7788 留在 daily 且无单号；显式 daily 优先于 [Melos] 前缀且可识别/去重/搜单号
+  // 3) 自由对话负例：ABC-123 与裸 BAOX-7788 留在 daily 且无单号；显式 daily 优先于显式外部前缀且可识别/去重/搜单号
   assert.equal(dailyById.get("ag-chat-abc")?.issueIdentifier, undefined);
   assert.equal(dailyById.get("ag-chat-bare-baox")?.issueIdentifier, undefined);
   assert.equal(dailyById.get("ag-chat-daily-override")?.issueIdentifier, "BAOX-3003");
@@ -1992,7 +1992,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
   const invalidWs = makeWs("ws-invalid-meta", {
     kind: "directory",
     directory: "/Users/dev/plain-invalid",
-    metadata: { "melos.issueIdentifier": "SECRET/PRIVATE-999999999999999999" },
+    metadata: { "external.issueIdentifier": "SECRET/PRIVATE-999999999999999999" },
   });
   const invalidBotWs = makeWs("ws-invalid-bot", {
     kind: "directory",
@@ -2004,7 +2004,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
     kind: "worktree",
     branch: "feat/no-issue",
     title: null,
-    metadata: { "melos.issueIdentifier": "/Users/dev/private-path" },
+    metadata: { "external.issueIdentifier": "/Users/dev/private-path" },
   });
   const validLowerRdWs = makeWs("ws-lower-rd", {
     kind: "worktree",
@@ -2017,12 +2017,12 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
     title: "非法多仓字段",
   });
 
-  // 单独校验 classifySidebarTaskTrack 不被非法 identifier 误触发 hasMelosBinding
+  // 单独校验 classifySidebarTaskTrack 不被非法 identifier 误触发 hasExternalIssueBinding
   assert.equal(classifySidebarTaskTrack({ workspace: invalidWs }), "daily");
   assert.equal(
     classifySidebarTaskTrack({
       workspace: invalidMetaDailyWs,
-      meta: makeMeta({ melosIssueIdentifier: "任意文本-999999999999" }),
+      meta: makeMeta({ externalIssueIdentifier: "任意文本-999999999999" }),
     }),
     "daily",
   );
@@ -2031,7 +2031,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
       workspace: makeWs("ws-lower-ws", {
         kind: "directory",
         directory: "/Users/dev/plain-lower",
-        metadata: { "melos.issueIdentifier": "baox-321" },
+        metadata: { "external.issueIdentifier": "baox-321" },
       }),
     }),
     "rd",
@@ -2046,25 +2046,25 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
         [
           makeAgent("ag-inv-agent", invalidBotWs.id, {
             title: "自由对话误带非法单号",
-            metadata: { "melos.issueIdentifier": "SECRET/PRIVATE-999999999999999999" },
+            metadata: { "external.issueIdentifier": "SECRET/PRIVATE-999999999999999999" },
           }),
           makeAgent("ag-long-digits", invalidBotWs.id, {
             title: "超长数字负例",
-            metadata: { melosIssueIdentifier: "BAOX-123456789" },
+            metadata: { externalIssueIdentifier: "BAOX-123456789" },
           }),
           makeAgent("ag-lower-rd", invalidBotWs.id, {
             title: "baox-42 · 合法小写研发",
             status: "running",
-            metadata: { "melos.issueIdentifier": "baox-42" },
+            metadata: { "external.issueIdentifier": "baox-42" },
           }),
           makeAgent("ag-lower-daily", invalidBotWs.id, {
             title: "crm-88 · 合法小写日常",
             status: "idle",
-            metadata: { [TASK_TRACK_META_KEY]: "daily", "melos.issueIdentifier": "crm-88" },
+            metadata: { [TASK_TRACK_META_KEY]: "daily", "external.issueIdentifier": "crm-88" },
           }),
           makeAgent("ag-issueid-only", invalidBotWs.id, {
             title: "仅含内部 issueId",
-            metadata: { "melos.issueId": "iss-opaque-99" },
+            metadata: { "external.issueId": "iss-opaque-99" },
           }),
         ],
       ],
@@ -2073,7 +2073,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
         [
           makeAgent("ag-inv-rd", invalidRdWs.id, {
             title: null,
-            metadata: { "melos.issueIdentifier": "BAOX-999999999" },
+            metadata: { "external.issueIdentifier": "BAOX-999999999" },
           }),
         ],
       ],
@@ -2084,9 +2084,9 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
       ],
     ]),
     multiRepoByWorkspaceKey: new Map([
-      [keyOf(invalidRdWs.id), makeMeta({ melosIssueIdentifier: "任意文本/123" })],
-      [keyOf(validLowerRdWs.id), makeMeta({ melosIssueIdentifier: "crm-9" })],
-      [keyOf(invalidMetaDailyWs.id), makeMeta({ melosIssueIdentifier: "/Users/dev/secret" })],
+      [keyOf(invalidRdWs.id), makeMeta({ externalIssueIdentifier: "任意文本/123" })],
+      [keyOf(validLowerRdWs.id), makeMeta({ externalIssueIdentifier: "crm-9" })],
+      [keyOf(invalidMetaDailyWs.id), makeMeta({ externalIssueIdentifier: "/Users/dev/secret" })],
     ]),
     nowMs: NOW_MS,
   });
@@ -2113,7 +2113,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
   assert.equal(invRdCard.issueIdentifier, undefined);
   assert.equal(invRdCard.title, invalidRdWs.name);
 
-  // 合法小写规范化为大写；melos.issueId 仅作存在信号触发 rd，不作为 issueIdentifier/rightTag 展示
+  // 合法小写规范化为大写；external.issueId 仅作存在信号触发 rd，不作为 issueIdentifier/rightTag 展示
   const lowerBotCard = secRdCards.find((c) => c.targetAgentId === "ag-lower-rd");
   assert.ok(lowerBotCard);
   assert.equal(lowerBotCard.issueIdentifier, "BAOX-42");
@@ -2127,7 +2127,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
   assert.ok(issueIdOnlyCard);
   assert.equal(issueIdOnlyCard.issueIdentifier, undefined);
   assert.notEqual(issueIdOnlyCard.rightTag, "iss-opaque-99");
-  assert.equal(secJson.includes("iss-opaque-99"), false, "melos.issueId 不得作为展示文本泄露");
+  assert.equal(secJson.includes("iss-opaque-99"), false, "external.issueId 不得作为展示文本泄露");
 
   // P1-1 & P2-1: 真实执行 TaskFlowSidebar 组件渲染，校验选中态样式与日常单号/时间/状态共存无重复
   const moduleUrl = await import("node:module");
@@ -2255,7 +2255,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
         directory: "/Users/dev/.paseo/plugin-data/paseo-bots/shared/Bots/bot-render",
         background: true,
         botName: "值班助手",
-        externalBadges: [{ pluginId: "melos-hub", label: "BAOX-5555 · 联调中", tone: "info" }],
+        externalBadges: [{ pluginId: "issue-hub", label: "BAOX-5555 · 联调中", tone: "info" }],
       }),
       makeWs("ws-normal-sel", {
         kind: "worktree",
@@ -2270,7 +2270,7 @@ test("17. CR 修复回归：per-session 选中态、严格单号安全校验与�
           makeAgent("ag-bot-watch", "ws-bot-mix", {
             status: "running",
             title: "BAOX-1001 · 理赔链路排查",
-            metadata: { "melos.issueIdentifier": "baox-1001" },
+            metadata: { "external.issueIdentifier": "baox-1001" },
             lastActivityAt: new Date(NOW_MS - 120_000).toISOString(),
           }),
           makeAgent("ag-daily-idle-issue", "ws-bot-mix", {

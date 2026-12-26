@@ -542,8 +542,8 @@ describe("AI 建区服务地图/本体来源门禁与展示", () => {
     });
 
     const softPrompt = await buildPlanningInitialPrompt(api, softSettings, meta);
-    assert.match(softPrompt, /env: "osim"/);
-    assert.match(softPrompt, /INVALID_ARGUMENT: 当前实例仅支持查询 env=\[osim\]/);
+    assert.match(softPrompt, /env 参数注意事项/);
+    assert.match(softPrompt, /显式传入对应 `env` 参数/);
     assert.match(softPrompt, /gitRepo/);
     assert.match(softPrompt, /suggestions/);
     assert.match(softPrompt, /planSource/);
@@ -560,7 +560,7 @@ describe("AI 建区服务地图/本体来源门禁与展示", () => {
     assert.match(hardPrompt, /硬性必查门禁已开启/);
     assert.match(hardPrompt, /禁止.*local_index/);
     assert.doesNotMatch(hardPrompt, /优雅回退本地索引/);
-    assert.match(hardPrompt, /env: "osim"/);
+    assert.match(hardPrompt, /显式传入对应 `env` 参数/);
     assert.match(hardPrompt, /gitRepo/);
     assert.match(hardPrompt, /suggestions/);
 
@@ -570,7 +570,7 @@ describe("AI 建区服务地图/本体来源门禁与展示", () => {
     });
     const softOpened = await softHandler(makePlanningOpenRequest("ws-1", meta.rootDir), api as never);
     const softSys = (softOpened?.appendSystemPrompt ?? []).join("\n");
-    assert.match(softSys, /env: "osim"/);
+    assert.match(softSys, /显式传入对应 `env` 参数/);
     assert.match(softSys, /gitRepo/);
     assert.match(softSys, /fallbackReason/);
     assert.match(softSys, /grilling/);
@@ -594,7 +594,7 @@ describe("AI 建区服务地图/本体来源门禁与展示", () => {
     assert.match(hardSys, /硬性必查门禁已开启/);
     assert.match(hardSys, /local_index/);
     assert.doesNotMatch(hardSys, /优雅回退本地索引/);
-    assert.match(hardSys, /env: "osim"/);
+    assert.match(hardSys, /显式传入对应 `env` 参数/);
 
     // 读取异常时保守回退 false（软门禁）
     const fallbackHandler = createAgentOpenBeforeHandler(new MultiRepoIndex(), undefined, {

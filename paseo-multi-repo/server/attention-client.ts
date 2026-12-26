@@ -12,9 +12,10 @@ import { sanitizeSecrets } from "./secret-sanitizer";
  * - 复用 `claim-bridge` 同款安全护栏：`lstat` 拒 symlink + `0o700` 目录 + `O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` `0o600` tmp->rename；
  * - 严禁为 P3 过程事件写入信箱，且所有路径 fail-open 绝不抛错阻断主流程。
  */
-export const ATTENTION_BRIDGE_ENV_VAR = "DCHAT_BRIDGE_ATTENTION_BRIDGE_DIR";
+export const ATTENTION_BRIDGE_ENV_VAR = "PASEO_ATTENTION_BRIDGE_DIR";
 export const ATTENTION_BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const ATTENTION_BRIDGE_CALLER_PLUGIN = "paseo-multi-repo" as const;
+export const ATTENTION_CALLER_PLUGIN_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const ATTENTION_EVENT_ID_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
 export const ATTENTION_BRIDGE_MAX_EVENT_BYTES = 32_768;
 export const DEFAULT_P1_ESCALATE_AFTER_SECONDS = 180;
@@ -40,7 +41,7 @@ export interface AttentionBridgeEvent {
   version: 1;
   eventId: string;
   createdAt: string;
-  callerPlugin: "paseo-multi-repo";
+  callerPlugin: string;
   priority: AttentionPriority;
   kind: string;
   title: string;
@@ -58,6 +59,7 @@ export interface AttentionBridgeEvent {
 
 export interface EmitAttentionEventInput {
   eventId?: string;
+  callerPlugin?: string;
   priority: AttentionPriority;
   kind: string;
   title: string;
@@ -132,10 +134,53 @@ export function sanitizeAttentionText(raw: unknown, maxLen = 1000): string {
     .slice(0, maxLen);
 }
 
+const VENDOR_ISSUE_ID_KEY_RE = /^[a-z][a-z0-9_-]{0,31}\.issueId$/i;
+const VENDOR_ISSUE_IDENTIFIER_KEY_RE = /^[a-z][a-z0-9_-]{0,31}\.issueIdentifier$/i;
+
 /**
- * 解析 `attention-bridge` 事件落盘目录（严格对齐 Contract-3 根目录口径）：
- * - 缺省 `~/.paseo/plugin-data/dchat-bridge/attention-bridge`
- * - 所有显式目录与 `DCHAT_BRIDGE_ATTENTION_BRIDGE_DIR` 均按信箱根目录处理，统一返回 `eventsDir = path.join(rootDir, "events")`。
+ * 从会话或工作区元数据提取通用外部工单标识（优先 `external.*`，兼容任意 `<vendor>.issueId` / `<vendor>.issueIdentifier`）。
+ */
+export function extractExternalIssueMeta(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): { readonly issueId?: string; readonly issueIdentifier?: string } {
+  if (!metadata || typeof metadata !== "object") return {};
+  let issueId: string | undefined;
+  let issueIdentifier: string | undefined;
+
+  const readNonEmpty = (raw: unknown, maxLen: number): string | undefined => {
+    if (typeof raw !== "string") return undefined;
+    const cleaned = sanitizeAttentionText(raw, maxLen);
+    return cleaned || undefined;
+  };
+
+  issueId = readNonEmpty(metadata["external.issueId"] ?? metadata["externalIssueId"], 128);
+  issueIdentifier = readNonEmpty(
+    metadata["external.issueIdentifier"] ?? metadata["externalIssueIdentifier"],
+    64,
+  );
+
+  if (!issueId || !issueIdentifier) {
+    const keys = Object.keys(metadata).sort();
+    for (const key of keys) {
+      if (!issueId && VENDOR_ISSUE_ID_KEY_RE.test(key)) {
+        issueId = readNonEmpty(metadata[key], 128);
+      }
+      if (!issueIdentifier && VENDOR_ISSUE_IDENTIFIER_KEY_RE.test(key)) {
+        issueIdentifier = readNonEmpty(metadata[key], 64);
+      }
+    }
+  }
+
+  return {
+    ...(issueId ? { issueId } : {}),
+    ...(issueIdentifier ? { issueIdentifier } : {}),
+  };
+}
+
+/**
+ * 解析 `attention-bridge` 事件落盘目录（对齐 `contracts/attention-event-v1.ts`）：
+ * - 缺省 `${PASEO_HOME:-~/.paseo}/plugin-data/attention-bridge`
+ * - 所有显式目录与 `PASEO_ATTENTION_BRIDGE_DIR` 均按信箱根目录处理，统一返回 `eventsDir = path.join(rootDir, "events")`。
  */
 export function resolveAttentionBridgePaths(explicitDir?: string): {
   rootDir: string;
@@ -143,15 +188,12 @@ export function resolveAttentionBridgePaths(explicitDir?: string): {
 } {
   const raw = explicitDir ?? process.env[ATTENTION_BRIDGE_ENV_VAR];
   const trimmed = raw?.trim();
+  const paseoHome = process.env.PASEO_HOME?.trim()
+    ? path.resolve(expandHomeDir(process.env.PASEO_HOME.trim()))
+    : path.join(os.homedir(), ".paseo");
   const rootDir = trimmed
     ? path.resolve(expandHomeDir(trimmed))
-    : path.join(
-        os.homedir(),
-        ".paseo",
-        "plugin-data",
-        "dchat-bridge",
-        "attention-bridge",
-      );
+    : path.join(paseoHome, "plugin-data", "attention-bridge");
   return { rootDir, eventsDir: path.join(rootDir, "events") };
 }
 
@@ -198,16 +240,17 @@ function sanitizeActionButtons(
   if (!actions || actions.length === 0) return undefined;
   const cleaned: AttentionActionButton[] = [];
   for (const btn of actions.slice(0, 6)) {
-    const id = sanitizeAttentionText(btn.id, 64);
+    const id = btn.id.trim();
     const label = sanitizeAttentionText(btn.label, 48);
-    if (!id || !label) continue;
+    // 路由标识不可截断；不支持的按钮不应导致整条提醒丢失。
+    if (!/^[A-Za-z0-9_-]{1,48}$/.test(id) || !label) continue;
     const payload: Record<string, string | number | boolean> = {};
     for (const [k, v] of Object.entries(btn.payload ?? {})) {
       const cleanKey = sanitizeAttentionText(k, 64);
       if (!cleanKey) continue;
       if (typeof v === "string") {
         payload[cleanKey] = sanitizeAttentionText(v, 256);
-      } else if (typeof v === "number" || typeof v === "boolean") {
+      } else if ((typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean") {
         payload[cleanKey] = v;
       }
     }
@@ -242,7 +285,7 @@ function serializeBoundedEventJson(event: AttentionBridgeEvent): string {
     version: 1,
     eventId: event.eventId,
     createdAt: event.createdAt,
-    callerPlugin: ATTENTION_BRIDGE_CALLER_PLUGIN,
+    callerPlugin: event.callerPlugin,
     priority: event.priority,
     kind: event.kind.slice(0, 64),
     title: event.title.slice(0, 80),
@@ -264,6 +307,11 @@ export async function emitAttentionEvent(
   // 运行时优先拦截非法优先级（如 P3 过程事件），绝不创建目录或落盘
   if (typeof input?.priority !== "string" || !VALID_ATTENTION_PRIORITIES.has(input.priority)) {
     return { ok: false, reason: "invalid_priority" };
+  }
+
+  const callerPlugin = (input.callerPlugin ?? ATTENTION_BRIDGE_CALLER_PLUGIN).trim();
+  if (!ATTENTION_CALLER_PLUGIN_REGEX.test(callerPlugin)) {
+    return { ok: false, reason: "invalid_caller_plugin" };
   }
 
   const nowFn = options.nowFn ?? (() => new Date());
@@ -313,7 +361,7 @@ export async function emitAttentionEvent(
       version: ATTENTION_BRIDGE_PROTOCOL_VERSION,
       eventId,
       createdAt: nowFn().toISOString(),
-      callerPlugin: ATTENTION_BRIDGE_CALLER_PLUGIN,
+      callerPlugin,
       priority: input.priority,
       kind: sanitizeAttentionText(input.kind, 64) || "attention",
       title: sanitizeAttentionText(input.title, 160) || "Paseo 通知",
@@ -326,7 +374,7 @@ export async function emitAttentionEvent(
         : {}),
       ...(input.desktopStatus ? { desktopStatus: input.desktopStatus } : {}),
       ...(typeof input.escalateAfterSeconds === "number" &&
-      Number.isFinite(input.escalateAfterSeconds) &&
+      Number.isInteger(input.escalateAfterSeconds) &&
       input.escalateAfterSeconds >= 0 &&
       input.escalateAfterSeconds <= 86_400
         ? { escalateAfterSeconds: input.escalateAfterSeconds }

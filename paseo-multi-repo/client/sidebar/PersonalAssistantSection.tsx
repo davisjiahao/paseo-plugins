@@ -1,5 +1,16 @@
 import type { ChildActivity } from "./personal-assistant-model";
-import { formatDchatRelativeTime, type DchatTwinSidebarSummary } from "../../shared/sidebar-task-flow";
+import { formatAssistantRelativeTime, resolveOpenTargetUrl } from "../../shared/sidebar-task-flow";
+import type { AssistantSummaryResultOutput } from "../../shared/rpc";
+import type {
+  OpenTarget,
+  SourceAvailabilityStatus,
+  SourceDutyStatus,
+} from "../../shared/source-adapter-v1";
+import type {
+  SourceDiagnostic,
+  SummaryItem,
+  YuguangReadOnlySummary,
+} from "../../shared/yuguang-readonly-summary-v1";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { assistantRows, preferences, type RowPreferences } from "./assistant-rows";
@@ -41,8 +52,8 @@ export interface PersonalAssistantSectionProps<A extends AgentLike = AgentLike> 
   readonly palette: AtriumPalette;
   readonly onOpenSession: (agent: A) => void;
   readonly sessions?: readonly AssistantSessionSummary<A>[];
-  readonly dchatTwinSummary?: DchatTwinSidebarSummary | null;
-  readonly onOpenDchatTwin?: (id?: string) => void;
+  readonly assistantSummary?: AssistantSummaryResultOutput | null;
+  readonly onOpenAssistantTarget?: (openTarget: OpenTarget, summaryHostId?: string) => void;
   readonly onNewAssistantSession: (intent?: "weekly_report" | "quick_ask") => void;
   readonly onBindPrimarySession: (agent: A) => void;
   readonly onClearInvalidBinding: () => void;
@@ -57,12 +68,208 @@ function formatAssistantSessionContext<A extends AgentLike>(
   item: AssistantSessionSummary<A>,
 ): string | null {
   const parts: string[] = [];
-  const time = formatDchatRelativeTime(item.agent.lastActivityAt ?? item.agent.createdAt);
+  const time = formatAssistantRelativeTime(item.agent.lastActivityAt ?? item.agent.createdAt);
   if (item.workspaceLabel) parts.push(item.workspaceLabel);
   if (item.trackedTaskCount > 0) parts.push(`${item.trackedTaskCount} 个关联任务`);
   if (item.isHistory) parts.push("点击恢复上下文");
   if (time) parts.push(time);
   return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+export type PersonalAssistantCardMode =
+  | "not_installed"
+  | "ready_with_todos"
+  | "trustworthy_zero"
+  | "degraded";
+
+export interface PersonalAssistantCardViewModel {
+  readonly mode: PersonalAssistantCardMode;
+  readonly showDuty: boolean;
+  readonly dutyText: string | null;
+  readonly dutyTone: "listening" | "warning" | "muted";
+  readonly showInboxButton: boolean;
+  readonly inboxLabel: string | null;
+  readonly inboxTone: "todo" | "zero_ok" | "warning";
+  readonly isDegraded: boolean;
+  readonly degradedReasons: readonly string[];
+  readonly summary: YuguangReadOnlySummary | null;
+}
+
+function resolveDutyLabelAndTone(
+  duty: SourceDutyStatus | undefined,
+  fallbackText: string,
+  fallbackTone: "listening" | "warning" | "muted",
+): { readonly text: string; readonly tone: "listening" | "warning" | "muted" } {
+  if (!duty) return { text: fallbackText, tone: fallbackTone };
+  switch (duty.state) {
+    case "listening":
+      return { text: "值守中", tone: "listening" };
+    case "idle":
+      return { text: "未值守", tone: "muted" };
+    case "stale":
+      return { text: "待刷新", tone: "warning" };
+    case "unknown":
+    default:
+      return { text: fallbackText, tone: fallbackTone };
+  }
+}
+
+function collectDegradedReasons(
+  result: AssistantSummaryResultOutput,
+): readonly string[] {
+  const list: string[] = [];
+  const pushUnique = (raw?: string | null) => {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (trimmed && !list.includes(trimmed)) {
+      list.push(trimmed);
+    }
+  };
+  pushUnique(result.reason);
+  if (result.summary) {
+    for (const reason of result.summary.degradedReasons) {
+      pushUnique(reason);
+    }
+    if (list.length === 0 && result.summary.availability !== "ready" && result.summary.availability !== "empty") {
+      pushUnique(result.summary.availability);
+    }
+  } else if (list.length === 0) {
+    pushUnique(result.installState);
+  }
+  return list;
+}
+
+/**
+ * 将余光 v1.1 `AssistantSummaryResultOutput` 与侧栏实宽收敛为个人助理卡片 5 态视图模型：
+ * - 态 D (`not_installed`)：无感降级，隐藏值守点与待办胶囊，保留原生能力；
+ * - 态 A (`ready_with_todos`)：`待我处理 N`（宽）/ `待办 N`（窄）；
+ * - 态 B (`trustworthy_zero`)：仅 `trustworthyZero === true` 且零降级时显示绿色「无待办」；
+ * - 态 C (`degraded`)：任意异常/过期/未授权/不可信 0 均显示琥珀色「待刷新 / 待核对」，绝不冒充 0。
+ */
+export function resolvePersonalAssistantCardViewModel(
+  assistantSummary: AssistantSummaryResultOutput | null | undefined,
+  width: number,
+): PersonalAssistantCardViewModel {
+  if (
+    !assistantSummary ||
+    assistantSummary.installState === "not_installed" ||
+    assistantSummary.summary?.availability === "not_installed"
+  ) {
+    return {
+      mode: "not_installed",
+      showDuty: false,
+      dutyText: null,
+      dutyTone: "muted",
+      showInboxButton: false,
+      inboxLabel: null,
+      inboxTone: "zero_ok",
+      isDegraded: false,
+      degradedReasons: [],
+      summary: null,
+    };
+  }
+
+  const isWide = width >= 315;
+  const summary = assistantSummary.summary;
+  const reasons = collectDegradedReasons(assistantSummary);
+  const hasDegradedReasons = reasons.length > 0;
+
+  if (
+    assistantSummary.installState === "ready" &&
+    summary &&
+    summary.availability === "ready" &&
+    summary.counts.todoTotal > 0 &&
+    !hasDegradedReasons
+  ) {
+    const dutyResolved = resolveDutyLabelAndTone(summary.duty, "值守中", "listening");
+    const total = summary.counts.todoTotal;
+    return {
+      mode: "ready_with_todos",
+      showDuty: true,
+      dutyText: dutyResolved.text,
+      dutyTone: dutyResolved.tone,
+      showInboxButton: true,
+      inboxLabel: isWide ? `待我处理 ${total}` : `待办 ${total}`,
+      inboxTone: "todo",
+      isDegraded: false,
+      degradedReasons: [],
+      summary,
+    };
+  }
+
+  if (
+    assistantSummary.installState === "ready" &&
+    summary &&
+    (summary.availability === "empty" || summary.availability === "ready") &&
+    summary.trustworthyZero === true &&
+    summary.counts.todoTotal === 0 &&
+    !hasDegradedReasons
+  ) {
+    const dutyResolved = resolveDutyLabelAndTone(summary.duty, "值守中", "listening");
+    return {
+      mode: "trustworthy_zero",
+      showDuty: true,
+      dutyText: dutyResolved.text,
+      dutyTone: dutyResolved.tone,
+      showInboxButton: true,
+      inboxLabel: "无待办",
+      inboxTone: "zero_ok",
+      isDegraded: false,
+      degradedReasons: [],
+      summary,
+    };
+  }
+
+  const degradedFallbackDuty =
+    assistantSummary.installState === "version_mismatch" ||
+    summary?.availability === "version_mismatch"
+      ? "版本不兼容"
+      : "待刷新";
+  const dutyResolved = resolveDutyLabelAndTone(
+    summary?.duty,
+    degradedFallbackDuty,
+    "warning",
+  );
+  const knownTodoTotal = summary?.counts.todoTotal ?? 0;
+  return {
+    mode: "degraded",
+    showDuty: true,
+    dutyText: dutyResolved.tone === "listening" ? degradedFallbackDuty : dutyResolved.text,
+    dutyTone: "warning",
+    showInboxButton: true,
+    inboxLabel: knownTodoTotal > 0 && isWide ? `待核对 · ${knownTodoTotal}` : "待核对",
+    inboxTone: "warning",
+    isDegraded: true,
+    degradedReasons: reasons.length > 0 ? reasons : ["来源状态待核对"],
+    summary: summary ?? null,
+  };
+}
+
+function formatSourceStatusLabel(source: SourceDiagnostic): string {
+  if (source.duty?.state === "listening" && !source.stale && source.status === "ready") {
+    return "值守中";
+  }
+  const map: Readonly<Record<SourceAvailabilityStatus, string>> = {
+    ready: source.stale ? "已过期" : "正常",
+    empty: "无待办",
+    unauthorized: "未授权",
+    unavailable: "不可用",
+    stale: "已过期",
+    version_mismatch: "版本不兼容",
+    not_installed: "未安装",
+  };
+  return map[source.status] ?? source.status;
+}
+
+function formatShortLocalTime(at?: string | null): string | null {
+  if (!at || !Number.isFinite(Date.parse(at))) return null;
+  return new Date(Date.parse(at) + 8 * 3600000).toISOString().slice(11, 16);
+}
+
+function isNavigableOpenTarget(
+  openTarget: OpenTarget | undefined,
+  hostId: string | null | undefined,
+): openTarget is OpenTarget {
+  return resolveOpenTargetUrl(openTarget, hostId) !== null;
 }
 
 /**
@@ -72,11 +279,6 @@ function formatAssistantSessionContext<A extends AgentLike>(
  * - 右侧箭头按钮独立展开/收起会话管理（支持键盘 Enter/Space/Escape、明确 hover/a11y 提示、stopPropagation 防冒泡），
  *   展开后同时承载个人助理多会话管理与原有 `BotsUnifiedSection` 完整能力。
  */
-function localTime(at?:string) {
-  if(!at || !Number.isFinite(Date.parse(at)))return "未核对";
-  return new Date(Date.parse(at)+8*3600000).toISOString().slice(5,16).replace("T"," ");
-}
-
 // 根聊天不计入子任务；只把归属明确、仍需确认的根加入展示。
 function indicators(children: readonly ChildActivity[] = [], roots: readonly AssistantSessionSummary[]) {
   const items = new Map(children.map(item => [item.key, item]));
@@ -118,8 +320,8 @@ function ChildIndicators({items,overview=false}:{items:readonly ChildActivity[];
 export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
   state,
   sessions = state.allAssistantSessions,
-  dchatTwinSummary: summary,
-  onOpenDchatTwin,
+  assistantSummary = null,
+  onOpenAssistantTarget,
   activeAgentKey,
   viewMode,
   openingAssistantSession,
@@ -184,12 +386,15 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
   const isPrimaryActive = Boolean(primaryScopedKey && activeAgentKey === primaryScopedKey);
 
   const greenInk = palette.dark ? palette.success : "#1B7A43";
+  const warningInk = palette.dark ? palette.warning : "#B7660C";
   const cardBgBase = withHexAlpha(palette.success, palette.dark ? 0.14 : 0.11);
+  const cardBgDegraded = withHexAlpha(palette.warning, palette.dark ? 0.16 : 0.1);
   const cardBgHover = withHexAlpha(palette.success, palette.dark ? 0.2 : 0.15);
   const cardBgPressed = withHexAlpha(palette.success, palette.dark ? 0.24 : 0.19);
   const cardBorderColor = isPrimaryActive
     ? withHexAlpha(palette.success, palette.dark ? 0.55 : 0.45)
     : withHexAlpha(palette.success, palette.dark ? 0.22 : 0.14);
+  const cardBorderDegraded = withHexAlpha(palette.warning, palette.dark ? 0.5 : 0.35);
   const iconBoxBg = withHexAlpha(palette.success, palette.dark ? 0.24 : 0.2);
 
   const handlePressMainArea = () => {
@@ -301,7 +506,13 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
     ? "收起助理会话管理（Enter / Space）"
     : "展开助理会话管理（Enter / Space）";
 
-  const duty = !summary ? "状态未知" : summary.stale ? "待刷新" : summary.listening ? "值守中" : "未值守";
+  const cardVm = resolvePersonalAssistantCardViewModel(assistantSummary, width);
+  const summary = cardVm.summary;
+  const summaryHostId = assistantSummary?.hostId;
+  const effectiveSummaryHostId = summaryHostId ?? state.targetHostId ?? null;
+  const sourceDisplayNameById = new Map(
+    (summary?.sources ?? []).map((src) => [src.sourceId, src.displayName]),
+  );
   // 只保存交互目标。数据更新时从当前行重算描述，避免残留旧任务或旧权限。
   const [hintKey, setHintKey] = useState<string | null>(null);
   const overview = indicators(state.childActivity, state.allAssistantSessions);
@@ -328,13 +539,11 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
         state.errorCount && `${state.errorCount} 个任务异常`,
       ].filter((item): item is string => typeof item === "string");
 
-  const fresh=summary?.personalScope && summary.verified && !summary.stale;
-  const pending=fresh?`待我处理 ${summary.pendingCount}`:summary?.personalScope&&summary.pendingCount?`待核对 · ${summary.pendingCount}`:"待核对";
   const muted={color:palette.muted,fontSize:11};
   const ink={color:palette.foreground,fontSize:13};
   const line={flexDirection:"row",alignItems:"center",gap:6,minHeight:27} as const;
-  const button=(id:string,label:string,act:(event:PressEventLike)=>void)=>(
-    <Pressable key={id} testID={id} accessibilityRole="button" accessibilityLabel={id==="sidebar-assistant-inbox"?"DChat 待办":id==="sidebar-assistant-more"?"快捷操作":label}
+  const button=(id:string,label:string,act:(event:PressEventLike)=>void,a11yLabel?:string)=>(
+    <Pressable key={id} testID={id} accessibilityRole="button" accessibilityLabel={a11yLabel ?? (id==="sidebar-assistant-inbox"?"待我处理":id==="sidebar-assistant-more"?"快捷操作":label)}
       onPress={act} style={({pressed})=>({padding:4,borderRadius:6,backgroundColor:pressed?palette.pressed:"transparent"})}>
       <Text style={{color:greenInk,fontSize:12}}>{label}</Text>
     </Pressable>
@@ -344,7 +553,7 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
     const active=row.key===activeAgentKey;
     const pref=settings.rows[row.key];
     const rowItems = indicators(row.childActivity, [row]);
-    const tag=row.isPrimary?"主会话":active?"当前":pref?.pin?"置顶":formatDchatRelativeTime(row.agent.lastActivityAt??row.agent.createdAt);
+    const tag=row.isPrimary?"主会话":active?"当前":pref?.pin?"置顶":formatAssistantRelativeTime(row.agent.lastActivityAt??row.agent.createdAt);
     return <View key={row.key} style={{backgroundColor:active?palette.selected:"transparent",borderRadius:6,paddingHorizontal:5}}>
       <View style={line}>
         <Pressable testID={`sidebar-assistant-${full?"catalog":"session"}-${id}`} accessibilityRole="button"
@@ -407,15 +616,19 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
         style={[
           styles.cardShell,
           {
-            backgroundColor: cardHovered ? cardBgHover : cardBgBase,
-            borderColor: cardBorderColor,
+            backgroundColor: cardVm.isDegraded
+              ? cardBgDegraded
+              : cardHovered
+                ? cardBgHover
+                : cardBgBase,
+            borderColor: cardVm.isDegraded ? cardBorderDegraded : cardBorderColor,
           },
         ]}
       >
         <Pressable
           testID="sidebar-personal-assistant-main"
           accessibilityRole="button"
-          accessibilityLabel={[mainAccessibilityLabel, "DChat " + duty, ...activity, overviewLabel, describe(overview), pending].filter(Boolean).join("，")}
+          accessibilityLabel={[mainAccessibilityLabel, cardVm.dutyText, ...activity, overviewLabel, describe(overview), cardVm.inboxLabel].filter(Boolean).join("，")}
           accessibilityState={{ selected: isPrimaryActive }}
           {...(Platform.OS === "web"
             ? ({
@@ -450,9 +663,23 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
               style={[styles.cardTitle, { color: palette.foreground }]}
             >
               个人助理
-              <Text style={{ fontSize: 10, fontWeight: "500", color: summary?.listening && !summary.stale ? greenInk : palette.muted }}>
-                {` ● ${duty}`}
-              </Text>
+              {cardVm.showDuty && cardVm.dutyText ? (
+                <Text
+                  testID="sidebar-assistant-duty"
+                  style={{
+                    fontSize: 10,
+                    fontWeight: "500",
+                    color:
+                      cardVm.dutyTone === "listening"
+                        ? greenInk
+                        : cardVm.dutyTone === "warning"
+                          ? warningInk
+                          : palette.muted,
+                  }}
+                >
+                  {` ● ${cardVm.dutyText}`}
+                </Text>
+              ) : null}
             </Text>
             <View style={styles.statusItems}>
               {overview.length?<ChildIndicators items={overview} overview/>:null}
@@ -463,7 +690,46 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
           </View>
         </Pressable>
 
-        {button("sidebar-assistant-inbox",width>=315?pending:pending.replace("待我处理 ","待办 "),e=>open("tasks",e))}
+        {cardVm.showInboxButton && cardVm.inboxLabel ? (
+          <Pressable
+            testID="sidebar-assistant-inbox"
+            accessibilityRole="button"
+            accessibilityLabel={cardVm.inboxLabel}
+            onPress={(e) => {
+              e?.stopPropagation?.();
+              open("tasks", e);
+            }}
+            style={({ pressed }) => [
+              styles.inboxPillBtn,
+              {
+                borderColor:
+                  cardVm.inboxTone === "warning"
+                    ? cardBorderDegraded
+                    : cardVm.inboxTone === "zero_ok"
+                      ? withHexAlpha(palette.success, 0.28)
+                      : withHexAlpha(palette.success, 0.34),
+                backgroundColor: pressed
+                  ? palette.pressed
+                  : cardVm.inboxTone === "warning"
+                    ? withHexAlpha(palette.warning, palette.dark ? 0.2 : 0.12)
+                    : cardVm.inboxTone === "zero_ok"
+                      ? withHexAlpha(palette.success, palette.dark ? 0.14 : 0.08)
+                      : withHexAlpha(palette.success, palette.dark ? 0.22 : 0.12),
+              },
+            ]}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                color: cardVm.inboxTone === "warning" ? warningInk : greenInk,
+                fontSize: 11.5,
+                fontWeight: "600",
+              }}
+            >
+              {cardVm.inboxLabel}
+            </Text>
+          </Pressable>
+        ) : null}
         <Pressable testID="sidebar-assistant-new-session-btn" accessibilityRole="button" accessibilityLabel="新建个人助理会话"
           {...(Platform.OS==="web"?{title:"新建个人助理会话"}:{})}
           accessibilityHint="创建并打开新会话，保留原主会话"
@@ -568,13 +834,349 @@ export function PersonalAssistantSection<A extends AgentLike = AgentLike>({
             {button("legacy-toggle","旧 Bot 管理",()=>setShowLegacy(!showLegacy))}
             {showLegacy?<View testID="sidebar-legacy-bots-manager">{renderBotsSection(close)}</View>:null}
           </ScrollView>:<>
-            <Text style={muted}>范围 · DChat 和本机审批</Text>
-            <Text style={ink}>{fresh?pending:"摘要尚未核实，打开处理详情核对"}</Text>
-            <Text style={muted}>北京时间 · 接收 {localTime(summary?.lastReceiveAt)} · 审批 {localTime(summary?.lastApprovalAt)}</Text>
-            {onOpenDchatTwin?<>
-              {summary?.personalScope?summary.urgentItems.map((i,n)=>button("task-"+i.id,(n+1)+" · "+i.title,()=>{close();onOpenDchatTwin(i.id);})):null}
-              {button("sidebar-assistant-details","查看处理详情与来源",()=>{close();onOpenDchatTwin();})}
-            </>:<Text style={muted}>当前宿主不支持直达，请打开 Work Hub</Text>}
+            {/* 顶部动态来源健康条：严格按 summary.sources 渲染，零内网品牌硬编码 */}
+            {summary && summary.sources.length > 0 ? (
+              <View
+                testID="sidebar-assistant-sources-strip"
+                style={[styles.sourcesStrip, { borderColor: palette.guide, backgroundColor: palette.hover }]}
+              >
+                <Text style={[muted, { fontWeight: "700", color: palette.foreground }]}>来源</Text>
+                <View style={styles.sourcesChipsWrap}>
+                  {summary.sources.map((src) => {
+                    const statusText = formatSourceStatusLabel(src);
+                    const receiveTime = formatShortLocalTime(src.duty?.lastReceiveAt);
+                    const approvalTime = formatShortLocalTime(src.duty?.lastApprovalAt);
+                    const timeMeta = [
+                      receiveTime ? `接收 ${receiveTime}` : null,
+                      approvalTime ? `审批 ${approvalTime}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    const isSourceDegraded = src.stale || src.status !== "ready";
+                    return (
+                      <View
+                        key={src.sourceId}
+                        testID={`sidebar-assistant-source-${src.sourceId}`}
+                        style={[
+                          styles.sourceChip,
+                          {
+                            borderColor: isSourceDegraded ? cardBorderDegraded : palette.guide,
+                            backgroundColor: isSourceDegraded
+                              ? withHexAlpha(palette.warning, palette.dark ? 0.16 : 0.08)
+                              : palette.background,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: isSourceDegraded ? warningInk : palette.foreground,
+                          }}
+                        >
+                          {`${src.displayName}（${statusText}${timeMeta ? ` · ${timeMeta}` : ""}）`}
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            {/* 降级横幅：任意异常、部分源降级或不可信 0 必须显式警示，绝不冒充 0 */}
+            {cardVm.isDegraded ? (
+              <View
+                testID="sidebar-assistant-degraded-banner"
+                style={[
+                  styles.degradedBanner,
+                  {
+                    borderColor: cardBorderDegraded,
+                    backgroundColor: withHexAlpha(palette.warning, palette.dark ? 0.16 : 0.1),
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "700", color: warningInk }}>
+                  部分或全部来源已降级，当前状态待核对（绝不冒充 0 待办）
+                </Text>
+                {cardVm.degradedReasons.map((reason) => (
+                  <Text key={reason} style={{ fontSize: 11, color: warningInk }}>
+                    {`• ${reason}`}
+                  </Text>
+                ))}
+              </View>
+            ) : null}
+
+            {/* 计数总览行 */}
+            {summary ? (
+              <View style={styles.countsSummaryRow}>
+                <Text style={[muted, { color: greenInk, fontWeight: "600" }]}>
+                  {`待我决策 ${summary.counts.waitingDecision}`}
+                </Text>
+                <Text style={[muted, { color: "#1274DF", fontWeight: "600" }]}>
+                  {`进行中 ${summary.counts.inProgress}`}
+                </Text>
+                <Text style={muted}>{`低打扰发现 ${summary.counts.discoveryCount}`}</Text>
+                <Text style={muted}>不覆盖原生任务与审批计数</Text>
+              </View>
+            ) : null}
+
+            {/* 分层列表：waitingDecision -> inProgress -> discoveries */}
+            <ScrollView style={{ maxHeight: 300 }} contentContainerStyle={{ gap: 10 }}>
+              {summary && summary.waitingDecision.length > 0 ? (
+                <View testID="sidebar-assistant-bucket-waiting-decision" style={{ gap: 6 }}>
+                  <Text style={[muted, { fontWeight: "700", color: palette.foreground }]}>
+                    {`待我决策 (${summary.waitingDecision.length})`}
+                  </Text>
+                  {summary.waitingDecision.map((item: SummaryItem) => {
+                    const sourceLabel = sourceDisplayNameById.get(item.sourceId) ?? item.sourceId;
+                    const priorityLabel =
+                      item.priority === "high" ? "高优" : item.priority === "low" ? "低优" : "常规";
+                    const relTime = formatAssistantRelativeTime(item.updatedAt);
+                    const clickable = Boolean(
+                      onOpenAssistantTarget &&
+                        isNavigableOpenTarget(item.openTarget, effectiveSummaryHostId),
+                    );
+                    const content = (
+                      <View style={{ flex: 1, gap: 3 }}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+                          <Text style={[ink, { fontSize: 12.5, fontWeight: "600" }]}>{item.title}</Text>
+                          <Text
+                            style={{
+                              fontSize: 10,
+                              fontWeight: "600",
+                              color: item.priority === "high" ? palette.danger : palette.muted,
+                            }}
+                          >
+                            {priorityLabel}
+                          </Text>
+                          {item.reopenCount > 0 ? (
+                            <Text style={{ fontSize: 10, fontWeight: "600", color: warningInk }}>
+                              {`重开 ×${item.reopenCount}`}
+                            </Text>
+                          ) : null}
+                          <Text style={[muted, { fontSize: 10 }]}>{sourceLabel}</Text>
+                        </View>
+                        <Text style={muted}>
+                          {[item.statusLabel, relTime].filter(Boolean).join(" · ")}
+                        </Text>
+                      </View>
+                    );
+                    return clickable ? (
+                      <Pressable
+                        key={`${item.sourceId}:${item.matterId}:${item.actionKey}`}
+                        testID={`assistant-item-${item.sourceId}-${item.matterId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${item.title}，${priorityLabel}，${sourceLabel}`}
+                        onPress={() => {
+                          close();
+                          onOpenAssistantTarget!(
+                            item.openTarget!,
+                            effectiveSummaryHostId ?? undefined,
+                          );
+                        }}
+                        style={({ pressed }) => [
+                          styles.matterCard,
+                          {
+                            borderColor: palette.guide,
+                            borderLeftColor: greenInk,
+                            backgroundColor: pressed ? palette.pressed : palette.background,
+                          },
+                        ]}
+                      >
+                        {content}
+                        <Text style={{ fontSize: 11, fontWeight: "600", color: greenInk }}>
+                          {item.openTarget?.label?.trim() || "打开"}
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <View
+                        key={`${item.sourceId}:${item.matterId}:${item.actionKey}`}
+                        testID={`assistant-item-${item.sourceId}-${item.matterId}`}
+                        style={[
+                          styles.matterCard,
+                          {
+                            borderColor: palette.guide,
+                            borderLeftColor: greenInk,
+                            backgroundColor: palette.background,
+                          },
+                        ]}
+                      >
+                        {content}
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {summary && summary.inProgress.length > 0 ? (
+                <View testID="sidebar-assistant-bucket-in-progress" style={{ gap: 6 }}>
+                  <Text style={[muted, { fontWeight: "700", color: palette.foreground }]}>
+                    {`进行中 (${summary.inProgress.length})`}
+                  </Text>
+                  {summary.inProgress.map((item: SummaryItem) => {
+                    const sourceLabel = sourceDisplayNameById.get(item.sourceId) ?? item.sourceId;
+                    const relTime = formatAssistantRelativeTime(item.updatedAt);
+                    const clickable = Boolean(
+                      onOpenAssistantTarget &&
+                        isNavigableOpenTarget(item.openTarget, effectiveSummaryHostId),
+                    );
+                    const content = (
+                      <View style={{ flex: 1, gap: 3 }}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+                          <Text style={[ink, { fontSize: 12.5, fontWeight: "600" }]}>{item.title}</Text>
+                          <Text style={{ fontSize: 10, fontWeight: "600", color: "#1274DF" }}>进行中</Text>
+                          <Text style={[muted, { fontSize: 10 }]}>{sourceLabel}</Text>
+                        </View>
+                        <Text style={muted}>
+                          {[item.statusLabel, relTime].filter(Boolean).join(" · ")}
+                        </Text>
+                      </View>
+                    );
+                    return clickable ? (
+                      <Pressable
+                        key={`${item.sourceId}:${item.matterId}:${item.actionKey}`}
+                        testID={`assistant-item-${item.sourceId}-${item.matterId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${item.title}，进行中，${sourceLabel}`}
+                        onPress={() => {
+                          close();
+                          onOpenAssistantTarget!(
+                            item.openTarget!,
+                            effectiveSummaryHostId ?? undefined,
+                          );
+                        }}
+                        style={({ pressed }) => [
+                          styles.matterCard,
+                          {
+                            borderColor: palette.guide,
+                            borderLeftColor: "#1274DF",
+                            backgroundColor: pressed ? palette.pressed : palette.background,
+                          },
+                        ]}
+                      >
+                        {content}
+                        <Text style={{ fontSize: 11, fontWeight: "600", color: "#1274DF" }}>
+                          {item.openTarget?.label?.trim() || "查看"}
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <View
+                        key={`${item.sourceId}:${item.matterId}:${item.actionKey}`}
+                        testID={`assistant-item-${item.sourceId}-${item.matterId}`}
+                        style={[
+                          styles.matterCard,
+                          {
+                            borderColor: palette.guide,
+                            borderLeftColor: "#1274DF",
+                            backgroundColor: palette.background,
+                          },
+                        ]}
+                      >
+                        {content}
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {summary && summary.discoveries.length > 0 ? (
+                <View testID="sidebar-assistant-bucket-discoveries" style={{ gap: 6 }}>
+                  <Text style={[muted, { fontWeight: "700" }]}>
+                    {`低打扰发现 (${summary.discoveries.length}) · 不计待办`}
+                  </Text>
+                  {summary.discoveries.map((item: SummaryItem) => {
+                    const sourceLabel = sourceDisplayNameById.get(item.sourceId) ?? item.sourceId;
+                    const relTime = formatAssistantRelativeTime(item.updatedAt);
+                    const clickable = Boolean(
+                      onOpenAssistantTarget &&
+                        isNavigableOpenTarget(item.openTarget, effectiveSummaryHostId),
+                    );
+                    const content = (
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+                          <Text style={[muted, { fontSize: 12, color: palette.foreground }]}>{item.title}</Text>
+                          <Text style={[muted, { fontSize: 10 }]}>不计待办</Text>
+                          <Text style={[muted, { fontSize: 10 }]}>{sourceLabel}</Text>
+                        </View>
+                        <Text style={muted}>
+                          {[item.statusLabel, relTime].filter(Boolean).join(" · ")}
+                        </Text>
+                      </View>
+                    );
+                    return clickable ? (
+                      <Pressable
+                        key={`${item.sourceId}:${item.matterId}:${item.actionKey}`}
+                        testID={`assistant-item-${item.sourceId}-${item.matterId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${item.title}，低打扰发现，${sourceLabel}`}
+                        onPress={() => {
+                          close();
+                          onOpenAssistantTarget!(
+                            item.openTarget!,
+                            effectiveSummaryHostId ?? undefined,
+                          );
+                        }}
+                        style={({ pressed }) => [
+                          styles.matterCard,
+                          {
+                            borderColor: palette.guide,
+                            borderLeftColor: palette.muted,
+                            backgroundColor: pressed ? palette.pressed : palette.hover,
+                          },
+                        ]}
+                      >
+                        {content}
+                        <Text style={muted}>{item.openTarget?.label?.trim() || "只读"}</Text>
+                      </Pressable>
+                    ) : (
+                      <View
+                        key={`${item.sourceId}:${item.matterId}:${item.actionKey}`}
+                        testID={`assistant-item-${item.sourceId}-${item.matterId}`}
+                        style={[
+                          styles.matterCard,
+                          {
+                            borderColor: palette.guide,
+                            borderLeftColor: palette.muted,
+                            backgroundColor: palette.hover,
+                          },
+                        ]}
+                      >
+                        {content}
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {cardVm.mode === "trustworthy_zero" &&
+              summary &&
+              summary.waitingDecision.length === 0 &&
+              summary.inProgress.length === 0 &&
+              summary.discoveries.length === 0 ? (
+                <Text testID="sidebar-assistant-empty-zero" style={muted}>
+                  当前所有已接入来源均健康，暂无待我处理事项
+                </Text>
+              ) : null}
+            </ScrollView>
+
+            {/* 底部动态入口：有 defaultOpenTarget 时用动态 label 跳转；未配置时展示通用只读说明 */}
+            <View testID="sidebar-assistant-modal-footer" style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: palette.guide }}>
+              {onOpenAssistantTarget &&
+              isNavigableOpenTarget(summary?.defaultOpenTarget, effectiveSummaryHostId) ? (
+                button(
+                  "sidebar-assistant-details",
+                  summary.defaultOpenTarget.label?.trim() || "打开来源工作台",
+                  () => {
+                    close();
+                    onOpenAssistantTarget(
+                      summary.defaultOpenTarget!,
+                      effectiveSummaryHostId ?? undefined,
+                    );
+                  },
+                )
+              ) : (
+                <Text style={muted}>当前为通用只读摘要，来源未配置外部跳转入口</Text>
+              )}
+            </View>
           </>}
         </View>
       </Modal>:null}
@@ -653,5 +1255,51 @@ const styles = StyleSheet.create({
   mobileTouchBtn: {
     minWidth: 36,
     minHeight: 36,
+  },
+  inboxPillBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  sourcesStrip: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 8,
+    gap: 6,
+  },
+  sourcesChipsWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  sourceChip: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  degradedBanner: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 8,
+    gap: 4,
+  },
+  countsSummaryRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  matterCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderLeftWidth: 3,
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
   },
 });

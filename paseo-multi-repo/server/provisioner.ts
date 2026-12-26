@@ -166,9 +166,9 @@ const MANAGED_AGENTS_MD_VERSIONS = new Set<string>([
  * W3：可选拓扑增强上下文（供 `buildManagedAgentsMd` 在无 `requirementContext` 或补充拓扑信息时渲染）。
  */
 export interface ManagedAgentsTopologyContext {
-  readonly melosIssueId?: string;
-  readonly melosIssueIdentifier?: string;
-  readonly melosProjectAlias?: string;
+  readonly externalIssueId?: string;
+  readonly externalIssueIdentifier?: string;
+  readonly externalProjectAlias?: string;
   readonly mapSnapshotId?: string;
   readonly releaseOrder?: readonly string[];
   readonly planSource?: PlanSource;
@@ -196,8 +196,9 @@ function escapeMarkdownTableCell(raw: string): string {
 }
 
 function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): string[] {
-  const melosLabel = topology.melosIssueIdentifier?.trim() || topology.melosIssueId?.trim() || "";
-  const projectAlias = topology.melosProjectAlias?.trim() || "";
+  const externalIssueLabel =
+    topology.externalIssueIdentifier?.trim() || topology.externalIssueId?.trim() || "";
+  const projectAlias = topology.externalProjectAlias?.trim() || "";
   const mapSnapshotId = topology.mapSnapshotId?.trim() || "";
   const releaseOrder = (topology.releaseOrder ?? []).map((item) => item.trim()).filter(Boolean);
   const planSource = topology.planSource;
@@ -208,7 +209,7 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
   const referenceRepos = repos.filter((repo) => repo.role === "reference");
 
   if (
-    !melosLabel &&
+    !externalIssueLabel &&
     !projectAlias &&
     !mapSnapshotId &&
     releaseOrder.length === 0 &&
@@ -221,11 +222,11 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
   }
 
   const lines: string[] = ["", "## 服务拓扑与协作边界", ""];
-  if (melosLabel) {
+  if (externalIssueLabel) {
     const projectSuffix = projectAlias ? `（项目：${sanitizeSecrets(projectAlias)}）` : "";
-    lines.push(`- 关联 Melos 工单：\`${sanitizeSecrets(melosLabel)}\`${projectSuffix}`);
+    lines.push(`- 关联外部工单：\`${sanitizeSecrets(externalIssueLabel)}\`${projectSuffix}`);
   } else if (projectAlias) {
-    lines.push(`- 关联 Melos 项目：\`${sanitizeSecrets(projectAlias)}\``);
+    lines.push(`- 关联外部项目：\`${sanitizeSecrets(projectAlias)}\``);
   }
   if (planSource) {
     const toolsSuffix =
@@ -251,13 +252,13 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
       "",
       "### 仓库角色与服务拓扑清单",
       "",
-      "| 仓库别名 | 角色 | 服务编码 / Odin NS | 写主权资源 | 上下游依赖 | 未解决异味数 |",
+      "| 仓库别名 | 角色 | 服务编码 / 命名空间 | 写主权资源 | 上下游依赖 | 未解决异味数 |",
       "| --- | --- | --- | --- | --- | --- |",
     );
     for (const repo of repos) {
       const roleText = repo.role ?? "write";
       const meta = repo.serviceMeta;
-      const serviceIdentity = [meta?.serviceCode, meta?.odinNs].filter(Boolean).join(" / ");
+      const serviceIdentity = [meta?.serviceCode, meta?.serviceNamespace].filter(Boolean).join(" / ");
       const ownedText = meta?.ownedResources && meta.ownedResources.length > 0 ? meta.ownedResources.join(", ") : "";
       const depParts: string[] = [];
       if (meta?.upstream && meta.upstream.length > 0) depParts.push(`上游: ${meta.upstream.join(", ")}`);
@@ -336,9 +337,10 @@ export function buildManagedAgentsMd(
   topology?: ManagedAgentsTopologyContext,
 ): string { // 导出受管 AGENTS.md 构造函数
   const mergedTopology: ManagedAgentsTopologyContext = {
-    melosIssueId: topology?.melosIssueId ?? requirementContext?.melosIssueId,
-    melosIssueIdentifier: topology?.melosIssueIdentifier ?? requirementContext?.melosIssueIdentifier,
-    melosProjectAlias: topology?.melosProjectAlias ?? requirementContext?.melosProjectAlias,
+    externalIssueId: topology?.externalIssueId ?? requirementContext?.externalIssueId,
+    externalIssueIdentifier:
+      topology?.externalIssueIdentifier ?? requirementContext?.externalIssueIdentifier,
+    externalProjectAlias: topology?.externalProjectAlias ?? requirementContext?.externalProjectAlias,
     mapSnapshotId: topology?.mapSnapshotId ?? requirementContext?.mapSnapshotId,
     releaseOrder: topology?.releaseOrder ?? requirementContext?.releaseOrder,
     planSource: topology?.planSource ?? requirementContext?.planSource,
@@ -2465,9 +2467,13 @@ export async function createMultiRepoWorkspace(
 
   try {
     const w3MetaFields = {
-      ...(input.melosIssueId ? { melosIssueId: sanitizeSecrets(input.melosIssueId) } : {}),
-      ...(input.melosIssueIdentifier ? { melosIssueIdentifier: sanitizeSecrets(input.melosIssueIdentifier) } : {}),
-      ...(input.melosProjectAlias ? { melosProjectAlias: sanitizeSecrets(input.melosProjectAlias) } : {}),
+      ...(input.externalIssueId ? { externalIssueId: sanitizeSecrets(input.externalIssueId) } : {}),
+      ...(input.externalIssueIdentifier
+        ? { externalIssueIdentifier: sanitizeSecrets(input.externalIssueIdentifier) }
+        : {}),
+      ...(input.externalProjectAlias
+        ? { externalProjectAlias: sanitizeSecrets(input.externalProjectAlias) }
+        : {}),
       ...(input.releaseOrder ? { releaseOrder: input.releaseOrder.map((s) => sanitizeSecrets(s)) } : {}),
       ...(input.mapSnapshotId ? { mapSnapshotId: sanitizeSecrets(input.mapSnapshotId) } : {}),
       ...(input.seedContext ? { seedContext: sanitizeSeedContext(input.seedContext) } : {}),
@@ -2519,9 +2525,9 @@ export async function createMultiRepoWorkspace(
       wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME));
 
       const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext, {
-        melosIssueId: meta.melosIssueId,
-        melosIssueIdentifier: meta.melosIssueIdentifier,
-        melosProjectAlias: meta.melosProjectAlias,
+        externalIssueId: meta.externalIssueId,
+        externalIssueIdentifier: meta.externalIssueIdentifier,
+        externalProjectAlias: meta.externalProjectAlias,
         mapSnapshotId: meta.mapSnapshotId,
         releaseOrder: meta.releaseOrder,
         repos: meta.repos,
@@ -2598,9 +2604,9 @@ export async function createMultiRepoWorkspace(
       wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME));
 
       const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext, {
-        melosIssueId: currentMeta.melosIssueId,
-        melosIssueIdentifier: currentMeta.melosIssueIdentifier,
-        melosProjectAlias: currentMeta.melosProjectAlias,
+        externalIssueId: currentMeta.externalIssueId,
+        externalIssueIdentifier: currentMeta.externalIssueIdentifier,
+        externalProjectAlias: currentMeta.externalProjectAlias,
         mapSnapshotId: currentMeta.mapSnapshotId,
         releaseOrder: currentMeta.releaseOrder,
         repos: input.repos.map((spec) => ({

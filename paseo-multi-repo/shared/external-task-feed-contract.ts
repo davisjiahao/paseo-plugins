@@ -1,26 +1,29 @@
+// @generated-sync-copy source=contracts/external-task-feed-v1.ts
+// DO NOT EDIT DIRECTLY — edit the source template and run: node scripts/sync-shared-utils.mjs --sync
 import { z } from "zod";
 
 /**
- * 外部任务源通用契约 v1（供任务源生产插件落盘，并由通用左侧任务流消费方只读加载）：
- * - 纯契约与校验模块，不依赖 Node API、不承载任何私有域名/路径/凭据/PII；
- * - 磁盘约定：`${PASEO_HOME:-~/.paseo}/plugin-data/external-task-feed/<source>.json`（目录 0700、文件 0600）。
+ * 通用多源外部任务流与反向页面打开请求权威契约（v1，零内网词）。
+ * - 磁盘快照约定：`${PASEO_HOME:-~/.paseo}/plugin-data/external-task-feed/<sourceId>.json`（目录 0700、文件 0600）
+ * - 反向打开信箱约定：`${PASEO_HOME:-~/.paseo}/plugin-data/external-task-feed/open-requests/<sourceId>/<requestId>.json`
  */
 
 export const EXTERNAL_TASK_FEED_VERSION = 1 as const;
+export const EXTERNAL_TASK_OPEN_REQUEST_VERSION = 1 as const;
 export const EXTERNAL_TASK_FEED_MAX_ITEMS = 100;
 export const EXTERNAL_TASK_TITLE_MAX_CHARS = 120;
+export const EXTERNAL_TASK_FEED_MAX_BYTES = 1_048_576;
 
-/** 严格工单单号格式（如 BAOX-1363 / PROJ1-42），拒绝路径穿越、空白与任意注入字符 */
+/** 通用外部工单单号格式（如 PROJ-123 / TEAM1-42），拒绝路径穿越、空白与注入字符。 */
 export const EXTERNAL_TASK_ID_REGEX = /^[A-Z][A-Z0-9]{1,15}-\d{1,8}$/;
-/** 插件/任务源标识格式（小写字母、数字、短横线） */
+/** 任务源/插件单段安全标识（小写字母、数字、短横线）。 */
 export const EXTERNAL_TASK_SOURCE_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
-/** 插件 Screen ID 格式 */
+/** 插件页面 Screen ID 格式。 */
 export const EXTERNAL_TASK_SCREEN_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-/** 深链可选 workspaceId 参数格式（安全标识，禁止路径与特殊字符） */
+/** 可选深链 workspaceId 参数格式。 */
 export const EXTERNAL_TASK_WORKSPACE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-
-export const MELOS_EXTERNAL_TASK_FEED_SOURCE = "melos-hub" as const;
-export const MELOS_EXTERNAL_TASK_FEED_SCREEN_ID = "melos-board" as const;
+/** 反向打开请求 ID 格式：`<timestamp-ms>-<random8hex>`。 */
+export const EXTERNAL_TASK_OPEN_REQUEST_ID_REGEX = /^\d{10,16}-[0-9a-f]{8}$/;
 
 export const EXTERNAL_TASK_STATUS_CATEGORIES = [
   "todo",
@@ -29,14 +32,15 @@ export const EXTERNAL_TASK_STATUS_CATEGORIES = [
   "blocked",
   "other",
 ] as const;
-
 export type ExternalTaskStatusCategory =
   (typeof EXTERNAL_TASK_STATUS_CATEGORIES)[number];
+
+export const EXTERNAL_TASK_OPEN_MODES = ["focus", "board"] as const;
+export type ExternalTaskOpenMode = (typeof EXTERNAL_TASK_OPEN_MODES)[number];
 
 const ISO_TIMESTAMP_REGEX =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
-/** 校验严格 ISO-8601 时间戳字符串 */
 export function isValidIsoTimestamp(value: string): boolean {
   if (typeof value !== "string" || !ISO_TIMESTAMP_REGEX.test(value)) {
     return false;
@@ -52,13 +56,9 @@ export const externalTaskStatusCategorySchema = z.enum(
   EXTERNAL_TASK_STATUS_CATEGORIES,
 );
 
-export const EXTERNAL_TASK_OPEN_MODES = ["focus", "board"] as const;
-
-export type ExternalTaskOpenMode = (typeof EXTERNAL_TASK_OPEN_MODES)[number];
-
 export const externalTaskOpenModeSchema = z.enum(EXTERNAL_TASK_OPEN_MODES);
 
-/** 跨插件直开页面所需的最小导航参数（严禁携带 URL/Token/路径） */
+/** 跨插件直开页面所需的最小导航参数（严禁携带 URL/Token/路径）。 */
 export const externalTaskOpenParamsSchema = z
   .object({
     issue: z
@@ -112,6 +112,7 @@ export const externalTaskFeedSchema = z
     source: z
       .string()
       .regex(EXTERNAL_TASK_SOURCE_REGEX, "source 必须为合法插件源标识"),
+    displayName: z.string().trim().min(1).max(80).optional(),
     generatedAt: isoTimestampSchema,
     truncated: z.boolean(),
     items: z
@@ -120,23 +121,36 @@ export const externalTaskFeedSchema = z
   })
   .strict();
 
-export type ExternalTaskOpenParams = z.infer<
-  typeof externalTaskOpenParamsSchema
->;
-export type ExternalTaskOpenTarget = z.infer<
-  typeof externalTaskOpenTargetSchema
->;
+/** 反向打开请求信箱单条载荷（落盘至 `open-requests/<sourceId>/<requestId>.json`）。 */
+export const externalTaskOpenRequestSchema = z
+  .object({
+    version: z.literal(EXTERNAL_TASK_OPEN_REQUEST_VERSION),
+    requestId: z
+      .string()
+      .regex(EXTERNAL_TASK_OPEN_REQUEST_ID_REGEX, "requestId 必须匹配 <ts>-<8hex> 格式"),
+    source: z
+      .string()
+      .regex(EXTERNAL_TASK_SOURCE_REGEX, "source 必须为合法发起方插件标识"),
+    targetSourceId: z
+      .string()
+      .regex(EXTERNAL_TASK_SOURCE_REGEX, "targetSourceId 必须为合法目标源标识")
+      .optional(),
+    createdAt: isoTimestampSchema,
+    open: externalTaskOpenTargetSchema,
+  })
+  .strict();
+
+export type ExternalTaskOpenParams = z.infer<typeof externalTaskOpenParamsSchema>;
+export type ExternalTaskOpenTarget = z.infer<typeof externalTaskOpenTargetSchema>;
 export type ExternalTaskFeedItem = z.infer<typeof externalTaskFeedItemSchema>;
 export type ExternalTaskFeedV1 = z.infer<typeof externalTaskFeedSchema>;
+export type ExternalTaskOpenRequestV1 = z.infer<typeof externalTaskOpenRequestSchema>;
 
 export type ParseExternalTaskFeedResult =
-  | { ok: true; data: ExternalTaskFeedV1 }
-  | { ok: false; error: string };
+  | { readonly ok: true; readonly data: ExternalTaskFeedV1 }
+  | { readonly ok: false; readonly error: string };
 
-/** 校验并解析外部任务源快照 */
-export function parseExternalTaskFeed(
-  input: unknown,
-): ParseExternalTaskFeedResult {
+export function parseExternalTaskFeed(input: unknown): ParseExternalTaskFeedResult {
   const parsed = externalTaskFeedSchema.safeParse(input);
   if (parsed.success) {
     return { ok: true, data: parsed.data };
@@ -148,131 +162,24 @@ export function parseExternalTaskFeed(
   return { ok: false, error: summary || "invalid external task feed" };
 }
 
-const TERMINAL_STATUS_CATEGORIES = new Set([
-  "done",
-  "completed",
-  "cancelled",
-  "canceled",
-]);
+export type ParseExternalTaskOpenRequestResult =
+  | { readonly ok: true; readonly data: ExternalTaskOpenRequestV1 }
+  | { readonly ok: false; readonly error: string };
 
-const ACTIVE_STATUS_CATEGORIES = new Set([
-  "backlog",
-  "todo",
-  "unstarted",
-  "triage",
-  "in_progress",
-  "started",
-  "in_review",
-  "review",
-  "blocked",
-]);
-
-const TERMINAL_STATUS_KEYS = new Set([
-  "done",
-  "completed",
-  "closed",
-  "cancelled",
-  "canceled",
-]);
-
-/**
- * 判断工单是否已进入完结/取消终态：
- * 优先依据真实 issue-status 的 `statusCategory` 分类，缺失或未知时再按内置 `status` 键兜底。
- */
-export function isTerminalIssueStatus(
-  status: string,
-  statusCategory?: string | null,
-): boolean {
-  const cat = (statusCategory ?? "").trim().toLowerCase();
-  if (cat) {
-    if (TERMINAL_STATUS_CATEGORIES.has(cat)) return true;
-    if (ACTIVE_STATUS_CATEGORIES.has(cat)) return false;
+export function parseExternalTaskOpenRequest(
+  input: unknown,
+): ParseExternalTaskOpenRequestResult {
+  const parsed = externalTaskOpenRequestSchema.safeParse(input);
+  if (parsed.success) {
+    return { ok: true, data: parsed.data };
   }
-  const key = (status ?? "").trim().toLowerCase();
-  return TERMINAL_STATUS_KEYS.has(key);
+  const summary = parsed.error.issues
+    .slice(0, 5)
+    .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+    .join("; ");
+  return { ok: false, error: summary || "invalid external task open request" };
 }
 
-/**
- * 将工单状态归一化为外部任务源 5 类标准态（`todo | in_progress | review | blocked | other`）：
- * 优先使用真实 `statusCategory`，`awaiting_collab` 归入 `review` 以便在任务流高亮待协作关口。
- */
-export function mapIssueToExternalStatusCategory(
-  status: string,
-  statusCategory?: string | null,
-): ExternalTaskStatusCategory {
-  const key = (status ?? "").trim().toLowerCase();
-  if (key === "awaiting_collab") return "review";
-
-  const cat = (statusCategory ?? "").trim().toLowerCase();
-  if (cat) {
-    if (
-      cat === "backlog" ||
-      cat === "todo" ||
-      cat === "unstarted" ||
-      cat === "triage"
-    ) {
-      return "todo";
-    }
-    if (cat === "in_progress" || cat === "started") {
-      return "in_progress";
-    }
-    if (cat === "in_review" || cat === "review") {
-      return "review";
-    }
-    if (cat === "blocked") {
-      return "blocked";
-    }
-  }
-
-  if (key === "backlog" || key === "todo") return "todo";
-  if (key === "in_progress") return "in_progress";
-  if (key === "in_review" || key === "review") return "review";
-  if (key === "blocked") return "blocked";
-  return "other";
-}
-
-/**
- * 解析并严格校验工单深链入参 `params.issue`：
- * 合法单号统一转大写返回，非法/空值/含注入字符一律返回 `null`。
- */
-export function parseDeepLinkIssueParam(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const normalized = raw.trim().toUpperCase();
-  if (!normalized || !EXTERNAL_TASK_ID_REGEX.test(normalized)) {
-    return null;
-  }
-  return normalized;
-}
-
-/**
- * 解析并校验可选深链 `params.workspaceId`（非法值返回 `null`）。
- */
-export function parseDeepLinkWorkspaceParam(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized || !EXTERNAL_TASK_WORKSPACE_ID_REGEX.test(normalized)) {
-    return null;
-  }
-  return normalized;
-}
-
-/**
- * 解析并校验可选深链展示模式 `params.mode`（仅允许 `focus` / `board`，其余返回 `null`）。
- */
-export function parseDeepLinkModeParam(
-  raw: unknown,
-): ExternalTaskOpenMode | null {
-  if (typeof raw !== "string") return null;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "focus" || normalized === "board") {
-    return normalized;
-  }
-  return null;
-}
-
-/**
- * 计算任务源内容指纹（刻意排除 `generatedAt`），用于内容未变时跳过重写磁盘文件。
- */
 export function computeExternalTaskFeedFingerprint(
   feed: Pick<ExternalTaskFeedV1, "version" | "source" | "truncated" | "items">,
 ): string {

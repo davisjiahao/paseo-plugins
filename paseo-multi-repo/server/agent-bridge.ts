@@ -2796,8 +2796,8 @@ function buildUnlockedReadyInstruction(meta: MultiRepoMeta): string {
 
 function buildPlanningReadonlyInstruction(requireServiceMapSource = false): string {
   const sourceLine = requireServiceMapSource
-    ? "【硬性必查门禁已开启】必须先通过 `pcc` 调用服务地图/本体只读工具（`resolveWorkspaceBlueprint`，缺失时组合 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可只读查阅 `Cooper`）；禁止以 `planSource=\"local_index\"` 回退（服务端将 `[SERVICE_MAP_SOURCE_REQUIRED]` 拒收）。"
-    : "优先通过已挂载的服务地图/本体只读 MCP 工具（如 `pcc`：`resolveWorkspaceBlueprint`，缺失时组合调用 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可只读查阅 `Cooper`）分析影响面与写主权；若工具不可用或失败可回退本地仓库索引，但须申报 `planSource=\"local_index\"` 并必填 `fallbackReason`。";
+    ? "【硬性必查门禁已开启】必须先通过 `pcc` 调用服务地图/本体只读工具（`resolveWorkspaceBlueprint`，缺失时组合 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可按需只读查阅外部需求文档）；禁止以 `planSource=\"local_index\"` 回退（服务端将 `[SERVICE_MAP_SOURCE_REQUIRED]` 拒收）。"
+    : "优先通过已挂载的服务地图/本体只读 MCP 工具（如 `pcc`：`resolveWorkspaceBlueprint`，缺失时组合调用 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可按需只读查阅外部需求文档）分析影响面与写主权；若工具不可用或失败可回退本地仓库索引，但须申报 `planSource=\"local_index\"` 并必填 `fallbackReason`。";
   const submitLine = requireServiceMapSource
     ? "完成规划后调用 `multi_repo_submit_plan` 提交结构化提案，必填 `planSource`（禁止 `local_index`）与 `queriedTools`（至少 1 个实际调用工具），为各仓标注 `role`（`write` / `reference` / `downstream-verify`）与 `serviceMeta`，并在顶层填写 `releaseOrder` 与 `mapSnapshotId`。"
     : "完成规划后调用 `multi_repo_submit_plan` 提交结构化提案，必填 `planSource`、命中地图/本体时必填 `queriedTools`、回退本地索引时必填 `fallbackReason`，为各仓标注 `role`（`write` / `reference` / `downstream-verify`）与 `serviceMeta`，并在顶层填写 `releaseOrder` 与 `mapSnapshotId`。";
@@ -2806,9 +2806,9 @@ function buildPlanningReadonlyInstruction(requireServiceMapSource = false): stri
     "前置需求拷问门禁（`grilling`）：完成只读影响面查证后，凡需求模糊或涉及跨仓协作、建表/DDL、新 MQ Topic/消费组、新状态机/定时对账任务、预估 `>=300` 行改动（即使已附完整 PRD），写设计契约或调 `multi_repo_submit_plan` 前须先走 `grilling` 只读拷问（每轮 1–2 题，锁定 `<=10` 行 `Decision Brief` 与 `Out of Scope / Non-Goals` 并获用户确认；用户明示跳过、小修或已锁 `Decision Brief` 除外），并在提案 `summary` 中保留已确认的 `Non-Goals`。";
   return [
     "[Multi-Repo Planning] 当前处于空多仓工作区需求规划与排查阶段（尚未挂载业务子仓）。",
-    "未确认建仓前请勿直接修改目标业务仓源码或创建/推送业务代码分支；查日志、跑排查命令、调用外部 MCP/浏览器、提报 RDS/运维工单或更新 Melos 等非修改业务源码的操作在用户授权下均可正常执行，无需先确认建仓或新开会话。",
+    "未确认建仓前请勿直接修改目标业务仓源码或创建/推送业务代码分支；查日志、跑排查命令、调用外部 MCP/浏览器、提报运维工单或更新外部项目管理工单等非修改业务源码的操作在用户授权下均可正常执行，无需先确认建仓或新开会话。",
     sourceLine,
-    "防踩坑：① 通过 `pcc` 调用 `mcp-osim` 实例的 `resolveWorkspaceBlueprint` / `getServiceCard` / `getBlastRadius` 等工具时，schema 默认 `env=\"prod\"` 会报 `INVALID_ARGUMENT: 当前实例仅支持查询 env=[osim]`，**必须显式传 `env: \"osim\"`**；② 服务编码（如 `svc:strategic-manhattan-oppenheimer-wechat_gateway`）与仓库目录名（`manhattan-oppenheimer-wechat-gateway`）可能不一致，首次未命中须改用 `gitRepo` 或响应中的 `suggestions` 二次检索，切勿单次未命中即判定不可用。",
+    "防踩坑：① 通过 `pcc` 调用环境隔离实例的 `resolveWorkspaceBlueprint` / `getServiceCard` / `getBlastRadius` 等工具时，若实例仅支持特定环境，请按工具提示显式传入对应 `env` 参数；② 服务编码（如 `svc:order-gateway_api`）与仓库目录名（`order-gateway-api`）可能不一致，首次未命中须改用 `gitRepo` 或响应中的 `suggestions` 二次检索，切勿单次未命中即判定不可用。",
     grillingLine,
     submitLine,
   ].join("\n");

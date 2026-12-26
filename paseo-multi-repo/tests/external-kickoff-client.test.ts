@@ -4,16 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  EXTERNAL_KICKOFF_BRIDGE_ENV_VAR,
+  ExternalKickoffError,
   KICKOFF_BRIDGE_CALLER_PLUGIN,
   KICKOFF_BRIDGE_PROTOCOL_VERSION,
   KICKOFF_MAX_RESPONSE_BYTES,
-  MELOS_KICKOFF_BRIDGE_ENV_VAR,
-  MelosKickoffError,
   createParentForKickoff,
-  recommendMelosProject,
-  resolveMelosKickoffBridgeDir,
+  recommendExternalProject,
+  resolveExternalKickoffBridgeDir,
   sanitizeKickoffErrorText,
-} from "../server/melos-kickoff-client";
+} from "../server/external-kickoff-client";
 
 const tempDirs: string[] = [];
 
@@ -43,35 +43,48 @@ afterEach(async () => {
   }
 });
 
-describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
-  it("支持 MELOS_HUB_KICKOFF_BRIDGE_DIR 环境变量覆盖与缺省目录解析", () => {
-    const prev = process.env[MELOS_KICKOFF_BRIDGE_ENV_VAR];
+describe("Contract-2 server/external-kickoff-client 原子信箱调用端", () => {
+  it("支持 PASEO_EXTERNAL_KICKOFF_BRIDGE_DIR 环境变量覆盖与缺省目录解析", () => {
+    const prevDir = process.env[EXTERNAL_KICKOFF_BRIDGE_ENV_VAR];
+    const prevHome = process.env.PASEO_HOME;
     try {
-      delete process.env[MELOS_KICKOFF_BRIDGE_ENV_VAR];
-      const defaultDir = resolveMelosKickoffBridgeDir();
+      delete process.env[EXTERNAL_KICKOFF_BRIDGE_ENV_VAR];
+      delete process.env.PASEO_HOME;
+      const defaultDir = resolveExternalKickoffBridgeDir();
       assert.equal(
         defaultDir,
-        path.join(os.homedir(), ".paseo", "plugin-data", "melos-hub", "kickoff-bridge"),
+        path.join(os.homedir(), ".paseo", "plugin-data", "external-kickoff-bridge"),
       );
 
-      process.env[MELOS_KICKOFF_BRIDGE_ENV_VAR] = "/tmp/custom-melos-kickoff";
-      assert.equal(resolveMelosKickoffBridgeDir(), path.resolve("/tmp/custom-melos-kickoff"));
+      process.env.PASEO_HOME = "/tmp/custom-paseo-home";
       assert.equal(
-        resolveMelosKickoffBridgeDir("/tmp/explicit-melos-kickoff"),
-        path.resolve("/tmp/explicit-melos-kickoff"),
+        resolveExternalKickoffBridgeDir(),
+        path.join(path.resolve("/tmp/custom-paseo-home"), "plugin-data", "external-kickoff-bridge"),
+      );
+
+      process.env[EXTERNAL_KICKOFF_BRIDGE_ENV_VAR] = "/tmp/custom-external-kickoff";
+      assert.equal(resolveExternalKickoffBridgeDir(), path.resolve("/tmp/custom-external-kickoff"));
+      assert.equal(
+        resolveExternalKickoffBridgeDir("/tmp/explicit-external-kickoff"),
+        path.resolve("/tmp/explicit-external-kickoff"),
       );
     } finally {
-      if (prev === undefined) {
-        delete process.env[MELOS_KICKOFF_BRIDGE_ENV_VAR];
+      if (prevDir === undefined) {
+        delete process.env[EXTERNAL_KICKOFF_BRIDGE_ENV_VAR];
       } else {
-        process.env[MELOS_KICKOFF_BRIDGE_ENV_VAR] = prev;
+        process.env[EXTERNAL_KICKOFF_BRIDGE_ENV_VAR] = prevDir;
+      }
+      if (prevHome === undefined) {
+        delete process.env.PASEO_HOME;
+      } else {
+        process.env.PASEO_HOME = prevHome;
       }
     }
   });
 
-  it("recommendMelosProject 成功闭环：校验信封/权限/读后清理 res-*", async () => {
-    const tmp = await mkTmpDir("melos-kickoff-rec-ok-");
-    const bridgeDir = path.join(tmp, "kickoff-bridge");
+  it("recommendExternalProject 成功闭环：校验信封/权限/读后清理 res-*", async () => {
+    const tmp = await mkTmpDir("external-kickoff-rec-ok-");
+    const bridgeDir = path.join(tmp, "external-kickoff-bridge");
     const requestId = "rec_ok_test_0001";
     const reqPath = path.join(bridgeDir, "requests", `req-${requestId}.json`);
     const resPath = path.join(bridgeDir, "responses", `res-${requestId}.json`);
@@ -92,14 +105,14 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
           completedAt: new Date().toISOString(),
           ok: true,
           result: {
-            recommendedProjectAlias: "crm",
-            recommendedProjectName: "国内CRM",
+            recommendedProjectAlias: "acme-core",
+            recommendedProjectName: "核心交易平台",
             confidence: "high",
             reason: "命中 2 个项目仓库",
-            matchedRepos: ["uranus", "ins-matrix-public"],
+            matchedRepos: ["order-service", "billing-sdk"],
             availableProjects: [
-              { alias: "crm", name: "国内CRM", matchedRepoCount: 2 },
-              { alias: "mcp", name: "MCP 平台", matchedRepoCount: 0 },
+              { alias: "acme-core", name: "核心交易平台", matchedRepoCount: 2 },
+              { alias: "platform", name: "平台基础", matchedRepoCount: 0 },
             ],
           },
         }),
@@ -107,9 +120,9 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
       );
     })();
 
-    const result = await recommendMelosProject(
+    const result = await recommendExternalProject(
       {
-        repoAliases: ["uranus", "ins-matrix-public"],
+        repoAliases: ["order-service", "billing-sdk"],
         title: "优惠券叠加试算",
       },
       { bridgeDir, requestId, timeoutMs: 2_000, pollIntervalMs: 20 },
@@ -122,22 +135,22 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
     assert.equal(captured.callerPlugin, KICKOFF_BRIDGE_CALLER_PLUGIN);
     assert.equal(captured.action, "recommend_project");
     assert.equal(result.available, true);
-    assert.equal(result.recommendedProjectAlias, "crm");
+    assert.equal(result.recommendedProjectAlias, "acme-core");
     assert.equal(result.confidence, "high");
-    assert.deepEqual(result.matchedRepos, ["uranus", "ins-matrix-public"]);
+    assert.deepEqual(result.matchedRepos, ["order-service", "billing-sdk"]);
     assert.equal(result.availableProjects.length, 2);
     // 读后清理 res-*
     await assert.rejects(() => fs.access(resPath));
   });
 
-  it("recommendMelosProject 超时 fail-open 返回 available=false 并清理 req-*", async () => {
-    const tmp = await mkTmpDir("melos-kickoff-rec-timeout-");
-    const bridgeDir = path.join(tmp, "kickoff-bridge");
+  it("recommendExternalProject 超时 fail-open 返回 available=false 并清理 req-*", async () => {
+    const tmp = await mkTmpDir("external-kickoff-rec-timeout-");
+    const bridgeDir = path.join(tmp, "external-kickoff-bridge");
     const requestId = "rec_timeout_0001";
     const reqPath = path.join(bridgeDir, "requests", `req-${requestId}.json`);
 
-    const result = await recommendMelosProject(
-      { repoAliases: ["uranus"] },
+    const result = await recommendExternalProject(
+      { repoAliases: ["order-service"] },
       { bridgeDir, requestId, timeoutMs: 120, pollIntervalMs: 20 },
     );
 
@@ -152,8 +165,8 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
   });
 
   it("createParentForKickoff 成功闭环与错误响应脱敏", async () => {
-    const tmp = await mkTmpDir("melos-kickoff-create-");
-    const bridgeDir = path.join(tmp, "kickoff-bridge");
+    const tmp = await mkTmpDir("external-kickoff-create-");
+    const bridgeDir = path.join(tmp, "external-kickoff-bridge");
 
     // 1. 成功响应
     const okId = "create_ok_000001";
@@ -174,10 +187,10 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
           completedAt: new Date().toISOString(),
           ok: true,
           result: {
-            issueId: "melos-uuid-1102",
-            issueIdentifier: "BAOX-1102",
-            projectAlias: "crm",
-            projectName: "国内CRM",
+            issueId: "ext-uuid-1102",
+            issueIdentifier: "PROJ-1102",
+            projectAlias: "acme-core",
+            projectName: "核心交易平台",
             workspaceId: "ws-100",
             devMode: "human",
             paseoAckPosted: true,
@@ -189,19 +202,19 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
 
     const created = await createParentForKickoff(
       {
-        projectAlias: "crm",
-        title: "车险续保报价增加优惠券叠加试算",
+        projectAlias: "acme-core",
+        title: "订单结算增加优惠券叠加试算",
         workspaceId: "ws-100",
         idempotencyKey: "kickoff:ws-100:v1",
-        repos: [{ alias: "uranus", baseBranch: "master", branch: "feat/coupon" }],
+        repos: [{ alias: "order-service", baseBranch: "main", branch: "feat/coupon" }],
         deliveryStrategy: "local_cr_then_cloud_qa",
         devMode: "human",
       },
       { bridgeDir, requestId: okId, timeoutMs: 2_000, pollIntervalMs: 20 },
     );
     await okResponder;
-    assert.equal(created.issueId, "melos-uuid-1102");
-    assert.equal(created.issueIdentifier, "BAOX-1102");
+    assert.equal(created.issueId, "ext-uuid-1102");
+    assert.equal(created.issueIdentifier, "PROJ-1102");
     assert.equal(created.devMode, "human");
     assert.equal(created.paseoAckPosted, true);
     await assert.rejects(() => fs.access(okResPath));
@@ -230,12 +243,12 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
     await assert.rejects(
       () =>
         createParentForKickoff(
-          { projectAlias: "crm", title: "测试失败脱敏", workspaceId: "ws-100" },
+          { projectAlias: "acme-core", title: "测试失败脱敏", workspaceId: "ws-100" },
           { bridgeDir, requestId: failId, timeoutMs: 2_000, pollIntervalMs: 20 },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_CREATE_FAILED");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_CREATE_FAILED");
         assert.equal(err.unavailable, false);
         assert.ok(!err.message.includes("alice"));
         assert.ok(!err.message.includes("sk-live-secret-999999999"));
@@ -246,18 +259,18 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
     await failResponder;
     await assert.rejects(() => fs.access(failResPath));
 
-    // 3. 超时抛出 MELOS_KICKOFF_UNAVAILABLE 且清理 req-*
+    // 3. 超时抛出 EXTERNAL_KICKOFF_UNAVAILABLE 且清理 req-*
     const timeoutId = "create_tout_0001";
     const timeoutReqPath = path.join(bridgeDir, "requests", `req-${timeoutId}.json`);
     await assert.rejects(
       () =>
         createParentForKickoff(
-          { projectAlias: "crm", title: "测试超时", workspaceId: "ws-100" },
+          { projectAlias: "acme-core", title: "测试超时", workspaceId: "ws-100" },
           { bridgeDir, requestId: timeoutId, timeoutMs: 120, pollIntervalMs: 20 },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_UNAVAILABLE");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_UNAVAILABLE");
         assert.equal(err.unavailable, true);
         return true;
       },
@@ -266,7 +279,7 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
   });
 
   it("符号链接目录/符号链接响应文件与超大响应（>262144B）均 fail-closed 拒绝", async () => {
-    const tmp = await mkTmpDir("melos-kickoff-sec-");
+    const tmp = await mkTmpDir("external-kickoff-sec-");
     const outsideDir = path.join(tmp, "outside-dir");
     await fs.mkdir(outsideDir, { recursive: true });
     const outsideTarget = path.join(tmp, "outside-secret.json");
@@ -278,12 +291,12 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
     await assert.rejects(
       () =>
         createParentForKickoff(
-          { projectAlias: "crm", title: "symlink dir", workspaceId: "ws-1" },
+          { projectAlias: "acme-core", title: "symlink dir", workspaceId: "ws-1" },
           { bridgeDir: symlinkBridgeDir, requestId: "symlink_dir_0001", timeoutMs: 500, pollIntervalMs: 20 },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_UNSAFE_PATH");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_UNSAFE_PATH");
         return true;
       },
     );
@@ -302,19 +315,19 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
     await assert.rejects(
       () =>
         createParentForKickoff(
-          { projectAlias: "crm", title: "symlink res", workspaceId: "ws-1" },
+          { projectAlias: "acme-core", title: "symlink res", workspaceId: "ws-1" },
           { bridgeDir: goodBridgeDir, requestId: symResId, timeoutMs: 1_000, pollIntervalMs: 20 },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_UNSAFE_RESPONSE");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_UNSAFE_RESPONSE");
         return true;
       },
     );
     await symResponder;
     assert.ok(await fs.readFile(outsideTarget, "utf8"));
 
-    // 3. 超大响应文件（> KICKOFF_MAX_RESPONSE_BYTES）-> 拒绝读入并抛 MELOS_KICKOFF_RESPONSE_TOO_LARGE
+    // 3. 超大响应文件（> KICKOFF_MAX_RESPONSE_BYTES）-> 拒绝读入并抛 EXTERNAL_KICKOFF_RESPONSE_TOO_LARGE
     const bigId = "oversized_res_01";
     const bigReqPath = path.join(goodBridgeDir, "requests", `req-${bigId}.json`);
     const bigResPath = path.join(goodBridgeDir, "responses", `res-${bigId}.json`);
@@ -329,21 +342,21 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
     await assert.rejects(
       () =>
         createParentForKickoff(
-          { projectAlias: "crm", title: "oversized res", workspaceId: "ws-1" },
+          { projectAlias: "acme-core", title: "oversized res", workspaceId: "ws-1" },
           { bridgeDir: goodBridgeDir, requestId: bigId, timeoutMs: 1_000, pollIntervalMs: 20 },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_RESPONSE_TOO_LARGE");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_RESPONSE_TOO_LARGE");
         return true;
       },
     );
     await bigResponder;
   });
 
-  it("CR P1-2: 伪造跨工作区 workspaceId 回包必须拒绝绑定并抛 MELOS_KICKOFF_CREATE_FAILED", async () => {
-    const tmp = await mkTmpDir("melos-kickoff-ws-mismatch-");
-    const bridgeDir = path.join(tmp, "kickoff-bridge");
+  it("CR P1-2: 伪造跨工作区 workspaceId 回包必须拒绝绑定并抛 EXTERNAL_KICKOFF_CREATE_FAILED", async () => {
+    const tmp = await mkTmpDir("external-kickoff-ws-mismatch-");
+    const bridgeDir = path.join(tmp, "external-kickoff-bridge");
     const requestId = "mismatch_ws_0001";
     const reqPath = path.join(bridgeDir, "requests", `req-${requestId}.json`);
     const resPath = path.join(bridgeDir, "responses", `res-${requestId}.json`);
@@ -359,9 +372,9 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
           completedAt: new Date().toISOString(),
           ok: true,
           result: {
-            issueId: "melos-uuid-cross-ws",
-            issueIdentifier: "BAOX-9999",
-            projectAlias: "crm",
+            issueId: "ext-uuid-cross-ws",
+            issueIdentifier: "PROJ-9999",
+            projectAlias: "acme-core",
             workspaceId: "ws-other-999",
             devMode: "human",
             paseoAckPosted: true,
@@ -375,7 +388,7 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
       () =>
         createParentForKickoff(
           {
-            projectAlias: "crm",
+            projectAlias: "acme-core",
             title: "跨工作区伪造回包负例",
             workspaceId: "ws-expected-100",
             idempotencyKey: "kickoff:ws-expected-100:v1",
@@ -383,8 +396,8 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
           { bridgeDir, requestId, timeoutMs: 2_000, pollIntervalMs: 20 },
         ),
       (err: unknown) => {
-        assert.ok(err instanceof MelosKickoffError);
-        assert.equal(err.code, "MELOS_KICKOFF_CREATE_FAILED");
+        assert.ok(err instanceof ExternalKickoffError);
+        assert.equal(err.code, "EXTERNAL_KICKOFF_CREATE_FAILED");
         assert.equal(err.unavailable, false);
         assert.match(err.message, /workspaceId/);
         return true;
@@ -395,13 +408,13 @@ describe("Contract-2 server/melos-kickoff-client 原子信箱调用端", () => {
   });
 
   it("QA P2: sanitizeKickoffErrorText 对已脱敏的 /Users/[REDACTED] 与 C:\\Users\\[REDACTED] 保持严格幂等", () => {
-    const once = sanitizeKickoffErrorText("blocked at /Users/alice/repo/uranus and C:\\Users\\bob\\work");
+    const once = sanitizeKickoffErrorText("blocked at /Users/alice/repo/order-svc and C:\\Users\\bob\\work");
     const twice = sanitizeKickoffErrorText(once);
-    assert.equal(once, "blocked at /Users/[REDACTED]/repo/uranus and C:\\Users\\[REDACTED]\\work");
+    assert.equal(once, "blocked at /Users/[REDACTED]/repo/order-svc and C:\\Users\\[REDACTED]\\work");
     assert.equal(twice, once);
     assert.equal(
-      sanitizeKickoffErrorText("workflow blocked at /Users/[REDACTED]/repo/uranus"),
-      "workflow blocked at /Users/[REDACTED]/repo/uranus",
+      sanitizeKickoffErrorText("workflow blocked at /Users/[REDACTED]/repo/order-svc"),
+      "workflow blocked at /Users/[REDACTED]/repo/order-svc",
     );
     assert.equal(
       sanitizeKickoffErrorText("evil /Users/[REDACTED]alice/repo"),

@@ -218,7 +218,7 @@ export function extractTestIdTail(testId?: string | null): string {
     "plugin-sidebar-agent-observatory-",
     "plugin-sidebar-paseo-control-center-",
     "plugin-sidebar-paseo-multi-repo-",
-    "plugin-sidebar-melos-hub-",
+    "plugin-sidebar-paseo-yuguang-",
     "plugin-sidebar-genui-local-",
     "plugin-sidebar-paseo-bots-",
     "plugin-sidebar-personal-assistants-",
@@ -252,7 +252,7 @@ export function resolveGlobalNavIcon(label: string, testId?: string | null): str
   if (lbl.includes("control center") || lbl.includes("控制") || lbl.includes("pcc")) {
     return "SlidersHorizontal";
   }
-  if (lbl.includes("work hub") || lbl.includes("melos")) return "Briefcase";
+  if (lbl.includes("工作台") || /\bhub\b/.test(lbl)) return "Briefcase";
   if (lbl.includes("gen-ui") || lbl.includes("genui") || lbl.includes("gallery")) {
     return "Sparkles";
   }
@@ -267,7 +267,7 @@ export function resolveGlobalNavIcon(label: string, testId?: string | null): str
     if (tail.includes("schedule")) return "Clock";
     if (tail === "observatory" || /(?:^|-)observatory$/.test(tail)) return "Eye";
     if (tail.includes("control") || tail.includes("pcc")) return "SlidersHorizontal";
-    if (tail.includes("work-hub") || tail.includes("melos") || tail.includes("hub")) {
+    if (tail.includes("hub") || tail.includes("board")) {
       return "Briefcase";
     }
     if (tail.includes("gen-ui") || tail.includes("genui") || tail.includes("gallery")) {
@@ -779,7 +779,7 @@ function ensureUnifiedHideStyle(doc: RailDocumentLike): void {
 
 /**
  * 探测 Paseo 桌面端挂在窗口根节点左上角的浮动侧栏切换按钮（WindowSidebarMenuToggle / `[data-testid="menu-button"]`）右边界。
- * 在 macOS 非全屏态下，该按钮浮在红黄绿交通灯右侧（典型 x ≈ 82..110px），若仅避让 78px 交通灯，右侧「Work Hub」标题会直接撞上该按钮。
+ * 在 macOS 非全屏态下，该按钮浮在红黄绿交通灯右侧（典型 x ≈ 82..110px），若仅避让 78px 交通灯，右侧插件标题栏会直接撞上该按钮。
  */
 function findFloatingTopLeftMenuButtonRight(
   doc: RailDocumentLike,

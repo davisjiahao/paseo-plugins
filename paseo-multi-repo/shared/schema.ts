@@ -267,7 +267,7 @@ export type RepoRole = z.output<typeof RepoRoleSchema>;
  */
 export const RepoServiceMetaSchema = z.object({
   serviceCode: z.string().trim().min(1).max(128).optional(),
-  odinNs: z.string().trim().min(1).max(256).optional(),
+  serviceNamespace: z.string().trim().min(1).max(256).optional(),
   owner: z.string().trim().min(1).max(128).optional(),
   domain: z.string().trim().min(1).max(128).optional(),
   ownedResources: z.array(z.string().trim().min(1).max(256)).max(20).optional(),
@@ -283,7 +283,7 @@ export type RepoServiceMeta = z.output<typeof RepoServiceMetaSchema>;
 export const ReleaseOrderSchema = z.array(z.string().trim().min(1).max(128)).max(50);
 
 /**
- * 返工原分支清单条目（与 melos-hub 的 MultiRepoClaimReworkRepo 契约对齐）。
+ * 返工原分支清单条目（与外部工单插件的多仓返工契约对齐）。
  * featureBranch 复用 SafeBranchNameSchema，严格拦截以 `-` 开头、`..`、空白或控制字符等危险分支名。
  */
 export const PlanningSeedReworkRepoSchema = z.object({
@@ -297,7 +297,7 @@ export const PlanningSeedReworkRepoSchema = z.object({
 export type PlanningSeedReworkRepo = z.output<typeof PlanningSeedReworkRepoSchema>;
 
 /**
- * W3：为 melos-hub 多仓吃单预留的初始种子上下文（项目底仓、PRD 摘要、业务域、返工原分支清单）。
+ * W3：为外部工单插件多仓接单预留的初始种子上下文（项目底仓、PRD 摘要、业务域、返工原分支清单）。
  */
 export const PlanningSeedContextSchema = z.object({
   projectResources: z.array(z.string().trim().min(1).max(256)).max(50).optional(),
@@ -337,9 +337,9 @@ export const RequirementContextSchema = z.object({ // 结构化需求上下文�
   requirementText: z.string().max(20_000), // 脱敏后的原始需求文本（上限 20000）
   requirementSummary: z.string().max(4000), // 脱敏后的需求摘要（上限 4000）
   externalRefs: z.array(ExternalRefSchema).max(50).default([]), // 外部引用列表（显式上限 50）
-  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID
-  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号（如 INS-123）
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  externalIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联外部工单 ID
+  externalIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联外部工单号（如 PROJ-123）
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联外部项目别名
   releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
   planSource: PlanSourceSchema.optional(), // 规划来源（历史快照缺省保持向后兼容）
@@ -989,14 +989,14 @@ export const MultiRepoMetaSchema = z.object({
   pendingPlan: PendingPlanSchema.optional(), // 改动原因：新增可选待确认提案快照（MRA-002 T1）；业务背景：保存 multi_repo_submit_plan 提交的仓库提案并跨页面刷新恢复；影响范围：MultiRepoMetaSchema
   batchProgress: BatchProgressSchema.optional(), // 改动原因：新增可选后台建仓实时进度（MRA-002 T1）；业务背景：支撑切走重进展示进度及服务端重启滞留恢复为 failed；影响范围：MultiRepoMetaSchema
   devLeadSession: DevLeadSessionStateSchema.optional(), // 改动原因：新增可选开发 Lead 会话状态（MRA-002 T1）；业务背景：记录建仓完成后自动启动或待重试的 Lead 会话状态；影响范围：MultiRepoMetaSchema
-  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID（供 melos-hub 透传）
-  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号（如 INS-123）
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
-  melosDevMode: z.enum(["human", "ai"]).optional(), // Task-First Wave 1：关联 Melos 工单 dev_mode（缺省 "human"）
+  externalIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联外部工单 ID（供外部工单插件透传）
+  externalIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联外部工单号（如 PROJ-123）
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联外部项目别名
+  externalDevMode: z.enum(["human", "ai"]).optional(), // Task-First Wave 1：关联外部工单 dev_mode（缺省 "human"）
   deliveryStrategy: z.enum(["local_cr_then_cloud_qa", "local_only"]).optional(), // Task-First Wave 1：开工确认卡收敛的交付策略
   releaseOrder: ReleaseOrderSchema.optional(), // W3：按上下游拓扑建议的发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
-  seedContext: PlanningSeedContextSchema.optional(), // W3：规划种子上下文（供 melos-hub 多仓吃单透传）
+  seedContext: PlanningSeedContextSchema.optional(), // W3：规划种子上下文（供外部工单插件多仓接单透传）
   assistantOrigin: AssistantRouteOriginSchema.optional(), // 常驻个人助理受限入口建区真实来源与任务幂等归属（旧数据缺省为 undefined）
   projectState: AssistantProjectStateSchema.optional(), // V2：研发工作区权威项目状态（负责人/阶段/成员路径分支基线/依赖/执行者/阻塞/待决策/分仓验证/逐仓规范索引；旧数据缺省为 undefined）
   assistantEvents: AssistantEventOutboxSchema.optional(), // V2：关键事件持久化幂等回传 Outbox 与投递对账账本（旧数据缺省为 undefined）
@@ -1234,9 +1234,9 @@ export const CreateWorkspaceInputSchema = z.object({
   repos: z.array(CreateRepoSpecSchema).min(1, "至少选择一个 Git 仓库"),
   initialAgent: InitialAgentConfigSchema.optional(),
   partialTolerance: z.boolean().optional(), // 可选单仓局部容错开关：>=2 仓单仓失败时仅回滚失败仓并落盘 pendingMembers
-  melosIssueId: z.string().trim().min(1).max(128).optional(),
-  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(),
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(),
+  externalIssueId: z.string().trim().min(1).max(128).optional(),
+  externalIssueIdentifier: z.string().trim().min(1).max(64).optional(),
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(),
   releaseOrder: ReleaseOrderSchema.optional(),
   mapSnapshotId: z.string().trim().min(1).max(128).optional(),
   seedContext: PlanningSeedContextSchema.optional(),
@@ -1836,9 +1836,9 @@ export const WorkspacePlanSchema = z.object({ // 完整工作区规划方案 DTO
   repos: z.array(WorkspacePlanRepoSchema).max(50), // 候选/选中仓库列表（显式上限 50）
   globalBlockingIssues: z.array(PlanBlockingIssueSchema).default([]), // 全局级阻断列表
   warnings: z.array(z.string()).default([]), // 非阻断告警提示列表
-  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID
-  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  externalIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联外部工单 ID
+  externalIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联外部工单号
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联外部项目别名
   releaseOrder: ReleaseOrderSchema.optional(), // W3：建议发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
   planSource: PlanSourceSchema.optional(), // 规划来源（历史方案缺省保持向后兼容）
@@ -2355,12 +2355,12 @@ export const StartAiSessionPlanningInputSchema = z.object({ // 秒建空多仓�
   title: z.string().trim().min(1).max(120).optional(), // 可选工作区展示标题（缺省由服务端从需求派生）
   slug: SafeSlugSchema.optional(), // 可选工作区目录 slug（缺省由服务端安全生成）
   plannerProfileIdOverride: z.string().trim().min(1).max(128).optional(), // 可选按次覆写只读规划 Profile ID
-  melosIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 工单 ID（供 melos-hub 透传）
-  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联 Melos 工单号
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联 Melos 项目别名
+  externalIssueId: z.string().trim().min(1).max(128).optional(), // W3：关联外部工单 ID（供外部工单插件透传）
+  externalIssueIdentifier: z.string().trim().min(1).max(64).optional(), // W3：关联外部工单号
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(), // W3：关联外部项目别名
   releaseOrder: ReleaseOrderSchema.optional(), // W3：可选初始建议发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：可选初始服务地图快照 ID
-  seedContext: PlanningSeedContextSchema.optional(), // W3：为 melos-hub 多仓吃单预留的种子上下文
+  seedContext: PlanningSeedContextSchema.optional(), // W3：为外部工单插件多仓接单预留的种子上下文
   assistantOrigin: z.never().optional(), // S4：普通规划公开契约严禁接收未核验 assistantOrigin，必须走专用来源核验入口 assistant_plan_workspace
 }); // 结束 StartAiSessionPlanningInputSchema
 export type StartAiSessionPlanningInput = z.output<typeof StartAiSessionPlanningInputSchema>; // 导出入参类型
@@ -2407,13 +2407,13 @@ export type KickoffDeliveryStrategy = z.output<typeof KickoffDeliveryStrategySch
 export const KickoffDevModeSchema = z.enum(["human", "ai"]);
 export type KickoffDevMode = z.output<typeof KickoffDevModeSchema>;
 
-export const RecommendMelosProjectInputSchema = z.object({
+export const RecommendExternalProjectInputSchema = z.object({
   repoAliases: z.array(z.string().trim().min(1).max(128)).max(50).optional(),
   repoPaths: z.array(z.string().trim().min(1).max(512)).max(50).optional(),
   title: z.string().trim().max(200).optional(),
   requirementSummary: z.string().trim().max(2000).optional(),
 });
-export type RecommendMelosProjectInput = z.output<typeof RecommendMelosProjectInputSchema>;
+export type RecommendExternalProjectInput = z.output<typeof RecommendExternalProjectInputSchema>;
 
 export const KickoffProjectOptionSchema = z.object({
   alias: z.string().min(1),
@@ -2422,7 +2422,7 @@ export const KickoffProjectOptionSchema = z.object({
 });
 export type KickoffProjectOption = z.output<typeof KickoffProjectOptionSchema>;
 
-export const RecommendMelosProjectResultSchema = z.object({
+export const RecommendExternalProjectResultSchema = z.object({
   recommendedProjectAlias: z.string().min(1).nullable(),
   recommendedProjectName: z.string().optional(),
   confidence: z.enum(["high", "medium", "low", "none"]),
@@ -2430,12 +2430,12 @@ export const RecommendMelosProjectResultSchema = z.object({
   matchedRepos: z.array(z.string()),
   availableProjects: z.array(KickoffProjectOptionSchema),
 });
-export type RecommendMelosProjectResult = z.output<typeof RecommendMelosProjectResultSchema>;
+export type RecommendExternalProjectResult = z.output<typeof RecommendExternalProjectResultSchema>;
 
-export const RecommendMelosProjectOutputSchema = RecommendMelosProjectResultSchema.extend({
+export const RecommendExternalProjectOutputSchema = RecommendExternalProjectResultSchema.extend({
   available: z.boolean(),
 });
-export type RecommendMelosProjectOutput = z.output<typeof RecommendMelosProjectOutputSchema>;
+export type RecommendExternalProjectOutput = z.output<typeof RecommendExternalProjectOutputSchema>;
 
 export const CreateParentForKickoffRepoSchema = z.object({
   alias: z.string().trim().min(1).max(128),
@@ -2444,8 +2444,8 @@ export const CreateParentForKickoffRepoSchema = z.object({
 });
 
 export const CreateParentForKickoffInputSchema = z.object({
-  projectAlias: z.string().trim().min(1, "Melos 项目别名不能为空").max(128),
-  title: z.string().trim().min(1, "Melos 工单标题不能为空").max(200),
+  projectAlias: z.string().trim().min(1, "外部项目别名不能为空").max(128),
+  title: z.string().trim().min(1, "外部工单标题不能为空").max(200),
   description: z.string().trim().max(10_000).optional(),
   workspaceId: z.string().trim().min(1).max(128),
   idempotencyKey: z.string().regex(/^[A-Za-z0-9:._-]{4,128}$/).optional(), // 防超时或本地写盘失败重试重复建单的确定性幂等键
@@ -2475,10 +2475,10 @@ export const ApproveAndCommitPlanInputSchema = z.object({ // 确认提案并触�
   repos: z.array(WorkspacePlanRepoSchema).max(50).optional(), // 可选用户在面板微调后的仓库提案清单（缺省沿用 pendingPlan.repos）
   manualOverrideConfirmed: z.boolean().optional(), // 纯外链告警下用户人工勾选确认继续建仓标志
   leadProfileIdOverride: z.string().trim().min(1).max(128).optional(), // 可选按次覆写开发 Lead Profile ID
-  createMelosIssue: z.boolean().optional(), // Task-First Wave 1：开工确认时是否同步创建单个 Melos 父单
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(), // Task-First Wave 1：创建 Melos 父单目标项目别名
-  melosIssueTitle: z.string().trim().min(1).max(200).optional(), // Task-First Wave 1：创建 Melos 父单标题
-  melosIssueDescription: z.string().trim().max(10_000).optional(), // Task-First Wave 1：创建 Melos 父单脱敏摘要
+  createExternalIssue: z.boolean().optional(), // Task-First Wave 1：开工确认时是否同步创建单个外部父单
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(), // Task-First Wave 1：创建外部父单目标项目别名
+  externalIssueTitle: z.string().trim().min(1).max(200).optional(), // Task-First Wave 1：创建外部父单标题
+  externalIssueDescription: z.string().trim().max(10_000).optional(), // Task-First Wave 1：创建外部父单脱敏摘要
   deliveryStrategy: KickoffDeliveryStrategySchema.optional(), // Task-First Wave 1：交付策略
   devAuthorized: z.boolean().optional(), // V2：显式开发授权标记（确认仓库不等于授权改码，缺省 false 不自动开工）
 }); // 结束 ApproveAndCommitPlanInputSchema
@@ -2793,9 +2793,9 @@ export const AssistantPlanWorkspaceInputSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   slug: SafeSlugSchema.optional(),
   plannerProfileIdOverride: z.string().trim().min(1).max(128).optional(),
-  melosIssueId: z.string().trim().min(1).max(128).optional(),
-  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(),
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(),
+  externalIssueId: z.string().trim().min(1).max(128).optional(),
+  externalIssueIdentifier: z.string().trim().min(1).max(64).optional(),
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(),
   releaseOrder: ReleaseOrderSchema.optional(),
   mapSnapshotId: z.string().trim().min(1).max(128).optional(),
   seedContext: PlanningSeedContextSchema.optional(),
@@ -2852,7 +2852,7 @@ export const AssistantWorkspaceSnapshotSchema = z.object({
   projectState: AssistantProjectStateSchema.optional(),
   eventSummary: AssistantEventSummarySchema.optional(),
   navigation: AssistantRouteNavigationSchema,
-  melos: z
+  external: z
     .object({
       issueId: z.string().min(1).optional(),
       issueIdentifier: z.string().min(1).optional(),
@@ -3078,9 +3078,9 @@ export const AssistantRouteTaskInputSchema = z.object({
   baseBranch: SafeBranchNameSchema.optional(),
   branch: SafeBranchNameSchema.optional(),
   plannerProfileIdOverride: z.string().trim().min(1).max(128).optional(),
-  melosIssueId: z.string().trim().min(1).max(128).optional(),
-  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(),
-  melosProjectAlias: z.string().trim().min(1).max(128).optional(),
+  externalIssueId: z.string().trim().min(1).max(128).optional(),
+  externalIssueIdentifier: z.string().trim().min(1).max(64).optional(),
+  externalProjectAlias: z.string().trim().min(1).max(128).optional(),
   releaseOrder: ReleaseOrderSchema.optional(),
   mapSnapshotId: z.string().trim().min(1).max(128).optional(),
   seedContext: PlanningSeedContextSchema.optional(),

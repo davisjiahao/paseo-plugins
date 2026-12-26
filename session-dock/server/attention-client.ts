@@ -8,17 +8,18 @@ import { redactSecrets } from "./redact";
 
 /**
  * Contract-3：`attention-bridge` 跨插件原子文件信箱生产端与宿主桌面通知运行时窄化兼容层。
- * 遵循与 `claim-bridge` / `melos-kickoff-bridge` 一致的安全护栏：
- * - 环境变量 `DCHAT_BRIDGE_ATTENTION_BRIDGE_DIR` 覆盖根目录（默认 `~/.paseo/plugin-data/dchat-bridge/attention-bridge`），
+ * 遵循与 `claim-bridge` / 通用 kickoff 信箱一致的安全护栏：
+ * - 环境变量 `PASEO_ATTENTION_BRIDGE_DIR` 覆盖根目录（默认 `~/.paseo/plugin-data/attention-bridge`），
  *   事件写入 `<rootDir>/events/evt-<eventId>.json`；
  * - 目录校验 `lstat` 拒符号链接并收口 `0o700`；
  * - 文件原子写入 `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` `0o600` tmp -> `rename`，上限 32KB；
  * - 写前统一脱敏私钥 / Bearer / `awt_*` / 家目录路径；
  * - 全链路 fail-open，绝不抛错打断 15s 监工轮询与 Auto-Steer。
  */
-export const ATTENTION_BRIDGE_ENV_VAR = "DCHAT_BRIDGE_ATTENTION_BRIDGE_DIR" as const;
+export const ATTENTION_BRIDGE_ENV_VAR = "PASEO_ATTENTION_BRIDGE_DIR" as const;
 export const ATTENTION_BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const ATTENTION_BRIDGE_CALLER_PLUGIN = "session-dock" as const;
+export const ATTENTION_CALLER_PLUGIN_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const ATTENTION_EVENT_ID_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
 export const ATTENTION_MAX_EVENT_BYTES = 32_768;
 
@@ -35,7 +36,12 @@ const VALID_PRIORITIES = new Set<string>(["P0", "P1", "P2"]);
 
 export type AttentionPriority = "P0" | "P1" | "P2";
 
-export type AttentionBridgeCallerPlugin = "session-dock" | "paseo-multi-repo" | "melos-hub";
+export type AttentionBridgeCallerPlugin = string;
+
+/** 校验 `callerPlugin` 是否为合法公开插件标识（匹配 `contracts/attention-event-v1.ts` 契约）。 */
+export function isValidAttentionBridgeCallerPlugin(raw: string): boolean {
+  return typeof raw === "string" && ATTENTION_CALLER_PLUGIN_REGEX.test(raw);
+}
 
 export type DesktopNotifyStatus =
   | "sent"
@@ -99,6 +105,7 @@ export type EmitAttentionEventResult =
 
 export interface AttentionClientOptions {
   bridgeDir?: string;
+  callerPlugin?: string;
   now?: () => number;
   logger?: Pick<Console, "warn">;
   maxEventBytes?: number;
@@ -183,20 +190,20 @@ function truncateUtf8(input: string, maxBytes: number): string {
 }
 
 /**
- * 解析 `attention-bridge` 信箱根目录：优先取显式参数或环境变量 `DCHAT_BRIDGE_ATTENTION_BRIDGE_DIR`，
- * 缺省落到 `~/.paseo/plugin-data/dchat-bridge/attention-bridge`（严格对齐 Contract-3 `{events,processed}` 结构）。
+ * 解析 `attention-bridge` 信箱根目录：优先取显式参数或环境变量 `PASEO_ATTENTION_BRIDGE_DIR`，
+ * 缺省跟随当前宿主的 PASEO_HOME，未配置时使用 ~/.paseo。
  */
 export function resolveAttentionBridgeDir(explicitDir?: string): string {
   const raw = explicitDir ?? process.env[ATTENTION_BRIDGE_ENV_VAR];
   const trimmed = raw?.trim();
-  if (trimmed) {
-    const resolved = path.resolve(expandHomeDir(trimmed));
-    if (resolved.includes("\0")) {
-      throw new Error("attention-bridge 目录包含非法空字节");
-    }
-    return resolved;
+  const home = process.env.PASEO_HOME?.trim() || "~/.paseo";
+  const resolved = trimmed
+    ? path.resolve(expandHomeDir(trimmed))
+    : path.resolve(expandHomeDir(home), "plugin-data", "attention-bridge");
+  if (resolved.includes("\0")) {
+    throw new Error("attention-bridge 目录包含非法空字节");
   }
-  return path.join(os.homedir(), ".paseo", "plugin-data", "dchat-bridge", "attention-bridge");
+  return resolved;
 }
 
 /**
@@ -275,14 +282,14 @@ function sanitizeActions(actions: readonly AttentionActionButton[] | undefined):
     const safePayload: Record<string, string | number | boolean> = {};
     for (const [k, v] of Object.entries(action.payload)) {
       if (typeof v === "string") {
-        safePayload[k] = sanitizeAttentionText(v, 500);
-      } else if (typeof v === "number" || typeof v === "boolean") {
+        safePayload[k] = sanitizeAttentionText(v, 256);
+      } else if ((typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean") {
         safePayload[k] = v;
       }
     }
     return {
-      id: sanitizeAttentionText(action.id, 64),
-      label: sanitizeAttentionText(action.label, 80),
+      id: action.id.trim(),
+      label: sanitizeAttentionText(action.label, 48),
       ...(action.style ? { style: action.style } : {}),
       actionType: action.actionType,
       payload: safePayload,
@@ -296,50 +303,75 @@ function asPlainRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function extractIssueFieldFromMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  field: "issueIdentifier" | "issueId",
+  maxChars: number,
+): string | undefined {
+  if (!metadata) return undefined;
+  const suffixCap = field === "issueIdentifier" ? "IssueIdentifier" : "IssueId";
+  const multiRepo = asPlainRecord(metadata.multiRepo);
+  const dotSuffixRe = new RegExp(`^[a-zA-Z0-9_-]+\\.${field}$`);
+  const camelSuffixRe = new RegExp(`^[a-zA-Z0-9_-]+${suffixCap}$`);
+
+  const readFirstNonEmpty = (values: readonly unknown[]): string | undefined => {
+    for (const candidate of values) {
+      if (typeof candidate === "string") {
+        const cleaned = sanitizeAttentionText(candidate, maxChars);
+        if (cleaned) return cleaned;
+      }
+    }
+    return undefined;
+  };
+
+  // 优先读取通用标准键（含 contracts/labels.ts 中的 paseo.external* 键位）
+  const explicitTop = readFirstNonEmpty([
+    metadata[`external.${field}`],
+    metadata[`paseo.external${suffixCap}`],
+    metadata[`external${suffixCap}`],
+    metadata[field],
+  ]);
+  if (explicitTop) return explicitTop;
+
+  if (multiRepo) {
+    const explicitNested = readFirstNonEmpty([
+      multiRepo[`external.${field}`],
+      multiRepo[`paseo.external${suffixCap}`],
+      multiRepo[`external${suffixCap}`],
+      multiRepo[field],
+    ]);
+    if (explicitNested) return explicitNested;
+  }
+
+  // 回退动态扫描任意 `<prefix>.issueIdentifier` / `<prefix>IssueIdentifier`（及 `issueId`）以兼容外部任务源元数据
+  const scanDynamic = (record: Record<string, unknown>): string | undefined => {
+    const keys = Object.keys(record)
+      .filter((key) => dotSuffixRe.test(key) || camelSuffixRe.test(key))
+      .sort();
+    return readFirstNonEmpty(keys.map((key) => record[key]));
+  };
+
+  const dynamicTop = scanDynamic(metadata);
+  if (dynamicTop) return dynamicTop;
+  return multiRepo ? scanDynamic(multiRepo) : undefined;
+}
+
 /**
- * 从会话 `metadata` 安全提取可选 `issueIdentifier`（兼容 `metadata["melos.issueIdentifier"]` 等键位）。
+ * 从会话 `metadata` 安全提取可选 `issueIdentifier`（优先通用 `external.issueIdentifier` / `externalIssueIdentifier` / `issueIdentifier`，并动态兼容 `<prefix>.issueIdentifier` 与嵌套 `multiRepo`）。
  */
 export function extractIssueIdentifierFromMetadata(
   metadata?: Readonly<Record<string, unknown>> | null,
 ): string | undefined {
-  if (!metadata) return undefined;
-  const multiRepo = asPlainRecord(metadata.multiRepo);
-  const candidates: unknown[] = [
-    metadata["melos.issueIdentifier"],
-    metadata.melosIssueIdentifier,
-    multiRepo?.melosIssueIdentifier,
-    metadata.issueIdentifier,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string") {
-      const cleaned = sanitizeAttentionText(candidate, 64);
-      if (cleaned) return cleaned;
-    }
-  }
-  return undefined;
+  return extractIssueFieldFromMetadata(metadata, "issueIdentifier", 64);
 }
 
 /**
- * 从会话 `metadata` 安全提取可选 `issueId`（兼容 `metadata["melos.issueId"]` 等键位）。
+ * 从会话 `metadata` 安全提取可选 `issueId`（优先通用 `external.issueId` / `externalIssueId` / `issueId`，并动态兼容 `<prefix>.issueId` 与嵌套 `multiRepo`）。
  */
 export function extractIssueIdFromMetadata(
   metadata?: Readonly<Record<string, unknown>> | null,
 ): string | undefined {
-  if (!metadata) return undefined;
-  const multiRepo = asPlainRecord(metadata.multiRepo);
-  const candidates: unknown[] = [
-    metadata["melos.issueId"],
-    metadata.melosIssueId,
-    multiRepo?.melosIssueId,
-    metadata.issueId,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string") {
-      const cleaned = sanitizeAttentionText(candidate, 128);
-      if (cleaned) return cleaned;
-    }
-  }
-  return undefined;
+  return extractIssueFieldFromMetadata(metadata, "issueId", 128);
 }
 
 /**
@@ -459,6 +491,11 @@ export async function emitAttentionEvent(
     return { ok: false, reason: "invalid_event_id" };
   }
 
+  const callerPlugin = options.callerPlugin ?? ATTENTION_BRIDGE_CALLER_PLUGIN;
+  if (!isValidAttentionBridgeCallerPlugin(callerPlugin)) {
+    return { ok: false, reason: "invalid_caller_plugin" };
+  }
+
   let rootDir: string;
   let eventsDir: string;
   try {
@@ -506,10 +543,11 @@ export async function emitAttentionEvent(
     }
   }
 
-  const safeTitle = sanitizeAttentionText(input.title, 200);
-  const safeSummary = sanitizeAttentionText(input.summary, 2000);
+  // 与提醒信箱 v1 的接收上限保持一致，避免写盘成功后整条通知被拒收。
+  const safeTitle = sanitizeAttentionText(input.title, 160);
+  const safeSummary = sanitizeAttentionText(input.summary, 1000);
   const safeKind = sanitizeAttentionText(input.kind, 64);
-  const safeDedupKey = sanitizeAttentionText(input.dedupKey, 256);
+  const safeDedupKey = sanitizeAttentionText(input.dedupKey, 160);
   if (!safeTitle || !safeKind || !safeDedupKey) {
     return { ok: false, reason: "missing_required_fields" };
   }
@@ -518,14 +556,18 @@ export async function emitAttentionEvent(
   const workspaceId = sanitizeOptionalId(input.workspaceId);
   const issueId = sanitizeOptionalId(input.issueId);
   const issueIdentifier = sanitizeOptionalId(input.issueIdentifier, 64);
-  const resolveDedupKey = sanitizeOptionalId(input.resolveDedupKey, 256);
+  const resolveDedupKey = sanitizeOptionalId(input.resolveDedupKey, 160);
+  if (input.actions && input.actions.length > 6) return { ok: false, reason: "invalid_actions" };
   const actions = sanitizeActions(input.actions);
+  if (actions?.some(({ id, label }) => !/^[A-Za-z0-9_-]{1,48}$/.test(id) || !label)) {
+    return { ok: false, reason: "invalid_actions" };
+  }
 
   const event: AttentionBridgeEvent = {
     version: ATTENTION_BRIDGE_PROTOCOL_VERSION,
     eventId,
     createdAt: input.createdAt ?? new Date(nowMs).toISOString(),
-    callerPlugin: ATTENTION_BRIDGE_CALLER_PLUGIN,
+    callerPlugin,
     priority: input.priority,
     kind: safeKind,
     title: safeTitle,
@@ -535,7 +577,8 @@ export async function emitAttentionEvent(
     ...(issueId ? { issueId } : {}),
     ...(issueIdentifier ? { issueIdentifier } : {}),
     ...(input.desktopStatus ? { desktopStatus: input.desktopStatus } : {}),
-    ...(typeof input.escalateAfterSeconds === "number" && Number.isFinite(input.escalateAfterSeconds)
+    ...(typeof input.escalateAfterSeconds === "number" && Number.isInteger(input.escalateAfterSeconds)
+      && input.escalateAfterSeconds >= 0 && input.escalateAfterSeconds <= 86_400
       ? { escalateAfterSeconds: input.escalateAfterSeconds }
       : {}),
     dedupKey: safeDedupKey,

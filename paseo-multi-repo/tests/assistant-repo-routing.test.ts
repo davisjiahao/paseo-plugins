@@ -649,18 +649,19 @@ describe("个人助理多仓路由：垂直切片（契约 / 选仓规划 / 幂�
     );
     assert.equal(crossSessionQuery.found, false, "跨助理会话按 workspaceId 越权查询必须拒绝");
 
-    // 5. 同 taskKey 但传入冲突 melosIssueId -> fail-closed 拒合并
-    const rWithMelos = await assistantPlanWorkspace(
+    // 5. 同 taskKey 但传入冲突 externalIssueId -> fail-closed 拒合并
+    const rWithExternal = await assistantPlanWorkspace(
       host.paseo,
       settings,
       {
         requirementText: "带工单号任务",
-        melosIssueId: "issue-uuid-1",
-        origin: { ...originA, taskKey: "task:melos-conflict" },
+        externalIssueId: "issue-uuid-1",
+        origin: { ...originA, taskKey: "task:external-conflict" },
       },
       { planningRegistry, routeRegistry, index, createdVia: "daemon-rpc" },
     );
-    assert.equal(rWithMelos.status, "created");
+    assert.equal(rWithExternal.status, "created");
+    assert.equal(rWithExternal.external?.issueId, "issue-uuid-1");
     await assert.rejects(
       () =>
         assistantPlanWorkspace(
@@ -668,8 +669,8 @@ describe("个人助理多仓路由：垂直切片（契约 / 选仓规划 / 幂�
           settings,
           {
             requirementText: "带冲突工单号重试",
-            melosIssueId: "issue-uuid-2",
-            origin: { ...originA, taskKey: "task:melos-conflict" },
+            externalIssueId: "issue-uuid-2",
+            origin: { ...originA, taskKey: "task:external-conflict" },
           },
           { planningRegistry, routeRegistry, index, createdVia: "daemon-rpc" },
         ),

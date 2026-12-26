@@ -7,7 +7,10 @@ import {
   externalTaskOpenTargetSchema,
   type ExternalTaskOpenTarget,
 } from "../shared/external-task-feed-contract";
-import { EXTERNAL_TASK_FEED_HOME_ENV } from "./external-task-feed-reader";
+import {
+  EXTERNAL_TASK_FEED_DIR_ENV,
+  EXTERNAL_TASK_FEED_HOME_ENV,
+} from "./external-task-feed-reader";
 import { expandHomeDir } from "./git-exec";
 import { redactSecrets } from "./handoff-bridge";
 import { sanitizeSecrets } from "./secret-sanitizer";
@@ -75,14 +78,16 @@ function sanitizeWriterError(err: unknown): string {
 }
 
 /**
- * 解析目标插件的原子信箱目录：
- * `${PASEO_HOME:-~/.paseo}/plugin-data/external-task-feed/open-requests/<pluginId>/`
+ * 解析目标插件的原子信箱目录（与读取端一致）：
+ * 显式 `feedDir` → `PASEO_EXTERNAL_TASK_FEED_DIR` → 显式 `paseoHome` →
+ * `PASEO_EXTERNAL_TASK_FEED_HOME` → `PASEO_HOME` → `~/.paseo`。
  */
 export function resolveExternalTaskOpenRequestPaths(
   pluginId: string,
   options: Pick<WriteExternalTaskOpenRequestOptions, "paseoHome" | "feedDir"> = {},
 ): ResolvedOpenRequestPaths {
-  const explicitFeedDir = options.feedDir?.trim();
+  const explicitFeedDir =
+    options.feedDir?.trim() || process.env[EXTERNAL_TASK_FEED_DIR_ENV]?.trim();
   if (explicitFeedDir) {
     const feedDir = path.resolve(expandHomeDir(explicitFeedDir));
     const parentDir = path.dirname(feedDir);

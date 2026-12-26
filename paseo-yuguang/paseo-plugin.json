@@ -1,0 +1,9 @@
+{
+  "id": "paseo-yuguang",
+  "name": "Yuguang Personal Assistant",
+  "description": "余光统一个人助理只读核心插件：统一身份与作用域解析、可替换引擎、版本化来源适配、单一事项投影与跨入口一致的只读摘要服务。",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

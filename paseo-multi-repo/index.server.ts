@@ -11,10 +11,10 @@ import {
   createWorkspaceRpc,
   detachRepoRpc,
   dropPendingMemberRpc,
+  getAssistantSummaryRpc, // 余光（paseo-yuguang）v1.1 个人助理只读摘要 RPC（fail-open）
   getExternalTaskFeedRpc,
+  getExternalWatchBindingsRpc,
   getFileDiffRpc,
-  getDchatTwinSidebarSummaryRpc, // Work Hub D-Chat 数字分身侧栏摘要只读 RPC（fail-open）
-  getMelosWatchBindingsRpc,
   getRepoChangesRpc,
   getRepoPrFeedbackRpc,
   getWorkspaceSummaryRpc,
@@ -51,7 +51,7 @@ import {
   abandonEmptyWorkspaceRpc, // MRA-002：放弃未建仓空多仓工作区 RPC
   unlockPlanningSessionRpc, // 跳过拉仓并原子解锁当前规划会话 RPC
   retryPlanningSessionRpc, // MRA-002：重试失败的规划或开发 Lead 会话 RPC
-  recommendMelosProjectRpc, // Task-First Wave 1：开工确认卡推荐 Melos 项目只读 RPC
+  recommendExternalProjectRpc, // Task-First Wave 1：开工确认卡推荐外部项目只读 RPC
   watchPlanningProgressSubscription, // MRA-002：规划态与建仓进度实时订阅
 } from "./shared/rpc";
 import {
@@ -120,16 +120,16 @@ import {
   isV2ManagedAssistantWorkspace,
 } from "./server/assistant-events";
 import { deliverAndPersistAssistantEvent } from "./server/ai-session-planning";
+import { AssistantSummaryClient } from "./server/assistant-summary-client";
 import { ClaimBridgeError, startClaimBridge } from "./server/claim-bridge";
-import { readDchatTwinSidebarSummary } from "./server/dchat-twin-summary-reader";
 import {
   EMPTY_EXTERNAL_TASK_FEED_SNAPSHOT,
   ExternalTaskFeedReader,
   type ExternalTaskFeedSnapshot,
 } from "./server/external-task-feed-reader";
 import { writeExternalTaskOpenRequest } from "./server/external-task-open-request-writer";
-import { loadMelosWatchBindings } from "./server/melos-watch-state";
-import { recommendMelosProject } from "./server/melos-kickoff-client";
+import { loadExternalWatchBindings } from "./server/external-watch-state";
+import { recommendExternalProject } from "./server/external-kickoff-client";
 import { executeBatchCommit, executeGitAction } from "./server/git-actions"; // 改动原因：引入 Phase 2 单仓写操作与跨仓批量提交处理器；业务背景：接入服务端 RPC 路由；影响范围：index.server.ts
 import { getFileDiff, getRepoChanges, getWorkspaceSummary } from "./server/git-engine";
 import { resolveGitProjects } from "./server/git-exec"; // 复用 git-exec 轻探测与 30s TTL 缓存实现
@@ -189,6 +189,8 @@ export default function contribute(server: PluginServerContext) {
   externalTaskFeedReader.start();
   const botsRpcClient = new BotsRpcClient();
   botsRpcClient.warmup(); // 启动阶段非阻塞预热本地 Daemon 长连接，避免侧栏 Bot `+` 首击冷启动
+  const assistantSummaryClient = new AssistantSummaryClient();
+  assistantSummaryClient.warmup(); // 启动阶段非阻塞预热本机余光（paseo-yuguang）只读摘要 RPC 连接
   const multiRepoIndex: MultiRepoIndex = defaultMultiRepoIndex;
   let cachedSettings: MultiRepoSettings = DEFAULT_MULTI_REPO_SETTINGS;
 
@@ -755,21 +757,26 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  // Work Hub D-Chat 数字分身跨插件摘要只读 RPC（彻底 fail-open，绝不抛错阻塞侧栏）
-  handleRpc(getDchatTwinSidebarSummaryRpc, async () => {
+  // 余光（paseo-yuguang）v1.1 个人助理只读摘要 RPC（彻底 fail-open，严禁异常态伪造 0 待办）
+  handleRpc(getAssistantSummaryRpc, async (input) => {
     try {
-      return readDchatTwinSidebarSummary();
-    } catch {
-      return null;
+      return await assistantSummaryClient.getSummary(input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "读取个人助理摘要失败");
+      return {
+        installState: "unavailable" as const,
+        summary: null,
+        reason: redactSecrets(msg).slice(0, 240) || "读取个人助理摘要失败",
+      };
     }
   });
 
-  // Task-First Wave 1：开工确认卡自动推荐 Melos 项目（fail-open，异常时返回 available=false 不阻断开工）
-  handleRpc(recommendMelosProjectRpc, async (input) => {
+  // Task-First Wave 1：开工确认卡自动推荐外部项目（fail-open，异常时返回 available=false 不阻断开工）
+  handleRpc(recommendExternalProjectRpc, async (input) => {
     try {
-      return await recommendMelosProject(input);
+      return await recommendExternalProject(input);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? "推荐 Melos 项目失败");
+      const msg = err instanceof Error ? err.message : String(err ?? "推荐外部项目失败");
       return {
         available: false,
         recommendedProjectAlias: null,
@@ -872,10 +879,10 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  // 只读投影 smartspace-bridge/melos-watch-state.json（fail-open，仅返回安全单号映射）
-  handleRpc(getMelosWatchBindingsRpc, async () => {
+  // 只读投影 external-task-watch/*.json（fail-open，仅返回安全单号映射）
+  handleRpc(getExternalWatchBindingsRpc, async () => {
     try {
-      return await loadMelosWatchBindings();
+      return await loadExternalWatchBindings();
     } catch {
       return { byWorkspaceId: {}, byAgentId: {} };
     }
@@ -1199,6 +1206,7 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     externalTaskFeedReader.stop();
+    assistantSummaryClient.dispose();
     botsRpcClient.dispose();
     claimBridge.stop();
     assistantRouteRegistry.disposeAll();

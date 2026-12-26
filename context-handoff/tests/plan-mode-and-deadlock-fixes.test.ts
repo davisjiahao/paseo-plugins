@@ -1086,7 +1086,7 @@ describe("plan 模式白名单、死锁 A/B 熔断与 planning-readonly 联动�
         assert.ok(prompt.includes("multi_repo_submit_plan"), `mode=${mode}, inPlace=${inPlace} 应指引调用 multi_repo_submit_plan`);
         assert.ok(prompt.includes("未确认建仓前请勿直接修改目标业务仓源码"), "应禁止未确认建仓前改业务仓源码");
         assert.ok(
-          prompt.includes("查日志、执行诊断命令、调用外部 MCP/浏览器、提报或跟进 RDS/运维/Melos 工单等非修改业务源码的操作在用户授权下均可正常执行"),
+          prompt.includes("查日志、执行诊断命令、调用外部 MCP/浏览器、提报或跟进 RDS/运维/外部工单等非修改业务源码的操作在用户授权下均可正常执行"),
           "应允许非改源码的日志/诊断/MCP/浏览器/提单操作",
         );
         assert.equal(prompt.includes("严禁修改任何代码文件"), false, "不得再包含一刀切旧禁令");
@@ -1141,7 +1141,7 @@ describe("plan 模式白名单、死锁 A/B 熔断与 planning-readonly 联动�
       assert.ok(hNew.sent[0]!.text.includes("## AI 建区规划会话边界"));
       assert.ok(hNew.sent[0]!.text.includes("multi_repo_submit_plan"));
       assert.ok(hNew.sent[0]!.text.includes("未确认建仓前请勿直接修改目标业务仓源码"));
-      assert.ok(hNew.sent[0]!.text.includes("提报或跟进 RDS/运维/Melos 工单"));
+      assert.ok(hNew.sent[0]!.text.includes("提报或跟进 RDS/运维/外部工单"));
 
       // 4d) 端到端 in-place (antigravity plan -> better-paseo-antigravity plan): 保留 plan 模式且 resumePrompt 含新规划边界
       const hInPlace = makeHarness("plan-inplace-1", {
@@ -1177,7 +1177,7 @@ describe("plan 模式白名单、死锁 A/B 熔断与 planning-readonly 联动�
       assert.ok(inPlaceState.pendingInPlaceSwitch?.resumePrompt.includes("## AI 建区规划会话边界"));
       assert.ok(inPlaceState.pendingInPlaceSwitch?.resumePrompt.includes("multi_repo_submit_plan"));
       assert.ok(inPlaceState.pendingInPlaceSwitch?.resumePrompt.includes("未确认建仓前请勿直接修改目标业务仓源码"));
-      assert.ok(inPlaceState.pendingInPlaceSwitch?.resumePrompt.includes("提报或跟进 RDS/运维/Melos 工单"));
+      assert.ok(inPlaceState.pendingInPlaceSwitch?.resumePrompt.includes("提报或跟进 RDS/运维/外部工单"));
     } finally {
       scheduler.dispose();
     }

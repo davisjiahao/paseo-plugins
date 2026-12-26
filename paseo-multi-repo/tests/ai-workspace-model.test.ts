@@ -139,58 +139,58 @@ test("1. AI 设置草稿校验：合法与空配置放行，含凭据/非法 git
   }
 });
 
-test("2. 提案就绪确认卡：勾选透传原 role/baseBranch/branchMode、Melos 开关、多仓 approve 与 0 仓 unlock", () => {
+test("2. 提案就绪确认卡：勾选透传原 role/baseBranch/branchMode、外部工单开关、多仓 approve 与 0 仓 unlock", () => {
   const meta = makeBaseMeta();
   const initialDraft = syncDraftReposWithPlanVersion(null, meta.pendingPlan);
   assert.ok(initialDraft);
   assert.equal(initialDraft.repos.length, 2);
 
-  // 多仓确认 + 开启 Melos：透传原 role / baseBranch / branchMode
+  // 多仓确认 + 开启外部工单：透传原 role / baseBranch / branchMode
   const multiDecision = buildPlanningConfirmSubmitDecision({
     workspaceId: "ws-1",
     meta,
     draftRepos: initialDraft.repos,
     manualOverrideConfirmed: false,
-    createMelosIssue: true,
-    melosProjectAlias: "mcp-rd",
-    melosIssueTitle: "电销报价支持渠道折扣",
+    createExternalIssue: true,
+    externalProjectAlias: "mcp-rd",
+    externalIssueTitle: "电销报价支持渠道折扣",
   });
   assert.equal(multiDecision.mode, "approve_and_commit");
   if (multiDecision.mode === "approve_and_commit") {
     assert.equal(multiDecision.payload.workspaceId, "ws-1");
     assert.equal(multiDecision.payload.expectedPlanVersion, 1);
-    assert.equal(multiDecision.payload.createMelosIssue, true);
-    assert.equal(multiDecision.payload.melosProjectAlias, "mcp-rd");
+    assert.equal(multiDecision.payload.createExternalIssue, true);
+    assert.equal(multiDecision.payload.externalProjectAlias, "mcp-rd");
     assert.equal(multiDecision.payload.repos?.[0]?.role, "write");
     assert.equal(multiDecision.payload.repos?.[1]?.role, "downstream-verify");
     assert.equal(multiDecision.payload.repos?.[1]?.baseBranch, "release/1.0");
     assert.equal(multiDecision.payload.repos?.[1]?.branchMode, "checkout-branch");
   }
 
-  // 已绑定 Melos 工单时，不再重复创建 Melos 父单
+  // 已绑定外部工单时，不再重复创建外部父单
   const boundDecision = buildPlanningConfirmSubmitDecision({
     workspaceId: "ws-1",
-    meta: makeBaseMeta({ melosIssueIdentifier: "INS-888" }),
+    meta: makeBaseMeta({ externalIssueIdentifier: "INS-888" }),
     draftRepos: initialDraft.repos,
     manualOverrideConfirmed: false,
-    createMelosIssue: true,
-    melosProjectAlias: "mcp-rd",
-    melosIssueTitle: "已绑单需求",
+    createExternalIssue: true,
+    externalProjectAlias: "mcp-rd",
+    externalIssueTitle: "已绑单需求",
   });
   assert.equal(boundDecision.mode, "approve_and_commit");
   if (boundDecision.mode === "approve_and_commit") {
-    assert.equal(boundDecision.payload.createMelosIssue, false);
+    assert.equal(boundDecision.payload.createExternalIssue, false);
   }
 
-  // 开启 Melos 但未选项目时明确阻断，绝不静默放行
+  // 开启外部工单但未选项目时明确阻断，绝不静默放行
   const missingProjectDecision = buildPlanningConfirmSubmitDecision({
     workspaceId: "ws-1",
     meta,
     draftRepos: initialDraft.repos,
     manualOverrideConfirmed: false,
-    createMelosIssue: true,
-    melosProjectAlias: "",
-    melosIssueTitle: "缺项目",
+    createExternalIssue: true,
+    externalProjectAlias: "",
+    externalIssueTitle: "缺项目",
   });
   assert.equal(missingProjectDecision.mode, "blocked");
 
@@ -203,9 +203,9 @@ test("2. 提案就绪确认卡：勾选透传原 role/baseBranch/branchMode、Me
     meta,
     draftRepos: repos,
     manualOverrideConfirmed: false,
-    createMelosIssue: true,
-    melosProjectAlias: "mcp-rd",
-    melosIssueTitle: "0 仓跳过拉仓",
+    createExternalIssue: true,
+    externalProjectAlias: "mcp-rd",
+    externalIssueTitle: "0 仓跳过拉仓",
   });
   assert.equal(zeroRepoDecision.mode, "unlock_zero_repo");
 
@@ -218,9 +218,9 @@ test("2. 提案就绪确认卡：勾选透传原 role/baseBranch/branchMode、Me
     meta: blockedMeta,
     draftRepos: initialDraft.repos,
     manualOverrideConfirmed: false,
-    createMelosIssue: false,
-    melosProjectAlias: "",
-    melosIssueTitle: "纯外链",
+    createExternalIssue: false,
+    externalProjectAlias: "",
+    externalIssueTitle: "纯外链",
   });
   assert.equal(blockedDecision.mode, "blocked");
   const overriddenDecision = buildPlanningConfirmSubmitDecision({
@@ -228,9 +228,9 @@ test("2. 提案就绪确认卡：勾选透传原 role/baseBranch/branchMode、Me
     meta: blockedMeta,
     draftRepos: initialDraft.repos,
     manualOverrideConfirmed: true,
-    createMelosIssue: false,
-    melosProjectAlias: "",
-    melosIssueTitle: "纯外链",
+    createExternalIssue: false,
+    externalProjectAlias: "",
+    externalIssueTitle: "纯外链",
   });
   assert.equal(overriddenDecision.mode, "approve_and_commit");
 });
@@ -341,11 +341,11 @@ test("3. 36px 进度条取消、终态自动消失与失败条重试/回退/错�
   assert.equal(
     sanitizePlanningError(
       new Error(
-        "Request failed: [MELOS_KICKOFF_UNAVAILABLE] 当前宿主未连接 Melos 服务 requestType=multi_repo.retry_planning_session code=INTERNAL_ERROR",
+        "Request failed: [EXTERNAL_KICKOFF_UNAVAILABLE] 当前宿主未连接外部工单服务 requestType=multi_repo.retry_planning_session code=INTERNAL_ERROR",
       ),
       "默认报错",
     ),
-    "[MELOS_KICKOFF_UNAVAILABLE] 当前宿主未连接 Melos 服务",
+    "[EXTERNAL_KICKOFF_UNAVAILABLE] 当前宿主未连接外部工单服务",
   );
   assert.equal(
     sanitizePlanningError(
