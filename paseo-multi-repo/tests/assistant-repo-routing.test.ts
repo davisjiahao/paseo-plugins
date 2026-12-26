@@ -12,6 +12,7 @@ import {
   AiSessionPlanningRegistry,
   type AiSessionPlanningPaseoApi,
   submitPlanningProposal,
+  unlockPlanningSession,
 } from "../server/ai-session-planning";
 import {
   AssistantRouteRegistry,
@@ -24,6 +25,7 @@ import {
   startClaimBridge,
 } from "../server/claim-bridge";
 import { MultiRepoIndex } from "../server/multi-repo-index";
+import { MULTI_REPO_META_FILENAME } from "../server/workspace-meta-persistence";
 import {
   assistantPlanWorkspaceRpc,
   assistantQueryWorkspaceRpc,
@@ -1416,5 +1418,217 @@ describe("个人助理多仓路由：垂直切片（契约 / 选仓规划 / 幂�
       if (prevBridgeEnv === undefined) delete process.env.PASEO_MULTI_REPO_CLAIM_BRIDGE_DIR;
       else process.env.PASEO_MULTI_REPO_CLAIM_BRIDGE_DIR = prevBridgeEnv;
     }
+  });
+
+  it("⑧ P1 升级回归：旧存量中性来源绑定重载后拒绝异单误合并，同单复用并解锁后保留通用 external 字段", async (t) => {
+    const legacyIssue = {
+      issueId: "issue-tracker-a",
+      issueIdentifier: "TRK-42",
+      projectAlias: "proj-alpha",
+      devMode: "ai" as const,
+    };
+
+    const seedLegacyTask = async (taskKey: string) => {
+      const tmp = await mkTmpDir("ast-route-legacy-");
+      const settings: MultiRepoSettings = {
+        ...DEFAULT_MULTI_REPO_SETTINGS,
+        workspaceBaseDir: path.join(tmp, "multi-workspaces"),
+        ai: { ...DEFAULT_MULTI_REPO_SETTINGS.ai, plannerProfileId: "planner-ro" },
+      };
+      const host = createMockPlanningHost({
+        assistantAgents: {
+          "assistant-legacy-main": { workspaceId: "ws-legacy-origin", hostId: "host-legacy-1" },
+        },
+      });
+      const origin = {
+        sourceKind: "hermes-assistant" as const,
+        hostId: "host-legacy-1",
+        assistantSessionId: "assistant-legacy-main",
+        assistantWorkspaceId: "ws-legacy-origin",
+        taskKey,
+      };
+      const seedDeps = {
+        routeRegistry: new AssistantRouteRegistry(),
+        planningRegistry: new AiSessionPlanningRegistry(),
+        index: new MultiRepoIndex(),
+        createdVia: "daemon-rpc" as const,
+      };
+      const newDeps = {
+        routeRegistry: new AssistantRouteRegistry(),
+        planningRegistry: new AiSessionPlanningRegistry(),
+        index: new MultiRepoIndex(),
+        createdVia: "daemon-rpc" as const,
+      };
+
+      const created = await assistantPlanWorkspace(
+        host.paseo,
+        settings,
+        { requirementText: "存量多仓规划回归测试", ledMode: "assistant_led", origin },
+        seedDeps,
+      );
+      const workspaceId = created.workspaceId;
+      if (seedDeps.planningRegistry.activePlanningCreates.has(workspaceId)) {
+        await new Promise<void>((resolve) => {
+          const off = seedDeps.planningRegistry.subscribe(workspaceId, () => {
+            off();
+            resolve();
+          });
+        });
+      }
+      seedDeps.planningRegistry.disposeAll();
+
+      const rec = host.workspaces.get(workspaceId)!;
+      const prevMultiRepo = rec.metadata.multiRepo as Record<string, unknown>;
+      const prevOrigin = structuredClone(prevMultiRepo.assistantOrigin);
+      assert.ok(prevOrigin, "预置旧存量必须保留真实 assistantOrigin");
+      assert.equal(
+        (prevMultiRepo.planningSession as { status?: string } | undefined)?.status,
+        "active",
+        "预置旧存量必须处于 active 规划会话状态",
+      );
+      assert.equal(prevMultiRepo.externalIssueId, undefined, "升级前存量不得预置通用 externalIssueId");
+
+      const legacyReqContext = {
+        version: 1,
+        createdAt: new Date().toISOString(),
+        requirementText: "存量多仓规划回归测试",
+        requirementSummary: "存量多仓规划回归测试",
+        externalRefs: [],
+        repos: [],
+        trackerIssueId: legacyIssue.issueId,
+        trackerIssueIdentifier: legacyIssue.issueIdentifier,
+        trackerProjectAlias: legacyIssue.projectAlias,
+        trackerDevMode: legacyIssue.devMode,
+      };
+      const legacyMultiRepo = {
+        ...prevMultiRepo,
+        trackerIssueId: legacyIssue.issueId,
+        trackerIssueIdentifier: legacyIssue.issueIdentifier,
+        trackerProjectAlias: legacyIssue.projectAlias,
+        trackerDevMode: legacyIssue.devMode,
+        requirementContext: legacyReqContext,
+      };
+      rec.metadata = {
+        ...rec.metadata,
+        "tracker.issueId": legacyIssue.issueId,
+        "tracker.issueIdentifier": legacyIssue.issueIdentifier,
+        "tracker.projectAlias": legacyIssue.projectAlias,
+        "tracker.devMode": legacyIssue.devMode,
+        multiRepo: legacyMultiRepo,
+      };
+      const mirrorPath = path.join(String(prevMultiRepo.rootDir), MULTI_REPO_META_FILENAME);
+      await fs.writeFile(mirrorPath, `${JSON.stringify(legacyMultiRepo, null, 2)}\n`, "utf8");
+
+      return { settings, host, origin, newDeps, workspaceId, rec, mirrorPath, prevOrigin };
+    };
+
+    await t.test("同 taskKey 传入不同工单时拒绝误合并且不新建工作区", async () => {
+      const { settings, host, origin, newDeps } = await seedLegacyTask("task:legacy-upgrade-conflict");
+      try {
+        const createsBefore = host.getCreateCalls();
+        await assert.rejects(
+          () =>
+            assistantPlanWorkspace(
+              host.paseo,
+              settings,
+              {
+                requirementText: "存量多仓规划异单重试",
+                ledMode: "assistant_led",
+                externalIssueId: "issue-tracker-b",
+                externalIssueIdentifier: "TRK-43",
+                externalProjectAlias: legacyIssue.projectAlias,
+                origin,
+              },
+              newDeps,
+            ),
+          /ASSISTANT_ROUTE_CONFLICT/,
+        );
+        assert.equal(host.getCreateCalls(), createsBefore, "拒绝冲突后不得新建重复工作区");
+      } finally {
+        newDeps.planningRegistry.disposeAll();
+      }
+    });
+
+    await t.test("同 taskKey 同工单复用并解锁后保留 snapshot、内存、宿主、镜像与上下文绑定", async () => {
+      const { settings, host, origin, newDeps, workspaceId, rec, mirrorPath, prevOrigin } =
+        await seedLegacyTask("task:legacy-reload-unlock");
+      try {
+        const same = await assistantPlanWorkspace(
+          host.paseo,
+          settings,
+          {
+            requirementText: "存量多仓规划同单续办",
+            ledMode: "assistant_led",
+            externalIssueId: legacyIssue.issueId,
+            externalIssueIdentifier: legacyIssue.issueIdentifier,
+            externalProjectAlias: legacyIssue.projectAlias,
+            origin,
+          },
+          newDeps,
+        );
+        assert.equal(same.status, "reused");
+        assert.equal(same.reusedReason, "existing_active");
+        assert.equal(same.workspaceId, workspaceId);
+
+        const unlocked = await unlockPlanningSession(
+          host.paseo,
+          settings,
+          { workspaceId },
+          { registry: newDeps.planningRegistry, index: newDeps.index },
+        );
+        assert.equal(unlocked.unlocked, true);
+        assert.equal(unlocked.planningPhase, "ready");
+
+        const indexMeta = newDeps.index.get(workspaceId);
+        const hostMultiRepo = rec.metadata.multiRepo as Record<string, unknown>;
+        const mirrorMeta = JSON.parse(await fs.readFile(mirrorPath, "utf8")) as Record<string, unknown>;
+        const mirrorContext = mirrorMeta.requirementContext as Record<string, unknown> | undefined;
+
+        assert.deepEqual(
+          {
+            snapshot: same.external?.issueId,
+            unlocked: unlocked.meta.externalIssueId,
+            index: indexMeta?.externalIssueId,
+            indexContext: indexMeta?.requirementContext?.externalIssueId,
+            host: hostMultiRepo.externalIssueId,
+            mirror: mirrorMeta.externalIssueId,
+            context: mirrorContext?.externalIssueId,
+            flat: rec.metadata["external.issueId"],
+          },
+          {
+            snapshot: legacyIssue.issueId,
+            unlocked: legacyIssue.issueId,
+            index: legacyIssue.issueId,
+            indexContext: legacyIssue.issueId,
+            host: legacyIssue.issueId,
+            mirror: legacyIssue.issueId,
+            context: legacyIssue.issueId,
+            flat: legacyIssue.issueId,
+          },
+        );
+        assert.equal(same.external?.issueIdentifier, legacyIssue.issueIdentifier);
+        assert.equal(same.external?.projectAlias, legacyIssue.projectAlias);
+        assert.equal(indexMeta?.externalIssueIdentifier, legacyIssue.issueIdentifier);
+        assert.equal(indexMeta?.externalProjectAlias, legacyIssue.projectAlias);
+        assert.equal(indexMeta?.externalDevMode, legacyIssue.devMode);
+        assert.equal(hostMultiRepo.externalIssueIdentifier, legacyIssue.issueIdentifier);
+        assert.equal(hostMultiRepo.externalProjectAlias, legacyIssue.projectAlias);
+        assert.equal(hostMultiRepo.externalDevMode, legacyIssue.devMode);
+        assert.equal(mirrorMeta.externalIssueIdentifier, legacyIssue.issueIdentifier);
+        assert.equal(mirrorMeta.externalProjectAlias, legacyIssue.projectAlias);
+        assert.equal(mirrorMeta.externalDevMode, legacyIssue.devMode);
+        assert.equal(mirrorContext?.externalIssueIdentifier, legacyIssue.issueIdentifier);
+        assert.equal(mirrorContext?.externalProjectAlias, legacyIssue.projectAlias);
+        assert.equal(rec.metadata["external.issueIdentifier"], legacyIssue.issueIdentifier);
+        assert.equal(rec.metadata["external.projectAlias"], legacyIssue.projectAlias);
+        assert.equal(rec.metadata["external.devMode"], legacyIssue.devMode);
+        assert.deepEqual(hostMultiRepo.assistantOrigin, prevOrigin);
+        assert.equal(rec.metadata["paseo.assistantRoute.taskKey"], origin.taskKey);
+        assert.equal(rec.metadata["paseo.assistantRoute.sessionId"], origin.assistantSessionId);
+        assert.equal(rec.metadata["paseo.taskTrack"], "rd");
+      } finally {
+        newDeps.planningRegistry.disposeAll();
+      }
+    });
   });
 });

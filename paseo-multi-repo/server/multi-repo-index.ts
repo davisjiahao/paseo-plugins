@@ -1,6 +1,10 @@
 import type { MultiRepoMeta, TopologyChangedEvent } from "../shared/schema"; // 改动原因：引入结构化 TopologyChangedEvent 类型；业务背景：CONTRACT-MRS001-06 扩展事件总线载荷；影响范围：server/multi-repo-index.ts
 import { MultiRepoMetaSchema } from "../shared/schema";
-import { persistWorkspaceMetaWithRollback, withWorkspaceLock } from "./workspace-meta-persistence";
+import {
+  persistWorkspaceMetaWithRollback,
+  safeParsePersistedMultiRepoMeta,
+  withWorkspaceLock,
+} from "./workspace-meta-persistence";
 
 export interface IndexListEntry {
   readonly id: string;
@@ -191,7 +195,7 @@ export class MultiRepoIndex {
           for (const entry of result.entries) {
             if (seenIds.has(entry.id)) continue;
             seenIds.add(entry.id);
-            const parsed = MultiRepoMetaSchema.safeParse(entry.metadata?.multiRepo);
+            const parsed = safeParsePersistedMultiRepoMeta(entry.metadata);
             if (parsed.success) {
               collected.push({ workspaceId: entry.id, meta: parsed.data });
             }
@@ -227,7 +231,7 @@ export class MultiRepoIndex {
               if (!refreshed) {
                 throw new Error(`工作区 (${item.workspaceId}) strictRefresh 返回空，拒绝覆盖`);
               }
-              const freshParsed = MultiRepoMetaSchema.safeParse(refreshed.metadata?.multiRepo);
+              const freshParsed = safeParsePersistedMultiRepoMeta(refreshed.metadata);
               if (!freshParsed.success) {
                 throw new Error(`工作区 (${item.workspaceId}) strictRefresh 缺少合法 multiRepo 元数据`);
               }
