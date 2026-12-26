@@ -13,6 +13,11 @@ import {
   type RetryPendingMemberOutput,
   type ServiceAuditEntry,
 } from "../shared/schema";
+import {
+  appendEventToOutbox,
+  isV2ManagedAssistantWorkspace,
+  syncProjectStateWithRepos,
+} from "./assistant-events";
 import { resolveSafeWorktreeDir, runGit } from "./git-exec";
 import {
   defaultMultiRepoIndex,
@@ -39,6 +44,7 @@ import {
   removeDetachedMemberByRepoRoot,
   resolveGitCommonDirSafe,
   rollbackWorktrees,
+  scheduleLockedAssistantEventDelivery,
   verifySingleRepoOwnership,
   verifyWorkspaceOwnership,
   withActivePendingMember,
@@ -162,10 +168,13 @@ export async function retryPendingMember(
               metadataCommitted = true;
               index.set(input.workspaceId, nextMeta);
               return {
-                workspaceId: input.workspaceId,
-                memberId: target.memberId,
-                added: existing,
-                meta: nextMeta,
+                result: {
+                  workspaceId: input.workspaceId,
+                  memberId: target.memberId,
+                  added: existing,
+                  meta: nextMeta,
+                },
+                pendingDelivery: null,
               };
             }
           }
@@ -346,13 +355,48 @@ export async function retryPendingMember(
         detachedMembers: _prevDetached,
         ...restMeta
       } = committedMeta;
-      const nextMeta = MultiRepoMetaSchema.parse({
+      const draftNextMeta = MultiRepoMetaSchema.parse({
         ...restMeta,
         ...(remainingPending.length > 0 ? { pendingMembers: remainingPending } : {}),
         ...(nextDetached && nextDetached.length > 0 ? { detachedMembers: nextDetached } : {}),
         repos: [...committedMeta.repos, added],
         serviceAuditLog: appendServiceAuditLog(committedMeta.serviceAuditLog, auditEntry),
       });
+
+      let nextMeta = draftNextMeta;
+      let retryAttachedEvent: ReturnType<typeof appendEventToOutbox>["event"] | undefined;
+      if (isV2ManagedAssistantWorkspace(draftNextMeta)) {
+        const syncedState = await syncProjectStateWithRepos(draftNextMeta, {
+          workspaceId: input.workspaceId,
+          refreshStandards: true,
+        });
+        const withState: MultiRepoMeta = {
+          ...draftNextMeta,
+          ...(syncedState ? { projectState: syncedState } : {}),
+        };
+        const devAuth = syncedState?.owner.devAuthorization;
+        const appended = appendEventToOutbox(
+          withState,
+          {
+            dedupKey: `member_attached:${input.workspaceId}:${added.id}`,
+            kind: "member_attached",
+            workspaceId: input.workspaceId,
+            summary: `重挂成员仓库 ${added.alias} 成功，已刷新项目上下文与逐仓规范${devAuth?.status === "pending" && devAuth.requiredDirective ? `；仓库范围已更新，如需开发请回复：${devAuth.requiredDirective}` : ""}`,
+            devAuthorizationRequired: devAuth?.status !== "authorized",
+            payload: {
+              repoId: added.id,
+              alias: added.alias,
+              worktreePath: added.worktreePath,
+              branch: added.branch,
+              ...(devAuth?.scopeDigest ? { scopeDigest: devAuth.scopeDigest } : {}),
+              ...(devAuth?.requiredDirective ? { requiredDirective: devAuth.requiredDirective } : {}),
+            },
+          },
+          new Date().toISOString(),
+        );
+        if (!appended.duplicate) retryAttachedEvent = appended.event;
+        nextMeta = { ...withState, assistantEvents: appended.outbox };
+      }
 
       await persistWorkspaceMetaWithRollback(handle, committedMeta, nextMeta, "retryPendingMember");
       committedMeta = nextMeta;
@@ -367,10 +411,16 @@ export async function retryPendingMember(
       });
 
       return {
-        workspaceId: input.workspaceId,
-        memberId: target.memberId,
-        added,
-        meta: nextMeta,
+        result: {
+          workspaceId: input.workspaceId,
+          memberId: target.memberId,
+          added,
+          meta: nextMeta,
+        },
+        pendingDelivery:
+          retryAttachedEvent && nextMeta.assistantOrigin
+            ? { origin: nextMeta.assistantOrigin, event: retryAttachedEvent }
+            : null,
       };
     } catch (err) {
       let rollbackCleanupErr: string | null = null;
@@ -439,6 +489,19 @@ export async function retryPendingMember(
       throw new Error(finalMsg);
     }
     });
+  }).then(({ result, pendingDelivery }) => {
+    if (pendingDelivery) {
+      scheduleLockedAssistantEventDelivery({
+        paseo,
+        workspaceId: input.workspaceId,
+        origin: pendingDelivery.origin,
+        event: pendingDelivery.event,
+        index,
+        assistantEventHub: opts.assistantEventHub,
+        operationName: "retryPendingMember:deliveryReceipt",
+      });
+    }
+    return result;
   });
 }
 

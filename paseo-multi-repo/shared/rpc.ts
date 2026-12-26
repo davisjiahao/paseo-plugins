@@ -19,6 +19,18 @@ import {
   AiResendLeadOutputSchema, // 引入重发 Lead 出参 Schema（CONTRACT-MRA001-05）
   ApproveAndCommitPlanInputSchema, // 改动原因：引入 MRA-002 确认提案并后台建仓入参 Schema；业务背景：定义 approveAndCommitPlanRpc；影响范围：shared/rpc.ts
   ApproveAndCommitPlanOutputSchema, // 引入确认提案并后台建仓出参 Schema
+  AssistantGetRepoStandardsInputSchema, // V2：常驻个人助理按需取回与核对逐仓规范入参 Schema
+  AssistantGetRepoStandardsOutputSchema, // V2：常驻个人助理逐仓规范出参 Schema
+  AssistantManageProjectInputSchema, // V2：常驻个人助理受控项目管理（授权/绑定执行者/更新进度/事件对账）入参 Schema
+  AssistantManageProjectOutputSchema, // V2：常驻个人助理受控项目管理出参 Schema
+  AssistantPlanWorkspaceInputSchema, // 常驻个人助理受限空多仓规划入口入参 Schema
+  AssistantPlanWorkspaceOutputSchema, // 常驻个人助理受限空多仓规划入口出参 Schema
+  AssistantProjectEventSchema, // V2：常驻个人助理关键事件实时推送 Schema
+  AssistantQueryWorkspaceInputSchema, // 常驻个人助理受限只读查询入口入参 Schema
+  AssistantQueryWorkspaceOutputSchema, // 常驻个人助理受限只读查询入口出参 Schema
+  AssistantRouteTaskInputSchema, // V2：常驻个人助理结构化四路路由入参 Schema
+  AssistantRouteTaskOutputSchema, // V2：常驻个人助理结构化四路路由出参 Schema
+  AssistantWatchEventsInputSchema, // V2：常驻个人助理事件订阅入参 Schema
   AttachRepoInputSchema,
   AttachRepoOutputSchema,
   BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（CONTRACT-MRP2001-02）
@@ -605,4 +617,46 @@ export const requestExternalTaskOpenRpc = defineRpc({
   name: "multi_repo.request_external_task_open",
   input: externalTaskOpenTargetSchema,
   output: RequestExternalTaskOpenOutputSchema,
+});
+
+/** 常驻个人助理受限入口：幂等创建空多仓工作区并发起只读选仓规划（严守 multiRepoContracts 既有 10 项不变）。 */
+export const assistantPlanWorkspaceRpc = defineRpc({
+  name: "multi_repo.assistant_plan_workspace",
+  input: AssistantPlanWorkspaceInputSchema,
+  output: AssistantPlanWorkspaceOutputSchema,
+});
+
+/** 常驻个人助理受限入口：按真实来源与 taskKey/workspaceId 只读查询规划态与候选提案（严格隔离不同来源，禁止全量扫描）。 */
+export const assistantQueryWorkspaceRpc = defineRpc({
+  name: "multi_repo.assistant_query_workspace",
+  input: AssistantQueryWorkspaceInputSchema,
+  output: AssistantQueryWorkspaceOutputSchema,
+});
+
+/** V2：按已确认成员真实路径受控加载/核对逐仓规范（仅作规范数据不赋权，不将全文塞入全局状态）。 */
+export const assistantGetRepoStandardsRpc = defineRpc({
+  name: "multi_repo.assistant_get_repo_standards",
+  input: AssistantGetRepoStandardsInputSchema,
+  output: AssistantGetRepoStandardsOutputSchema,
+});
+
+/** V2：受控项目管理入口（显式开发授权、绑定执行者至成员 worktree、更新进度/分仓验证、事件对账确认）。 */
+export const assistantManageProjectRpc = defineRpc({
+  name: "multi_repo.assistant_manage_project",
+  input: AssistantManageProjectInputSchema,
+  output: AssistantManageProjectOutputSchema,
+});
+
+/** V2：宿主原生插件订阅流，按真实来源隔离并增量回放/实时推送关键项目事件（不发 DC、不伪造用户、不打断回合）。 */
+export const assistantWatchEventsSubscription = defineSubscription({
+  name: "multi_repo.assistant_watch_events",
+  input: AssistantWatchEventsInputSchema,
+  event: AssistantProjectEventSchema,
+});
+
+/** V2：结构化四路个人助理路由入口（普通咨询不建区 / 明确单仓独立工作树 / 跨仓或不确定空多仓先确认 / 续办按来源+taskKey 复用）。 */
+export const assistantRouteTaskRpc = defineRpc({
+  name: "multi_repo.assistant_route_task",
+  input: AssistantRouteTaskInputSchema,
+  output: AssistantRouteTaskOutputSchema,
 });

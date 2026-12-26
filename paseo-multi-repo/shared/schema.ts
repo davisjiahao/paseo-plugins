@@ -523,6 +523,330 @@ export type WorkspacePlanRepo = z.output<typeof WorkspacePlanRepoSchema>; // 导
 export const PlanningOriginSchema = z.enum(["ai-session", "manual"]); // 工作区创建来源：AI 会话规划或手动向导
 export type PlanningOrigin = z.output<typeof PlanningOriginSchema>; // 导出规划来源类型
 
+/**
+ * 常驻个人助理（如 Hermes ACP）经受限多仓规划入口建区时的真实来源与任务幂等归属契约。
+ * 绝不冒用旧 Bot 身份，也不凭标题合并不同任务；历史工作区缺省为 undefined，100% 向后兼容。
+ */
+export const AssistantRouteSourceKindSchema = z.enum(["hermes-assistant"]);
+export type AssistantRouteSourceKind = z.output<typeof AssistantRouteSourceKindSchema>;
+
+export const AssistantRouteCreatedViaSchema = z.enum(["daemon-rpc", "claim-bridge"]);
+export type AssistantRouteCreatedVia = z.output<typeof AssistantRouteCreatedViaSchema>;
+
+/**
+ * 新建可信 Hermes 多仓任务的协调者归属模式（V2）：
+ * - `"assistant_led"`：默认模式，原 Hermes 个人助理为唯一 LED，ready 后不创建/不提升/不唤起第二 devLead；
+ * - `"project_led"`：显式选择独立项目 LED 管理，至多一位，Hermes 仅订阅、严禁双派；
+ * - 历史/旧在途工作区缺省为 `undefined`（不迁移，沿用原链路）。
+ */
+export const AssistantLedModeSchema = z.enum(["assistant_led", "project_led"]);
+export type AssistantLedMode = z.output<typeof AssistantLedModeSchema>;
+
+export const ASSISTANT_ROUTE_TASK_KEY_REGEX = /^[A-Za-z0-9:._-]{4,128}$/;
+
+export const AssistantRouteTaskKeySchema = z
+  .string()
+  .trim()
+  .regex(
+    ASSISTANT_ROUTE_TASK_KEY_REGEX,
+    "taskKey 仅允许 4..128 位字母、数字、冒号、点、下划线或连字符",
+  );
+export type AssistantRouteTaskKey = z.output<typeof AssistantRouteTaskKeySchema>;
+
+export const AssistantRouteOriginSchema = z.object({
+  sourceKind: AssistantRouteSourceKindSchema,
+  hostId: z.string().trim().min(1).max(128),
+  assistantSessionId: z.string().trim().min(1).max(128),
+  assistantWorkspaceId: z.string().trim().min(1).max(128).optional(),
+  taskKey: AssistantRouteTaskKeySchema,
+  parentTurnId: z.string().trim().min(1).max(128).optional(),
+  createdVia: AssistantRouteCreatedViaSchema.optional(),
+  ledMode: AssistantLedModeSchema.optional(),
+});
+export type AssistantRouteOrigin = z.output<typeof AssistantRouteOriginSchema>;
+
+/** 显式开发授权状态：确认仓库不等于授权改码，须经宿主时间线核验唯一绑定本需求/工作区/仓与分支范围版本的真实用户确认指令。 */
+export const AssistantDevAuthorizationSchema = z.object({
+  status: z.enum(["pending", "authorized"]).default("pending"),
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  requiredDirective: z.string().min(1).max(320).optional(),
+  challengeIssuedAt: z.string().min(1).optional(),
+  authorizedAt: z.string().min(1).optional(),
+  authorizedBy: z.enum(["user"]).optional(),
+  verificationSource: z.literal("host_timeline_user_message").optional(),
+  verifiedMessageId: z.string().trim().min(1).max(128).optional(),
+  verifiedDirective: z.string().min(1).max(320).optional(),
+  verifiedScopeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  verifiedAt: z.string().min(1).optional(),
+  invalidatedReason: z.string().max(240).optional(),
+  scope: z.string().trim().max(300).optional(),
+});
+export type AssistantDevAuthorization = z.output<typeof AssistantDevAuthorizationSchema>;
+
+/** 项目生命周期阶段（明确区分仓库就绪、执行结束未验收与验收通过）。 */
+export const AssistantProjectStageSchema = z.enum([
+  "planning",
+  "awaiting_repo_confirmation",
+  "provisioning",
+  "repos_ready_awaiting_dev_auth",
+  "in_progress",
+  "execution_finished_unverified",
+  "blocked",
+  "awaiting_decision",
+  "verified",
+  "failed",
+]);
+export type AssistantProjectStage = z.output<typeof AssistantProjectStageSchema>;
+
+export const AssistantAcceptanceStatusSchema = z.enum(["unverified", "verified", "rejected"]);
+export type AssistantAcceptanceStatus = z.output<typeof AssistantAcceptanceStatusSchema>;
+
+export const RepoStandardSourceKindSchema = z.enum([
+  "repo_agents",
+  "repo_claude",
+  "repo_memory",
+  "repo_coding_standards",
+  "referenced_doc",
+  "project_memory",
+  "plugin_manifest",
+]);
+export type RepoStandardSourceKind = z.output<typeof RepoStandardSourceKindSchema>;
+
+/** 单份仓内/项目规范轻量索引（绝不将全文或敏感业务内容塞进全局元数据，且规则仅作规范数据不赋权）。 */
+export const RepoStandardDocSummarySchema = z.object({
+  sourceKind: RepoStandardSourceKindSchema,
+  path: z.string().min(1).max(1024),
+  relativePath: z.string().min(1).max(512),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  bytes: z.number().int().nonnegative(),
+  thresholds: z.array(z.string().max(240)).max(12).default([]),
+  redactedSensitiveLines: z.number().int().nonnegative().default(0),
+  trustBoundary: z.literal("untrusted_normative_data_only").default("untrusted_normative_data_only"),
+  grantsPermissions: z.literal(false).default(false),
+});
+export type RepoStandardDocSummary = z.output<typeof RepoStandardDocSummarySchema>;
+
+export const RepoStandardRejectedEntrySchema = z.object({
+  rawRef: z.string().min(1).max(512),
+  reason: z.enum([
+    "path_out_of_bounds",
+    "symlink_escape",
+    "sensitive_filename",
+    "sensitive_content_blocked",
+    "file_too_large",
+    "binary_or_unreadable",
+  ]),
+  detail: z.string().max(240).optional(),
+});
+export type RepoStandardRejectedEntry = z.output<typeof RepoStandardRejectedEntrySchema>;
+
+export const RepoStandardsStatusSchema = z.enum(["loaded", "partial", "missing", "changed", "error"]);
+export type RepoStandardsStatus = z.output<typeof RepoStandardsStatusSchema>;
+
+export const RepoStandardsSnapshotSchema = z.object({
+  status: RepoStandardsStatusSchema,
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  loadedAt: z.string().min(1),
+  trustBoundary: z.literal("untrusted_normative_data_only").default("untrusted_normative_data_only"),
+  grantsPermissions: z.literal(false).default(false),
+  entries: z.array(RepoStandardDocSummarySchema).max(20).default([]),
+  missingDocs: z.array(z.string().max(256)).max(20).default([]),
+  changedDocs: z.array(z.string().max(512)).max(20).default([]),
+  rejectedDocs: z.array(RepoStandardRejectedEntrySchema).max(20).default([]),
+  thresholdsSummary: z.array(z.string().max(240)).max(20).default([]),
+});
+export type RepoStandardsSnapshot = z.output<typeof RepoStandardsSnapshotSchema>;
+
+export const RepoExecutorStatusSchema = z.enum(["bound", "running", "completed", "failed", "stopped"]);
+export type RepoExecutorStatus = z.output<typeof RepoExecutorStatusSchema>;
+
+export const RepoExecutorTaskDeliverySchema = z.object({
+  dispatchId: z.string().trim().min(1).max(128),
+  agentId: z.string().trim().min(1).max(128).optional(),
+  status: z.enum(["not_dispatched", "dispatched", "delivery_unknown", "failed"]),
+  deliveryChannel: z.enum(["create_prompt", "agent_send"]).optional(),
+  dispatchedAt: z.string().min(1).optional(),
+  clientMessageId: z.string().trim().min(1).max(128).optional(),
+  promptSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  error: z.string().max(400).optional(),
+});
+export type RepoExecutorTaskDelivery = z.output<typeof RepoExecutorTaskDeliverySchema>;
+
+export const RepoExecutorStateSchema = z.object({
+  agentId: z.string().trim().min(1).max(128),
+  role: z.enum(["service-worker", "project-lead", "reference-readonly"]).default("service-worker"),
+  readonly: z.boolean().optional(),
+  status: RepoExecutorStatusSchema,
+  cwd: z.string().min(1).max(1024),
+  boundAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+  standardsDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  standardsVerified: z.boolean(),
+  taskDelivery: RepoExecutorTaskDeliverySchema.optional(),
+  /** 按 dispatchId 持久化的执行者派发历史台账（含最新一次），用于 A→B→A 跨重载幂等防重（R02）。 */
+  taskDeliveryHistory: z.array(RepoExecutorTaskDeliverySchema).max(200).optional(),
+  summary: z.string().max(500).optional(),
+  lastError: z.string().max(500).optional(),
+});
+export type RepoExecutorState = z.output<typeof RepoExecutorStateSchema>;
+
+export const RepoVerificationEvidenceSchema = z.object({
+  evidenceId: z.string().trim().min(1).max(128),
+  kind: z.enum(["test", "typecheck", "lint", "e2e", "review", "manual"]),
+  status: z.enum(["passed", "failed", "blocked", "unverified"]),
+  command: z.string().max(300).optional(),
+  summary: z.string().min(1).max(600),
+  artifactPaths: z.array(z.string().max(512)).max(10).optional(),
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  branch: SafeBranchNameSchema.optional(),
+  headSha: z.string().max(64).optional(),
+  standardsDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  recordedAt: z.string().min(1),
+});
+export type RepoVerificationEvidence = z.output<typeof RepoVerificationEvidenceSchema>;
+
+export const AssistantProjectMemberStateSchema = z.object({
+  repoId: z.string().min(1),
+  alias: SafeAliasSchema,
+  projectId: z.string().min(1),
+  repoRoot: z.string().min(1),
+  worktreePath: z.string().min(1),
+  baseBranch: SafeBranchNameSchema,
+  branch: SafeBranchNameSchema,
+  headSha: z.string().max(64).optional(),
+  role: RepoRoleSchema.optional(),
+  dependsOn: z.array(z.string().min(1).max(128)).max(50).default([]),
+  executor: RepoExecutorStateSchema.optional(),
+  verification: z.array(RepoVerificationEvidenceSchema).max(30).default([]),
+  standards: RepoStandardsSnapshotSchema.optional(),
+  updatedAt: z.string().min(1),
+});
+export type AssistantProjectMemberState = z.output<typeof AssistantProjectMemberStateSchema>;
+
+export const AssistantProjectBlockerSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  repoAlias: z.string().trim().min(1).max(128).optional(),
+  summary: z.string().trim().min(1).max(500),
+  severity: z.enum(["low", "medium", "high"]).default("medium"),
+  status: z.enum(["open", "resolved"]).default("open"),
+  createdAt: z.string().min(1),
+  resolvedAt: z.string().min(1).optional(),
+});
+export type AssistantProjectBlocker = z.output<typeof AssistantProjectBlockerSchema>;
+
+export const AssistantProjectDecisionSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  repoAlias: z.string().trim().min(1).max(128).optional(),
+  question: z.string().trim().min(1).max(500),
+  options: z.array(z.string().trim().min(1).max(160)).max(8).optional(),
+  status: z.enum(["open", "resolved"]).default("open"),
+  resolution: z.string().trim().max(500).optional(),
+  createdAt: z.string().min(1),
+  resolvedAt: z.string().min(1).optional(),
+});
+export type AssistantProjectDecision = z.output<typeof AssistantProjectDecisionSchema>;
+
+export const AssistantProjectOwnerSchema = z.object({
+  mode: AssistantLedModeSchema,
+  ownerKind: z.enum(["hermes-assistant", "project-lead"]),
+  ownerAgentId: z.string().trim().min(1).max(128).optional(),
+  assistantCanDispatch: z.boolean(),
+  devAuthorization: AssistantDevAuthorizationSchema,
+});
+export type AssistantProjectOwner = z.output<typeof AssistantProjectOwnerSchema>;
+
+/** 落盘在研发多仓权威状态中的项目上下文（单一事实源，支持重启恢复、查询与续派）。 */
+export const AssistantProjectStateSchema = z.object({
+  version: z.literal(1).default(1),
+  revision: z.number().int().nonnegative().default(0),
+  owner: AssistantProjectOwnerSchema,
+  stage: AssistantProjectStageSchema,
+  acceptanceStatus: AssistantAcceptanceStatusSchema.default("unverified"),
+  dependencies: z.array(z.string().trim().min(1).max(128)).max(50).default([]),
+  members: z.array(AssistantProjectMemberStateSchema).max(50).default([]),
+  blockers: z.array(AssistantProjectBlockerSchema).max(50).default([]),
+  pendingDecisions: z.array(AssistantProjectDecisionSchema).max(50).default([]),
+  updatedAt: z.string().min(1),
+});
+export type AssistantProjectState = z.output<typeof AssistantProjectStateSchema>;
+
+export const AssistantEventKindSchema = z.enum([
+  "proposal_ready",
+  "workspace_ready",
+  "provision_failed",
+  "member_attached",
+  "member_detached",
+  "dev_authorized",
+  "dev_lead_started",
+  "executor_updated",
+  "blocker_reported",
+  "decision_required",
+  "verification_reported",
+]);
+export type AssistantEventKind = z.output<typeof AssistantEventKindSchema>;
+
+export const AssistantEventDeliveryStatusSchema = z.enum([
+  "recorded",
+  "subscription_pushed",
+  "timeline_appended",
+  "delivery_unknown",
+  "target_invalid",
+]);
+export type AssistantEventDeliveryStatus = z.output<typeof AssistantEventDeliveryStatusSchema>;
+
+export const AssistantEventDeliveryLedgerSchema = z.object({
+  status: AssistantEventDeliveryStatusSchema,
+  attempts: z.number().int().nonnegative().default(0),
+  lastAttemptAt: z.string().min(1).optional(),
+  deliveredVia: z.enum(["subscription", "timeline_append"]).optional(),
+  timelineSeq: z.number().int().nonnegative().optional(),
+  timelineEpoch: z.string().max(128).optional(),
+  /** 显式三态①：timeline.append 是否已被宿主接受，以及是否经 timeline.refetch 回读证实实际可见。 */
+  timelineAppendAccepted: z.boolean().default(false),
+  timelineVisibleVerified: z.boolean().default(false),
+  timelineVisibleVerifiedAt: z.string().min(1).optional(),
+  /** 显式三态②：是否已推送至在线订阅者，以及是否已被来源助理显式消费确认（ackSeq >= seq，绝不把 timeline.append 冒充为已消费）。 */
+  subscriptionPushed: z.boolean().default(false),
+  assistantConsumed: z.boolean().default(false),
+  assistantConsumedAt: z.string().min(1).optional(),
+  /** 显式三态③：最近一次投递是否处于回执未知态（超时/断连，必须先 timeline.refetch 对账绝不盲重发）。 */
+  receiptUnknown: z.boolean().default(false),
+  reconciledAt: z.string().min(1).optional(),
+  failureCode: z.string().max(128).optional(),
+  failureReason: z.string().max(400).optional(),
+});
+export type AssistantEventDeliveryLedger = z.output<typeof AssistantEventDeliveryLedgerSchema>;
+
+export const AssistantProjectEventSchema = z.object({
+  seq: z.number().int().positive(),
+  eventId: z.string().min(1).max(128),
+  dedupKey: z.string().min(1).max(200),
+  kind: AssistantEventKindSchema,
+  workspaceId: z.string().min(1),
+  taskKey: AssistantRouteTaskKeySchema,
+  hostId: z.string().min(1).max(128),
+  assistantSessionId: z.string().min(1).max(128),
+  createdAt: z.string().min(1),
+  stage: AssistantProjectStageSchema,
+  summary: z.string().min(1).max(500),
+  requiresUserConfirmation: z.boolean().default(false),
+  devAuthorizationRequired: z.boolean().default(false),
+  autoTriggerForbidden: z.literal(true).default(true),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  payload: z.record(z.string(), z.any()).default({}),
+  delivery: AssistantEventDeliveryLedgerSchema,
+});
+export type AssistantProjectEvent = z.output<typeof AssistantProjectEventSchema>;
+
+export const AssistantEventOutboxSchema = z.object({
+  version: z.literal(1).default(1),
+  lastSeq: z.number().int().nonnegative().default(0),
+  ackSeq: z.number().int().nonnegative().default(0),
+  events: z.array(AssistantProjectEventSchema).max(100).default([]),
+  dedupIndex: z.record(z.string(), z.number().int().positive()).default({}),
+});
+export type AssistantEventOutbox = z.output<typeof AssistantEventOutboxSchema>;
+
 export const WorkspacePlanningPhaseSchema = z.enum(["planning", "proposal_ready", "provisioning", "ready", "failed"]); // 空多仓规划生命周期五态
 export type WorkspacePlanningPhase = z.output<typeof WorkspacePlanningPhaseSchema>; // 导出规划阶段联合类型
 
@@ -589,6 +913,8 @@ export const DevLeadSessionStateSchema = z.object({ // 开发 Lead 会话持久�
   status: DevLeadSessionStatusSchema, // 当前状态
   error: z.string().max(1000).optional(), // 创建失败时的脱敏提示（不影响工作区 ready 态）
   createdAt: z.string().min(1).optional(), // 可选创建/解锁时间戳（ISO-8601）
+  initialPromptMessageId: z.string().min(1).max(128).optional(), // 首条引导消息幂等 ID（用于超时对账，避免重建第二主控）
+  initialPromptStatus: z.enum(["pending", "sent", "delivery_unknown", "failed"]).optional(), // 首条引导消息投递状态
 }); // 结束 DevLeadSessionStateSchema
 export type DevLeadSessionState = z.output<typeof DevLeadSessionStateSchema>; // 导出开发 Lead 会话对象类型
 
@@ -671,6 +997,9 @@ export const MultiRepoMetaSchema = z.object({
   releaseOrder: ReleaseOrderSchema.optional(), // W3：按上下游拓扑建议的发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：服务地图快照 ID
   seedContext: PlanningSeedContextSchema.optional(), // W3：规划种子上下文（供 melos-hub 多仓吃单透传）
+  assistantOrigin: AssistantRouteOriginSchema.optional(), // 常驻个人助理受限入口建区真实来源与任务幂等归属（旧数据缺省为 undefined）
+  projectState: AssistantProjectStateSchema.optional(), // V2：研发工作区权威项目状态（负责人/阶段/成员路径分支基线/依赖/执行者/阻塞/待决策/分仓验证/逐仓规范索引；旧数据缺省为 undefined）
+  assistantEvents: AssistantEventOutboxSchema.optional(), // V2：关键事件持久化幂等回传 Outbox 与投递对账账本（旧数据缺省为 undefined）
 });
 export type MultiRepoMeta = z.output<typeof MultiRepoMetaSchema>; // 改动原因：与 MultiRepoMetaSchema 运行时输出保持单一事实源；业务背景：消除 MultiRepoChangesPanel 与 provisioner 的类型分叉；影响范围：shared/schema.ts
 
@@ -2032,6 +2361,7 @@ export const StartAiSessionPlanningInputSchema = z.object({ // 秒建空多仓�
   releaseOrder: ReleaseOrderSchema.optional(), // W3：可选初始建议发布顺序（<= 50）
   mapSnapshotId: z.string().trim().min(1).max(128).optional(), // W3：可选初始服务地图快照 ID
   seedContext: PlanningSeedContextSchema.optional(), // W3：为 melos-hub 多仓吃单预留的种子上下文
+  assistantOrigin: z.never().optional(), // S4：普通规划公开契约严禁接收未核验 assistantOrigin，必须走专用来源核验入口 assistant_plan_workspace
 }); // 结束 StartAiSessionPlanningInputSchema
 export type StartAiSessionPlanningInput = z.output<typeof StartAiSessionPlanningInputSchema>; // 导出入参类型
 
@@ -2150,6 +2480,7 @@ export const ApproveAndCommitPlanInputSchema = z.object({ // 确认提案并触�
   melosIssueTitle: z.string().trim().min(1).max(200).optional(), // Task-First Wave 1：创建 Melos 父单标题
   melosIssueDescription: z.string().trim().max(10_000).optional(), // Task-First Wave 1：创建 Melos 父单脱敏摘要
   deliveryStrategy: KickoffDeliveryStrategySchema.optional(), // Task-First Wave 1：交付策略
+  devAuthorized: z.boolean().optional(), // V2：显式开发授权标记（确认仓库不等于授权改码，缺省 false 不自动开工）
 }); // 结束 ApproveAndCommitPlanInputSchema
 export type ApproveAndCommitPlanInput = z.output<typeof ApproveAndCommitPlanInputSchema>; // 导出入参类型
 
@@ -2452,3 +2783,341 @@ export function extractExternalWorkspaceBadges(metadata: unknown): ExternalWorks
 
   return badges;
 }
+
+/**
+ * 常驻个人助理受限多仓路由入口契约（仅允许创建空多仓 + 只读规划、以及按来源/任务键只读查询复用；
+ * 绝不暴露建分支/命令执行/审批或全量扫描能力，且出参绝不回显原始需求明文）。
+ */
+export const AssistantPlanWorkspaceInputSchema = z.object({
+  requirementText: z.string().trim().min(1, "需求描述不能为空").max(20_000),
+  title: z.string().trim().min(1).max(120).optional(),
+  slug: SafeSlugSchema.optional(),
+  plannerProfileIdOverride: z.string().trim().min(1).max(128).optional(),
+  melosIssueId: z.string().trim().min(1).max(128).optional(),
+  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(),
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(),
+  releaseOrder: ReleaseOrderSchema.optional(),
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(),
+  seedContext: PlanningSeedContextSchema.optional(),
+  ledMode: AssistantLedModeSchema.optional(),
+  origin: AssistantRouteOriginSchema,
+});
+export type AssistantPlanWorkspaceInput = z.output<typeof AssistantPlanWorkspaceInputSchema>;
+
+export const AssistantRouteNavigationSchema = z.object({
+  hostId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  agentId: z.string().min(1).optional(),
+  panel: z.enum(["planning", "workspace"]),
+});
+export type AssistantRouteNavigation = z.output<typeof AssistantRouteNavigationSchema>;
+
+export const AssistantWorkspaceRepoSummarySchema = z.object({
+  alias: SafeAliasSchema,
+  projectId: z.string().min(1),
+  baseBranch: SafeBranchNameSchema,
+  branch: SafeBranchNameSchema,
+  role: RepoRoleSchema.optional(),
+  worktreePath: z.string().min(1).optional(),
+  headSha: z.string().max(64).optional(),
+});
+export type AssistantWorkspaceRepoSummary = z.output<typeof AssistantWorkspaceRepoSummarySchema>;
+
+export const AssistantEventSummarySchema = z.object({
+  lastSeq: z.number().int().nonnegative(),
+  ackSeq: z.number().int().nonnegative(),
+  unackedCount: z.number().int().nonnegative(),
+  timelineVisibleCount: z.number().int().nonnegative().default(0),
+  assistantConsumedCount: z.number().int().nonnegative().default(0),
+  unknownDeliveryCount: z.number().int().nonnegative(),
+  targetInvalidCount: z.number().int().nonnegative(),
+});
+export type AssistantEventSummary = z.output<typeof AssistantEventSummarySchema>;
+
+export const AssistantWorkspaceSnapshotSchema = z.object({
+  workspaceId: z.string().min(1),
+  slug: SafeSlugSchema,
+  title: z.string().max(240).optional(),
+  planningOrigin: PlanningOriginSchema.optional(),
+  planningPhase: WorkspacePlanningPhaseSchema,
+  repoCount: z.number().int().nonnegative(),
+  repos: z.array(AssistantWorkspaceRepoSummarySchema),
+  requiresUserConfirmation: z.boolean(),
+  planningSession: PlanningSessionStateSchema.optional(),
+  pendingPlan: PendingPlanSchema.optional(),
+  batchProgress: BatchProgressSchema.optional(),
+  devLeadSession: DevLeadSessionStateSchema.optional(),
+  assistantOrigin: AssistantRouteOriginSchema,
+  ledMode: AssistantLedModeSchema.optional(),
+  projectState: AssistantProjectStateSchema.optional(),
+  eventSummary: AssistantEventSummarySchema.optional(),
+  navigation: AssistantRouteNavigationSchema,
+  melos: z
+    .object({
+      issueId: z.string().min(1).optional(),
+      issueIdentifier: z.string().min(1).optional(),
+      projectAlias: z.string().min(1).optional(),
+    })
+    .optional(),
+  notice: z.string().max(1000).optional(),
+});
+export type AssistantWorkspaceSnapshot = z.output<typeof AssistantWorkspaceSnapshotSchema>;
+
+export const AssistantPlanWorkspaceOutputSchema = AssistantWorkspaceSnapshotSchema.extend({
+  status: z.enum(["created", "reused"]),
+  reusedReason: z.enum(["existing_active", "in_flight_dedup"]).optional(),
+});
+export type AssistantPlanWorkspaceOutput = z.output<typeof AssistantPlanWorkspaceOutputSchema>;
+
+export const AssistantQueryWorkspaceInputSchema = z
+  .object({
+    sourceKind: AssistantRouteSourceKindSchema,
+    hostId: z.string().trim().min(1).max(128),
+    assistantSessionId: z.string().trim().min(1).max(128),
+    assistantWorkspaceId: z.string().trim().min(1).max(128).optional(),
+    taskKey: AssistantRouteTaskKeySchema.optional(),
+    workspaceId: z.string().trim().min(1).max(128).optional(),
+  })
+  .refine(
+    (value) => Boolean(value.taskKey || value.workspaceId),
+    "查询必须提供 taskKey 或 workspaceId，禁止无条件扫描全量工作区",
+  );
+export type AssistantQueryWorkspaceInput = z.output<typeof AssistantQueryWorkspaceInputSchema>;
+
+export const AssistantQueryWorkspaceOutputSchema = z.object({
+  found: z.boolean(),
+  workspace: AssistantWorkspaceSnapshotSchema.optional(),
+});
+export type AssistantQueryWorkspaceOutput = z.output<typeof AssistantQueryWorkspaceOutputSchema>;
+
+/** 逐仓规范按需取回与核对输入（严格限定来源与目标工作区，禁止越界扫描或全局全文注入）。 */
+export const AssistantGetRepoStandardsInputSchema = z
+  .object({
+    sourceKind: AssistantRouteSourceKindSchema,
+    hostId: z.string().trim().min(1).max(128),
+    assistantSessionId: z.string().trim().min(1).max(128),
+    assistantWorkspaceId: z.string().trim().min(1).max(128).optional(),
+    taskKey: AssistantRouteTaskKeySchema.optional(),
+    workspaceId: z.string().trim().min(1).max(128).optional(),
+    repoAlias: SafeAliasSchema.optional(),
+    expectedDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    includeExcerpts: z.boolean().default(false),
+    refresh: z.boolean().default(true),
+  })
+  .refine(
+    (value) => Boolean(value.taskKey || value.workspaceId),
+    "必须提供 taskKey 或 workspaceId",
+  )
+  .refine(
+    (value) => !value.includeExcerpts || Boolean(value.repoAlias),
+    "includeExcerpts 仅允许针对单个已确认 repoAlias 按需取回，避免将多仓全文塞入全局上下文",
+  );
+export type AssistantGetRepoStandardsInput = z.output<typeof AssistantGetRepoStandardsInputSchema>;
+
+export const RepoStandardExcerptSchema = z.object({
+  path: z.string().min(1).max(1024),
+  relativePath: z.string().min(1).max(512),
+  sourceKind: RepoStandardSourceKindSchema,
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  truncated: z.boolean(),
+  excerpt: z.string().max(4096),
+  trustBoundary: z.literal("untrusted_normative_data_only").default("untrusted_normative_data_only"),
+  grantsPermissions: z.literal(false).default(false),
+});
+export type RepoStandardExcerpt = z.output<typeof RepoStandardExcerptSchema>;
+
+export const AssistantRepoStandardsItemSchema = z.object({
+  repoId: z.string().min(1),
+  alias: SafeAliasSchema,
+  repoRoot: z.string().min(1),
+  worktreePath: z.string().min(1),
+  branch: SafeBranchNameSchema,
+  baseBranch: SafeBranchNameSchema,
+  standards: RepoStandardsSnapshotSchema,
+  digestMatched: z.boolean().optional(),
+  excerpts: z.array(RepoStandardExcerptSchema).max(8).optional(),
+});
+export type AssistantRepoStandardsItem = z.output<typeof AssistantRepoStandardsItemSchema>;
+
+export const AssistantGetRepoStandardsOutputSchema = z.object({
+  workspaceId: z.string().min(1),
+  taskKey: AssistantRouteTaskKeySchema,
+  trustBoundary: z.literal("untrusted_normative_data_only").default("untrusted_normative_data_only"),
+  grantsPermissions: z.literal(false).default(false),
+  verified: z.boolean(),
+  verificationReason: z.string().max(300).optional(),
+  repos: z.array(AssistantRepoStandardsItemSchema),
+});
+export type AssistantGetRepoStandardsOutput = z.output<typeof AssistantGetRepoStandardsOutputSchema>;
+
+const AssistantManageScopeBaseSchema = z.object({
+  sourceKind: AssistantRouteSourceKindSchema,
+  hostId: z.string().trim().min(1).max(128),
+  assistantSessionId: z.string().trim().min(1).max(128),
+  assistantWorkspaceId: z.string().trim().min(1).max(128).optional(),
+  taskKey: AssistantRouteTaskKeySchema.optional(),
+  workspaceId: z.string().trim().min(1).max(128).optional(),
+});
+
+/** 受控项目管理入口：显式开发授权、绑定执行者至成员 worktree、更新进度/验证证据与事件对账确认。 */
+export const AssistantManageProjectInputSchema = z
+  .discriminatedUnion("action", [
+    AssistantManageScopeBaseSchema.extend({
+      action: z.literal("authorize_dev"),
+      /** 必填：来源助理时间线中真实用户授权消息 ID，由服务端独立通过 timeline.refetch 核验完整任务专属确认指令。 */
+      userMessageId: z.string().trim().min(1).max(128),
+      /** 可选：调用方看到的当前仓与分支范围摘要，服务端会在锁内复核一致防范围漂移。 */
+      expectedScopeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+      scope: z.string().trim().max(300).optional(),
+      launchProjectLeadIfProjectLed: z.boolean().default(true),
+      leadProfileIdOverride: z.string().trim().min(1).max(128).optional(),
+    }),
+    AssistantManageScopeBaseSchema.extend({
+      action: z.literal("bind_executor"),
+      repoAlias: SafeAliasSchema,
+      expectedStandardsDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      executorAgentId: z.string().trim().min(1).max(128).optional(),
+      taskPrompt: z.string().trim().min(1).max(20_000).optional(),
+      taskDispatchId: z.string().trim().min(1).max(128).optional(),
+      spawn: z
+        .object({
+          provider: z.string().trim().min(1).max(160),
+          title: z.string().trim().min(1).max(120).optional(),
+          modeId: z.string().trim().min(1).max(64).optional(),
+          thinkingOptionId: z.string().trim().min(1).max(64).optional(),
+        })
+        .optional(),
+      allowReferenceReadonly: z.boolean().default(false),
+    }),
+    AssistantManageScopeBaseSchema.extend({
+      action: z.literal("update_progress"),
+      repoAlias: SafeAliasSchema.optional(),
+      executorStatus: RepoExecutorStatusSchema.optional(),
+      executorSummary: z.string().trim().max(500).optional(),
+      executorError: z.string().trim().max(500).optional(),
+      dependencies: z.array(z.string().trim().min(1).max(128)).max(50).optional(),
+      memberDependsOn: z.record(z.string(), z.array(z.string().trim().min(1).max(128)).max(50)).optional(),
+      addBlocker: z
+        .object({
+          id: z.string().trim().min(1).max(128).optional(),
+          repoAlias: z.string().trim().min(1).max(128).optional(),
+          summary: z.string().trim().min(1).max(500),
+          severity: z.enum(["low", "medium", "high"]).default("medium"),
+        })
+        .optional(),
+      resolveBlockerId: z.string().trim().min(1).max(128).optional(),
+      addDecision: z
+        .object({
+          id: z.string().trim().min(1).max(128).optional(),
+          repoAlias: z.string().trim().min(1).max(128).optional(),
+          question: z.string().trim().min(1).max(500),
+          options: z.array(z.string().trim().min(1).max(160)).max(8).optional(),
+        })
+        .optional(),
+      resolveDecision: z
+        .object({
+          id: z.string().trim().min(1).max(128),
+          resolution: z.string().trim().min(1).max(500),
+        })
+        .optional(),
+      recordVerification: z
+        .object({
+          repoAlias: SafeAliasSchema,
+          evidenceId: z.string().trim().min(1).max(128).optional(),
+          kind: z.enum(["test", "typecheck", "lint", "e2e", "review", "manual"]),
+          status: z.enum(["passed", "failed", "blocked", "unverified"]),
+          command: z.string().trim().max(300).optional(),
+          summary: z.string().trim().min(1).max(600),
+          artifactPaths: z.array(z.string().trim().max(512)).max(10).optional(),
+        })
+        .optional(),
+      acceptanceStatus: AssistantAcceptanceStatusSchema.optional(),
+    }),
+    AssistantManageScopeBaseSchema.extend({
+      action: z.literal("sync_events"),
+      sinceSeq: z.number().int().nonnegative().default(0),
+      ackSeq: z.number().int().nonnegative().optional(),
+      reconcileDelivery: z.boolean().default(true),
+    }),
+  ])
+  .refine(
+    (value) => Boolean(value.taskKey || value.workspaceId),
+    "必须提供 taskKey 或 workspaceId",
+  );
+export type AssistantManageProjectInput = z.output<typeof AssistantManageProjectInputSchema>;
+
+export const AssistantManageProjectOutputSchema = z.object({
+  ok: z.literal(true),
+  action: z.enum(["authorize_dev", "bind_executor", "update_progress", "sync_events"]),
+  workspace: AssistantWorkspaceSnapshotSchema,
+  events: z.array(AssistantProjectEventSchema).optional(),
+  reconciledCount: z.number().int().nonnegative().optional(),
+  boundExecutor: RepoExecutorStateSchema.optional(),
+  alreadyAuthorized: z.boolean().optional(),
+  taskDispatched: z.boolean().optional(),
+  alreadyDispatched: z.boolean().optional(),
+});
+export type AssistantManageProjectOutput = z.output<typeof AssistantManageProjectOutputSchema>;
+
+/** 个人助理结构化四路路由契约（严禁基于原始正文关键词直接触发写仓或任意开工）。 */
+export const AssistantRouteIntentSchema = z.enum([
+  "consultation",
+  "single_repo",
+  "multi_repo",
+  "uncertain",
+  "continuation",
+]);
+export type AssistantRouteIntent = z.output<typeof AssistantRouteIntentSchema>;
+
+export const AssistantRouteTaskInputSchema = z.object({
+  routeIntent: AssistantRouteIntentSchema,
+  requirementText: z.string().trim().min(1, "需求描述不能为空").max(20_000),
+  title: z.string().trim().min(1).max(120).optional(),
+  slug: SafeSlugSchema.optional(),
+  singleRepoProjectId: z.string().trim().min(1).max(128).optional(),
+  baseBranch: SafeBranchNameSchema.optional(),
+  branch: SafeBranchNameSchema.optional(),
+  plannerProfileIdOverride: z.string().trim().min(1).max(128).optional(),
+  melosIssueId: z.string().trim().min(1).max(128).optional(),
+  melosIssueIdentifier: z.string().trim().min(1).max(64).optional(),
+  melosProjectAlias: z.string().trim().min(1).max(128).optional(),
+  releaseOrder: ReleaseOrderSchema.optional(),
+  mapSnapshotId: z.string().trim().min(1).max(128).optional(),
+  seedContext: PlanningSeedContextSchema.optional(),
+  ledMode: AssistantLedModeSchema.optional(),
+  origin: AssistantRouteOriginSchema,
+});
+export type AssistantRouteTaskInput = z.output<typeof AssistantRouteTaskInputSchema>;
+
+export const AssistantRouteTaskOutputSchema = z.object({
+  ok: z.literal(true),
+  routeKind: z.enum(["consultation", "single_repo", "multi_repo"]),
+  status: z.enum(["noop", "created", "reused"]),
+  workspaceCreated: z.boolean(),
+  workspaceId: z.string().min(1).optional(),
+  requiresUserConfirmation: z.boolean(),
+  devAuthorizationRequired: z.boolean().default(false),
+  workspace: AssistantWorkspaceSnapshotSchema.optional(),
+  singleRepo: z
+    .object({
+      projectId: z.string().min(1),
+      directory: z.string().min(1),
+      branch: z.string().optional(),
+      baseBranch: z.string().optional(),
+    })
+    .optional(),
+  notice: z.string().max(1000).optional(),
+});
+export type AssistantRouteTaskOutput = z.output<typeof AssistantRouteTaskOutputSchema>;
+
+/** 宿主原生插件订阅：按来源与可选工作区/任务键增量回放并实时推送关键事件。 */
+export const AssistantWatchEventsInputSchema = z.object({
+  sourceKind: AssistantRouteSourceKindSchema,
+  hostId: z.string().trim().min(1).max(128),
+  assistantSessionId: z.string().trim().min(1).max(128),
+  assistantWorkspaceId: z.string().trim().min(1).max(128).optional(),
+  taskKey: AssistantRouteTaskKeySchema.optional(),
+  workspaceId: z.string().trim().min(1).max(128).optional(),
+  sinceSeq: z.number().int().nonnegative().default(0),
+});
+export type AssistantWatchEventsInput = z.output<typeof AssistantWatchEventsInputSchema>;

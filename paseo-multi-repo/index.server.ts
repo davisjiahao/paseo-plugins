@@ -1,4 +1,4 @@
-import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginServerContext, PluginSettingsState, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import {
   aiCancelJobRpc, // 改动原因：引入 MRA-001 取消活跃 AI 任务独立 RPC 契约；业务背景：T2/T3 共用注册 multi_repo.ai_cancel_job；影响范围：index.server.ts
   aiPlanHydrateRpc, // 改动原因：引入 MRA-001 预览水合与门控重算独立 RPC 契约；业务背景：T2 注册 multi_repo.ai_plan_hydrate；影响范围：index.server.ts
@@ -41,6 +41,12 @@ import {
   getPlanningStateRpc, // MRA-002：查询规划阶段与后台建仓实时进度 RPC
   supplementPlanningRequirementRpc, // MRA-002：补充需求正文并重算纯外链阻断 RPC
   approveAndCommitPlanRpc, // MRA-002：确认提案并立即返回后台建仓 RPC
+  assistantPlanWorkspaceRpc, // 常驻个人助理受限空多仓规划入口 RPC
+  assistantQueryWorkspaceRpc, // 常驻个人助理受限只读查询入口 RPC
+  assistantGetRepoStandardsRpc, // V2：常驻个人助理逐仓规范受控取回与核对 RPC
+  assistantManageProjectRpc, // V2：常驻个人助理受控项目管理 RPC
+  assistantRouteTaskRpc, // V2：常驻个人助理结构化四路路由 RPC
+  assistantWatchEventsSubscription, // V2：常驻个人助理关键事件原生订阅流
   cancelBatchAttachRpc, // MRA-002：取消进行中后台建仓 RPC
   abandonEmptyWorkspaceRpc, // MRA-002：放弃未建仓空多仓工作区 RPC
   unlockPlanningSessionRpc, // 跳过拉仓并原子解锁当前规划会话 RPC
@@ -65,9 +71,15 @@ import {
 } from "./server/bots-teams-store";
 import {
   DEFAULT_MULTI_REPO_SETTINGS,
+  type MultiRepoMeta,
   MultiRepoMetaSchema,
   type MultiRepoSettings,
   MultiRepoSettingsSchema,
+  type AssistantGetRepoStandardsInput,
+  type AssistantManageProjectInput,
+  type AssistantPlanWorkspaceInput,
+  type AssistantQueryWorkspaceInput,
+  type AssistantRouteCreatedVia,
   type StartAiSessionPlanningInput,
   pluginSettings,
 } from "./shared/schema";
@@ -91,6 +103,23 @@ import {
   unlockPlanningSession,
   watchPlanningProgress,
 } from "./server/ai-session-planning";
+import {
+  AssistantRouteRegistry,
+  assistantGetRepoStandards,
+  assistantManageProject,
+  assistantPlanWorkspace,
+  assistantQueryWorkspace,
+  assistantRouteTask,
+  watchAssistantEvents,
+} from "./server/assistant-route";
+import {
+  appendEventToOutbox,
+  computeDerivedProjectStage,
+  defaultAssistantEventHub,
+  evaluateAcceptanceReadiness,
+  isV2ManagedAssistantWorkspace,
+} from "./server/assistant-events";
+import { deliverAndPersistAssistantEvent } from "./server/ai-session-planning";
 import { ClaimBridgeError, startClaimBridge } from "./server/claim-bridge";
 import { readDchatTwinSidebarSummary } from "./server/dchat-twin-summary-reader";
 import {
@@ -153,6 +182,8 @@ export default function contribute(server: PluginServerContext) {
   const watcherRegistry = new MultiRepoWatcherRegistry();
   const aiJobRegistry = new AiJobRegistry(); // 改动原因：创建 MRA-001 活跃 AI 任务注册表（CONTRACT-MRA001-04）；业务背景：统一管理 ai_plan_watch 与 ai_provision_watch 取消、分界点前/后语义与插件卸载清理；影响范围：index.server.ts
   const planningRegistry = new AiSessionPlanningRegistry(); // 创建 MRA-002 空多仓会话规划与后台建仓任务注册表
+  const assistantRouteRegistry = new AssistantRouteRegistry(); // 创建常驻个人助理多仓路由并发单飞去重注册表
+  const assistantEventHub = defaultAssistantEventHub; // V2：与 provisioner/pending-members/agent-bridge 共用同一事件中心（R06），防止挂仓与订阅分流漏事件
   const leadResendCache = new LeadResendCache(); // 改动原因：创建 MRA-001 T3 分界点后 Lead 重发内存缓存（10 分钟 TTL，上限 50）；业务背景：支撑 ai_resend_lead 幂等重发与 dispose 统一清理；影响范围：index.server.ts
   const externalTaskFeedReader = new ExternalTaskFeedReader(); // Phase B2：定时（30s）安全只读加载外部任务源并维护内存缓存
   externalTaskFeedReader.start();
@@ -230,6 +261,16 @@ export default function contribute(server: PluginServerContext) {
     input: StartAiSessionPlanningInput,
   ) {
     try {
+      if (
+        input &&
+        typeof input === "object" &&
+        "assistantOrigin" in input &&
+        (input as Record<string, unknown>).assistantOrigin !== undefined
+      ) {
+        throw new Error(
+          "[ASSISTANT_ORIGIN_FORBIDDEN] 普通多仓规划 RPC 禁止传入 assistantOrigin，请改用个人助理专用入口 assistant_plan_workspace",
+        );
+      }
       const settings = await readLatestSettings();
       return await startAiSessionPlanning(paseo, settings, input, {
         registry: planningRegistry,
@@ -237,6 +278,78 @@ export default function contribute(server: PluginServerContext) {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "启动空多仓规划失败");
+      throw new Error(redactSecrets(msg));
+    }
+  }
+
+  async function executeAssistantPlanWorkspace(
+    paseo: AiSessionPlanningPaseoApi,
+    input: AssistantPlanWorkspaceInput,
+    createdVia: AssistantRouteCreatedVia,
+  ) {
+    try {
+      const settings = await readLatestSettings();
+      return await assistantPlanWorkspace(paseo, settings, input, {
+        planningRegistry,
+        routeRegistry: assistantRouteRegistry,
+        index: multiRepoIndex,
+        assistantEventHub,
+        createdVia,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "启动个人助理多仓规划失败");
+      throw new Error(redactSecrets(msg));
+    }
+  }
+
+  async function executeAssistantQueryWorkspace(
+    paseo: AiSessionPlanningPaseoApi,
+    input: AssistantQueryWorkspaceInput,
+  ) {
+    try {
+      return await assistantQueryWorkspace(paseo, input, {
+        planningRegistry,
+        routeRegistry: assistantRouteRegistry,
+        index: multiRepoIndex,
+        assistantEventHub,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "查询个人助理多仓状态失败");
+      throw new Error(redactSecrets(msg));
+    }
+  }
+
+  async function executeAssistantGetRepoStandards(
+    paseo: AiSessionPlanningPaseoApi,
+    input: AssistantGetRepoStandardsInput,
+  ) {
+    try {
+      return await assistantGetRepoStandards(paseo, input, {
+        planningRegistry,
+        routeRegistry: assistantRouteRegistry,
+        index: multiRepoIndex,
+        assistantEventHub,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "加载或核对逐仓规范失败");
+      throw new Error(redactSecrets(msg));
+    }
+  }
+
+  async function executeAssistantManageProject(
+    paseo: AiSessionPlanningPaseoApi,
+    input: AssistantManageProjectInput,
+  ) {
+    try {
+      const settings = await readLatestSettings();
+      return await assistantManageProject(paseo, settings, input, {
+        planningRegistry,
+        routeRegistry: assistantRouteRegistry,
+        index: multiRepoIndex,
+        assistantEventHub,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "执行项目管理操作失败");
       throw new Error(redactSecrets(msg));
     }
   }
@@ -264,6 +377,7 @@ export default function contribute(server: PluginServerContext) {
     return attachRepo(paseo as unknown as ProvisionerPaseoApi, input, {
       baseDir: settings.workspaceBaseDir,
       index: multiRepoIndex,
+      assistantEventHub,
       actor: { type: "human" }, // RPC 入口显式标记为人工操作来源
     });
   });
@@ -277,6 +391,7 @@ export default function contribute(server: PluginServerContext) {
     return detachRepo(paseo as unknown as ProvisionerPaseoApi, input, {
       baseDir: settings.workspaceBaseDir,
       index: multiRepoIndex,
+      assistantEventHub,
       actor: { type: "human" }, // RPC 入口显式标记为人工操作来源
     });
   });
@@ -483,11 +598,74 @@ export default function contribute(server: PluginServerContext) {
     return await executeStartAiSessionPlanning(paseo as unknown as AiSessionPlanningPaseoApi, input);
   });
 
+  // 常驻个人助理受限多仓规划与只读查询 RPC（复用官方通道与 startAiSessionPlanning，强制来源隔离与幂等单飞）
+  handleRpc(assistantPlanWorkspaceRpc, async (input, { paseo }) => {
+    return await executeAssistantPlanWorkspace(
+      paseo as unknown as AiSessionPlanningPaseoApi,
+      input,
+      "daemon-rpc",
+    );
+  });
+
+  handleRpc(assistantRouteTaskRpc, async (input, { paseo }) => {
+    try {
+      const settings = await readLatestSettings();
+      return await assistantRouteTask(
+        paseo as unknown as AiSessionPlanningPaseoApi,
+        settings,
+        input,
+        {
+          planningRegistry,
+          routeRegistry: assistantRouteRegistry,
+          index: multiRepoIndex,
+          assistantEventHub,
+          createdVia: "daemon-rpc",
+        },
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "个人助理路由失败");
+      throw new Error(redactSecrets(msg));
+    }
+  });
+
+  handleRpc(assistantQueryWorkspaceRpc, async (input, { paseo }) => {
+    return await executeAssistantQueryWorkspace(paseo as unknown as AiSessionPlanningPaseoApi, input);
+  });
+
+  handleRpc(assistantGetRepoStandardsRpc, async (input, { paseo }) => {
+    return await executeAssistantGetRepoStandards(paseo as unknown as AiSessionPlanningPaseoApi, input);
+  });
+
+  handleRpc(assistantManageProjectRpc, async (input, { paseo }) => {
+    return await executeAssistantManageProject(paseo as unknown as AiSessionPlanningPaseoApi, input);
+  });
+
+  handleRpc(assistantWatchEventsSubscription, async (input, context) => {
+    // 遵循 @getpaseo/plugin 订阅契约：初始化/来源核验异常必须 reject 拒绝订阅（严禁吞错）；
+    // 建立成功后挂起至 context.signal 中止，防止 Promise 提前 settle 导致宿主过早关闭订阅。
+    await watchAssistantEvents(
+      context.paseo as unknown as AiSessionPlanningPaseoApi,
+      input,
+      context,
+      {
+        planningRegistry,
+        routeRegistry: assistantRouteRegistry,
+        index: multiRepoIndex,
+        assistantEventHub,
+      },
+    );
+    if (context.signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      context.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  });
+
   handleRpc(getPlanningStateRpc, async (input, { paseo }) => {
     try {
       return await getPlanningState(paseo as unknown as AiSessionPlanningPaseoApi, input, {
         registry: planningRegistry,
         index: multiRepoIndex,
+        assistantEventHub,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "查询规划状态失败");
@@ -514,6 +692,7 @@ export default function contribute(server: PluginServerContext) {
         registry: planningRegistry,
         index: multiRepoIndex,
         notifications: server.notifications,
+        assistantEventHub,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "提交后台建仓失败");
@@ -554,6 +733,7 @@ export default function contribute(server: PluginServerContext) {
         registry: planningRegistry,
         index: multiRepoIndex,
         notifications: server.notifications,
+        assistantEventHub,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "解锁规划会话失败");
@@ -567,6 +747,7 @@ export default function contribute(server: PluginServerContext) {
       return await retryPlanningSession(paseo as unknown as AiSessionPlanningPaseoApi, settings, input, {
         registry: planningRegistry,
         index: multiRepoIndex,
+        assistantEventHub,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? "重试会话失败");
@@ -614,6 +795,7 @@ export default function contribute(server: PluginServerContext) {
       const result = await retryPendingMember(paseo as unknown as ProvisionerPaseoApi, input, {
         baseDir: settings.workspaceBaseDir,
         index: multiRepoIndex,
+        assistantEventHub,
         actor: { type: "human" },
       });
       watcherRegistry.notifyWorkspace(input.workspaceId);
@@ -749,7 +931,191 @@ export default function contribute(server: PluginServerContext) {
     notifications: server.notifications, // 注入宿主通知通道
     readLatestSettings, // 注入最新工作区配置读取器
     planningRegistry, // 注入 MRA-002 会话规划注册表供 multi_repo_submit_plan 推送实时更新
+    planningDeps: { assistantEventHub },
   }); // 结束 agent-bridge 注册
+
+  type BoundExecutorHookTransition =
+    | { readonly kind: "turn"; readonly turnId: string | null; readonly outcome: PluginTurnOutcome }
+    | { readonly kind: "archived" };
+
+  const syncBoundExecutorStatus = async (
+    paseo: unknown,
+    agent: { readonly id?: string; readonly workspaceId?: string | null },
+    transition: BoundExecutorHookTransition,
+  ) => {
+    if (!agent?.id || !agent?.workspaceId) return;
+    const cached = multiRepoIndex.get(agent.workspaceId);
+    if (cached && (!isV2ManagedAssistantWorkspace(cached) || !cached.projectState)) return;
+    if (cached && !cached.projectState?.members.some((m) => m.executor?.agentId === agent.id)) return;
+
+    const { persistWorkspaceMetaWithRollback, readWorkspaceMultiRepoMeta, withWorkspaceLock } = await import(
+      "./server/provisioner"
+    );
+    const typedPaseo = paseo as unknown as AiSessionPlanningPaseoApi;
+    let evtToDeliver: ReturnType<typeof appendEventToOutbox>["event"] | undefined;
+    const updatedMeta = await withWorkspaceLock(agent.workspaceId, async () => {
+      let handle: Awaited<ReturnType<typeof readWorkspaceMultiRepoMeta>>["handle"];
+      let meta: MultiRepoMeta;
+      try {
+        ({ handle, meta } = await readWorkspaceMultiRepoMeta(typedPaseo, agent.workspaceId!, {
+          strictRefresh: true,
+        }));
+      } catch {
+        // 非多仓工作区或已归档删除时静默退出，不影响普通单仓生命周期
+        return null;
+      }
+      if (!isV2ManagedAssistantWorkspace(meta) || !meta.projectState) return null;
+      const matched = meta.projectState.members.find((m) => m.executor?.agentId === agent.id);
+      if (!matched || !matched.executor) return null;
+
+      let nextStatus: "completed" | "failed" | "stopped";
+      let outcomeKind: "completed" | "failed" | "canceled" | "archived";
+      let executorSummary: string;
+      let executorLastError: string | undefined;
+      let eventSummary: string;
+      const eventPayload: Record<string, unknown> = {
+        repoAlias: matched.alias,
+        agentId: agent.id,
+      };
+      let dedupSuffix: string;
+
+      if (transition.kind === "archived") {
+        if (matched.executor.status === "stopped" && matched.executor.summary === "会话已归档停止") {
+          return null;
+        }
+        nextStatus = "stopped";
+        outcomeKind = "archived";
+        executorSummary = "会话已归档停止";
+        executorLastError = matched.executor.lastError;
+        eventSummary = `子仓 ${matched.alias} 执行者 (${agent.id}) 已归档停止`;
+        dedupSuffix = `archived:${meta.projectState.revision + 1}`;
+      } else {
+        const { outcome, turnId } = transition;
+        if (turnId) eventPayload.turnId = turnId;
+        if (outcome.kind === "completed") {
+          nextStatus = "completed";
+          outcomeKind = "completed";
+          executorSummary = "回合结束（未自动验收）";
+          executorLastError = undefined;
+          eventSummary = `子仓 ${matched.alias} 执行者 (${agent.id}) 已结束回合（未自动验收）`;
+          dedupSuffix = `completed:${turnId ?? meta.projectState.revision + 1}`;
+        } else if (outcome.kind === "failed") {
+          nextStatus = "failed";
+          outcomeKind = "failed";
+          const cleanErrMsg = redactSecrets(outcome.error?.message || "执行回合失败").replace(/\s+/g, " ").trim().slice(0, 420);
+          const cleanErrCode =
+            typeof outcome.error?.code === "string" && outcome.error.code.trim()
+              ? redactSecrets(outcome.error.code.trim()).slice(0, 80)
+              : undefined;
+          executorLastError = (cleanErrCode ? `[${cleanErrCode}] ${cleanErrMsg}` : cleanErrMsg).slice(0, 500);
+          executorSummary = `回合失败：${executorLastError}`.slice(0, 500);
+          eventSummary = `子仓 ${matched.alias} 执行者 (${agent.id}) 回合失败：${executorLastError.slice(0, 200)}`;
+          eventPayload.errorMessage = cleanErrMsg;
+          if (cleanErrCode) eventPayload.errorCode = cleanErrCode;
+          dedupSuffix = `failed:${turnId ?? meta.projectState.revision + 1}`;
+        } else {
+          nextStatus = "stopped";
+          outcomeKind = "canceled";
+          const cleanReason = redactSecrets(outcome.reason || "回合已取消").replace(/\s+/g, " ").trim().slice(0, 400);
+          executorSummary = `回合已取消：${cleanReason}`.slice(0, 500);
+          executorLastError = undefined;
+          eventSummary = `子仓 ${matched.alias} 执行者 (${agent.id}) 回合已取消：${cleanReason.slice(0, 200)}`;
+          eventPayload.cancelReason = cleanReason;
+          dedupSuffix = `canceled:${turnId ?? meta.projectState.revision + 1}`;
+        }
+      }
+
+      eventPayload.status = nextStatus;
+      eventPayload.outcomeKind = outcomeKind;
+
+      const nowIso = new Date().toISOString();
+      const members = meta.projectState.members.map((m) =>
+        m.executor && m.executor.agentId === agent.id
+          ? {
+              ...m,
+              executor: {
+                ...m.executor,
+                status: nextStatus,
+                summary: executorSummary,
+                ...(executorLastError ? { lastError: executorLastError } : { lastError: undefined }),
+                updatedAt: nowIso,
+              },
+              updatedAt: nowIso,
+            }
+          : m,
+      );
+      let nextStateDraft = {
+        ...meta.projectState,
+        revision: meta.projectState.revision + 1,
+        members,
+        updatedAt: nowIso,
+      };
+      if (
+        nextStateDraft.acceptanceStatus === "verified" &&
+        !evaluateAcceptanceReadiness(meta, nextStateDraft).ok
+      ) {
+        nextStateDraft = {
+          ...nextStateDraft,
+          acceptanceStatus: "unverified",
+        };
+      }
+      const nextState = {
+        ...nextStateDraft,
+        stage: computeDerivedProjectStage(meta, nextStateDraft),
+      };
+      const withState = { ...meta, projectState: nextState };
+      const appended = appendEventToOutbox(
+        withState,
+        {
+          dedupKey: `executor_hook:${agent.workspaceId}:${agent.id}:${dedupSuffix}`,
+          kind: "executor_updated",
+          workspaceId: agent.workspaceId!,
+          summary: eventSummary,
+          payload: eventPayload,
+        },
+        nowIso,
+      );
+      if (!appended.duplicate) evtToDeliver = appended.event;
+      const nextMeta = { ...withState, assistantEvents: appended.outbox };
+      await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, `agentHook:${outcomeKind}`);
+      multiRepoIndex.set(agent.workspaceId!, nextMeta);
+      return nextMeta;
+    });
+    if (updatedMeta && evtToDeliver) {
+      await deliverAndPersistAssistantEvent(typedPaseo, agent.workspaceId, updatedMeta, evtToDeliver, {
+        assistantEventHub,
+        index: multiRepoIndex,
+      });
+    }
+  };
+
+  const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, { paseo }) => {
+    capturePaseo(paseo);
+    try {
+      await syncBoundExecutorStatus(paseo, payload.agent, {
+        kind: "turn",
+        turnId: payload.turnId ?? null,
+        outcome: payload.outcome,
+      });
+    } catch (err) {
+      console.warn(
+        "[paseo-multi-repo] agent.turn.after 同步执行者状态失败:",
+        redactSecrets(err instanceof Error ? err.message : String(err)),
+      );
+    }
+  });
+
+  const removeAgentArchiveHook = server.addHook("agent.archive.after", async (payload, { paseo }) => {
+    capturePaseo(paseo);
+    try {
+      await syncBoundExecutorStatus(paseo, payload.agent, { kind: "archived" });
+    } catch (err) {
+      console.warn(
+        "[paseo-multi-repo] agent.archive.after 同步执行者归档状态失败:",
+        redactSecrets(err instanceof Error ? err.message : String(err)),
+      );
+    }
+  });
 
   const removeCaptureOpenHook = server.addHook("agent.open.before", async (_payload, { paseo }) => {
     capturePaseo(paseo);
@@ -793,12 +1159,52 @@ export default function contribute(server: PluginServerContext) {
       }
       return await executeStartAiSessionPlanning(latestPaseo, input);
     },
+    executeAssistantPlan: async (input) => {
+      if (!latestPaseo) {
+        throw new ClaimBridgeError(
+          "PASEO_NOT_READY",
+          "多仓插件尚未获取宿主 Paseo 上下文，请先打开多仓面板或任意会话后重试",
+        );
+      }
+      return await executeAssistantPlanWorkspace(latestPaseo, input, "claim-bridge");
+    },
+    executeAssistantQuery: async (input) => {
+      if (!latestPaseo) {
+        throw new ClaimBridgeError(
+          "PASEO_NOT_READY",
+          "多仓插件尚未获取宿主 Paseo 上下文，请先打开多仓面板或任意会话后重试",
+        );
+      }
+      return await executeAssistantQueryWorkspace(latestPaseo, input);
+    },
+    executeAssistantStandards: async (input) => {
+      if (!latestPaseo) {
+        throw new ClaimBridgeError(
+          "PASEO_NOT_READY",
+          "多仓插件尚未获取宿主 Paseo 上下文，请先打开多仓面板或任意会话后重试",
+        );
+      }
+      return await executeAssistantGetRepoStandards(latestPaseo, input);
+    },
+    executeAssistantManage: async (input) => {
+      if (!latestPaseo) {
+        throw new ClaimBridgeError(
+          "PASEO_NOT_READY",
+          "多仓插件尚未获取宿主 Paseo 上下文，请先打开多仓面板或任意会话后重试",
+        );
+      }
+      return await executeAssistantManageProject(latestPaseo, input);
+    },
   });
 
   return () => {
     externalTaskFeedReader.stop();
     botsRpcClient.dispose();
     claimBridge.stop();
+    assistantRouteRegistry.disposeAll();
+    assistantEventHub.disposeAll();
+    removeTurnAfterHook();
+    removeAgentArchiveHook();
     removeCaptureTurnHook();
     removeCaptureOpenHook();
     planningRegistry.disposeAll(); // 插件卸载时中止 MRA-002 活跃后台建仓任务并释放订阅监听器
