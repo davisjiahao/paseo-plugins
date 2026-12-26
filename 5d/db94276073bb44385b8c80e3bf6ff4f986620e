@@ -1,0 +1,37 @@
+paseo-yuguang/README.md
+  s_98be9d15e71e7e::t_daa9a02a3dbb56 9-17
+paseo-yuguang/docs/migration-and-contracts.md
+  s_98be9d15e71e7e::t_4bbb9a8a24c9a1 6-7,11,53,55,57-58,60-61,63-64
+paseo-yuguang/server/core-adapter.ts
+  s_98be9d15e71e7e::t_c28900fd3d5636 48,147
+paseo-yuguang/server/core/README.md
+  s_98be9d15e71e7e::t_f16c286d2f080e 7-8,11,19-21,25,29-35,40-44
+paseo-yuguang/server/core/local.ts
+  s_98be9d15e71e7e::t_95e5e022c8b44c 11-12,20,24,26,31-35,42,44,48,50-52,54-56,60-61,66,68-69,73,75-76,87-88,100,102-103,105-106,108-109,117,119-120,123-124,126,136,150,157,164-165,167
+paseo-yuguang/server/core/migrate.ts
+  s_98be9d15e71e7e::t_000b222802b6db 8-9,11-13,19-21,25-26,30,34,38-40,44,54-56,66,69-70,74,78,81,86,88,90-93,95,101-102,107
+paseo-yuguang/server/core/package.json
+  s_98be9d15e71e7e::t_40bc5b15138b41 1-8
+paseo-yuguang/server/core/standalone.ts
+  s_98be9d15e71e7e::t_b591f5dc8da14a 22,28,33-34,40,44-45,50-51,64-65,68-70,73
+paseo-yuguang/tests/core-projection.test.ts
+  s_98be9d15e71e7e::t_ad77abac7f3c07 22,246
+paseo-yuguang/tests/standalone.test.ts
+  s_98be9d15e71e7e::t_4e49a2939fa27c 11-19,22-161,168-192
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "5ddb94276073bb44385b8c80e3bf6ff4f986620e",
+  "prompts": {},
+  "sessions": {
+    "s_98be9d15e71e7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b0bd-b130-71e2-86d1-b85c6b8041eb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
