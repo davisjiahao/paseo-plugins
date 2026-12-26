@@ -1,0 +1,19 @@
+paseo-multi-repo/tests/assistant-events-r05-r07.test.ts
+  s_a38c0428bc5c3b::t_bc6868dc1f736e 488,636,652,942,983,1072,1096,1108,1239,1276,1312-1313,1409,1433,1445,1570,1594,1606,1643
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "1ebe0d898a74d1c5455578811070688ecbb352d6",
+  "prompts": {},
+  "sessions": {
+    "s_a38c0428bc5c3b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ade0-6f08-7712-a4ca-878759daacc1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
