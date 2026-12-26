@@ -1,16 +1,14 @@
 # 余光统一个人助理（`paseo-yuguang`）使用、契约、迁移与回退说明
 
-## 1. 定位与本轮边界
+## 1. 核心与接入边界
 
-本包为余光统一个人助理重构的首批**公开独立只读核心插件**，遵守以下红线：
-
-1. **单一身份与会话入口**：复用现有个人助理主会话，不改版 UI、不新增独立主页、不复制侧栏、不开第二套配置、不新建平行 Bot。
-2. **仅本地只读**：本轮不执行真实主动投递（不调用 `timeline.append` / `notifications.send`）、不执行自动办理/外发/沙箱写盘/长期委托动作链。
-3. **严格公开解耦**：不依赖同仓兄弟目录（不 import `paseo-multi-repo` 等）、不读写其他插件内部文件、不含公司域名/个人绝对路径/账号/企业私有逻辑。
+1. 独立核心拥有本地事项、备注、到期提醒和日常办理记录。默认数据目录为 `~/.yuguang`。单独运行只需 [core/](../server/core/README.md)。
+2. Paseo 接入沿用个人助理主会话。一个入口接收每个事件。查询、工具、侧栏都从同一份事项投影读取。会话续办只能由宿主向原会话排队。没有独立的自动外发、审批、分工发送或跨会话委托。
+3. 只有离线迁移工具会按明确指定的源目录读取旧版数据。运行时不依赖兄弟插件。自定义 PASEO_HOME 使用该目录下的 `plugin-data/paseo-yuguang/core`，独立命令传入对应的 `--home`。
 
 ## 2. 既有参考出处与相对原逻辑的增量说明
 
-本包未全量移植旧版实验代码，也未继承或绕过旧版审批；仅提炼通用、无副作用、可测的身份/事项/只读摘要逻辑，并修复了历史独立 QA 与评审暴露的关键缺陷：
+下表记录早期只读版本的设计来源。日常办理的接入与授权另见第六节。
 
 | 逻辑域 | 参考出处（只读） | 相对原逻辑的核心增量与修复 |
 | :--- | :--- | :--- |
@@ -32,7 +30,7 @@
    - 绑定完成后，`yuguang.query-matters`、`yuguang.get-readonly-summary`、`yuguang.summary-stream` 等 RPC 查询与只读摘要**立即可用**；
    - Paseo 宿主仅在 `agent.open.before` 阶段挂载会话工具（`yuguang_query_matters`）。对于「先打开交互式会话、后首次绑定为个人助理」的场景，`yuguang.get-state` 的 `toolAttachmentStatus` 维持 `"pending_reopen"`（保持枚举向后兼容），**仅需用户在会话空闲时手动刷新一次当前 Agent** 即可触发真实 `agent.open.before` 挂载工具；若当前会话正处于忙碌/运行中，提示待当前任务结束后再手动刷新（插件**绝不自动中断**运行中会话、**绝不伪造**打开事件）；
    - 绑定与挂载生效后，后续的日常聊天、待办新增/变更与查询均**无需再次刷新**。
-2. **可信宿主身份与撤权持久化边界（`F02`/`F05`）**：插件不接受 RPC 自证 `hostId` 或越域 `userScope`，强依赖 `paseo.hosts.list().self.serverId` 与宿主设置 `userScope`（缺可信宿主接口即 fail-closed 拒绝绑定）。此外，锁定 SDK `registerSettings` 仅提供只读 `read()` / `subscribe()` 而无插件侧写回设置 API，因此 `yuguang.revoke-authorization` 立即清空内存授权、停止宿主读取并返回 `requiresHostSettingsDisable: true`，同时插件在冷启动 `settings.read()` 绝不自动恢复读授权（撤权后重启仍保持未授权，直至宿主侧显式重授或停用配置）。
+2. **可信宿主身份与撤权持久化边界（`F02`/`F05`）**：插件不接受 RPC 自证 `hostId` 或越域 `userScope`，强依赖 `paseo.hosts.list().self.serverId` 与宿主设置 `userScope`（缺可信宿主接口即 fail-closed 拒绝绑定）。此外，锁定 SDK `registerSettings` 仅提供只读 `read()` / `subscribe()` 而无插件侧写回设置 API，因此 `yuguang.revoke-authorization` 立即清空内存授权、停止宿主读取并返回 `requiresHostSettingsDisable: true`，单独启用设置不会恢复读授权。迁移后的身份恢复要求本机凭据和宿主身份匹配，撤权标记会阻止恢复。
 3. **宿主运行时注入与离线无依赖边界（`DEP-01`–`DEP-03`）**：Paseo `0.22.4` 宿主在加载插件时自动注入 `@getpaseo/plugin`、`@getpaseo/plugin/server` 与 `zod`（可零 `node_modules` 启动），但脱离宿主直接跑 `npm run typecheck` / `npm test` 需在隔离环境安装依赖（且需留意编译锁定 SDK `0.19.1` 与宿主运行时 `0.22.4` 的次版本差异）。
 4. **宿主插件工具权限策略提示（`A04`）**：Paseo `0.22.4` 宿主将插件挂载工具在策略层统一归类为 `workspace.write`；本插件 `yuguang_query_matters` 在实现上严格只读，接入更严只读策略时需以宿主版本演进为准。
 5. **`@getpaseo/plugin@0.19.1` 其余限制**：`PluginSessionOpenRequest` 不含新版 `request.capabilities`；锁定 SDK 无插件间进程内服务注册表（跨插件只读消费走 `yuguang.get-readonly-summary` / `yuguang.summary-stream`）；`paseo.agents.list()` 不提供 git diff hunk 或发布流元信息，此类数据须由版本化可选来源适配提供。
@@ -52,21 +50,15 @@
 - 去重与状态推进必须提供稳定的 `(sourceId, matterId, actionKey, roundKey, sourceSeq)`，并将调用上下文传入的 `context.scope` 原样填入 `authDomain`。
 - 离线契约样例：[docs/contracts/optional-source-v1.sample.json](./contracts/optional-source-v1.sample.json)。
 
-## 5. 本轮明确未接线项（不把待接入说成完成）
+## 5. 数据与权限
 
-1. **`paseo-multi-repo` 侧栏接线**：本轮严禁修改 `paseo-multi-repo/`，只读摘要消费接线留待后续独立阶段由主会话统筹。
-2. **私有/企业数据源适配**：企业 IM、工单、邮件、发布流等私有来源不在公开包中实现，留待后续私有适配包按 `SourceAdapter v1` 接入。
-3. **真实主动投递与通知**：本轮仅本地只读，不接入 `timeline.append` 卡片投递与 `server.notifications.send`。
-4. **动作执行与授权办理链**：任何写操作、代发、审批、自动办理均不在本轮范围内。
-5. **持久化落盘配置迁移**：本轮核心状态以宿主 `registerSettings` 与运行时只读缓存为主，不含旧实验盘文件自动迁移。
+本地任务只在核心中保存一次。摘要只使用脱敏字段。宿主原生审批保持独立。日常开关是办理上限，不代表已经绑定，也不能替代逐次授权。旧实验通知、演示投递、旧分工发送、外部业务系统及其凭据均不迁移。
 
-## 6. 迁移与回退步骤
+<a id="cutover"></a>
+## 6. 切换与回退
 
-### 从旧版实验插件迁移（人工分阶段）
-1. 停用旧版实验插件（确保不会并行投递卡片或持有旧权限），核对原生个人助理主会话在 `paseo-multi-repo` 中的绑定状态。
-2. 待主会话批准并完成审核后，安装 `paseo-yuguang` 并保持默认 `enabled: false`。
-3. 显式调用 `yuguang.configure-binding` 绑定目标个人助理会话，验证 `yuguang.query-matters` 与 `yuguang.get-readonly-summary` 一致。
-
-### 回退方案（零残留）
-1. 调用 `yuguang.revoke-authorization`（立即停用并清空全部内存作用域缓存与授权代次）。
-2. 在宿主停用或卸载 `paseo-yuguang` 插件即可完全回退；本插件不改写宿主会话元数据、不修改其他插件文件、不在日常目录留存业务待办文件。
+1. 确认唯一、未归档、来自可信宿主的个人助理主会话。比较 `yuguang.get-state`、宿主设置与实际会话。缺少绑定、绑定歧义或已撤权时停止，禁止改用最近聊天或普通分支。
+2. 在隔离宿主验证候选，保留旧插件目录、已核对的配置、办理记录和可恢复副本。等既有办理与续办队列结清。确认只有一个写入者。在切换窗口暂停旧办理，保留暂停前的配置与最后一致快照。
+3. 按 [核心说明](../server/core/README.md) 从离线快照导入全新目标。身份文件只包含 version、hostId、userScope、assistantId、engineId。核对会话、冲突、决策键和续办记录逐字节一致，禁止补发任何状态不明的请求。导入后保留备份。不要把真实数据提交到仓库。
+4. 核对类型检查和插件加载结果。确认已绑定、主机可信、作用域未变。用专门的会话核验办理与冲突，检查事项查询和侧栏摘要一致，确认无外发、无重复续办。在确认替代能力通过后停用 `paseo-assistant-lab`，保留旧安装和数据以便回退。重载后再核对实际运行插件及去重记录。
+5. 回退时先关闭新版日常办理，冻结最新账本，复核在途请求。在尚未产生新办理时可恢复切换前快照。若有新处理，须先对账并保留新决策及续办键，未经复核不能用旧备份覆盖。恢复旧写入者前确保新版不再处理，保留独立本地事项与撤权记录。

@@ -1,0 +1,8 @@
+{
+  "name": "yuguang-core",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=23.10.0" },
+  "scripts": { "start": "node standalone.ts", "migrate": "node migrate.ts" }
+}

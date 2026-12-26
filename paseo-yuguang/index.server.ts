@@ -30,6 +30,7 @@ import {
   PROJECTION_CONTRACT_MINOR,
   PROJECTION_CONTRACT_VERSION,
 } from "./shared/projection.ts";
+import { createCoreAdapter, resolveCoreHome } from "./server/core-adapter.ts";
 import type { PaseoHostReader } from "./server/paseo-session-source.ts";
 import { YuguangService, type YuguangServiceOptions } from "./server/yuguang-service.ts";
 
@@ -289,18 +290,21 @@ function parseSettingsState(
 /**
  * 余光统一个人助理 Paseo 插件服务端装配入口。
  * - 使用锁定 @getpaseo/plugin@0.19.1 真实扩展点：registerSettings / addHook / defineAgentTool / handle(RPC + Subscription)
- * - 严格本地只读：不写宿主元数据、不向时间线主动写卡、不发送真实通知、不接管非绑定会话
+ * - 只读查询沿用原授权；仅已迁移并通过校验的办理引擎可在原会话排队一次固定只读续办
  */
 export function createYuguangServer(
   server: PluginServerContext,
   overrides: YuguangServerOverrides = {},
 ): YuguangServerInstance {
+  const coreHome = overrides.coreHome ?? resolveCoreHome();
   const service =
     overrides.service ??
     new YuguangService({
       ...overrides,
+      coreHome,
       requireSettingsInit: true,
     });
+  const core = createCoreAdapter(coreHome, service);
   const now = overrides.now ?? (() => Date.now());
   let cachedPaseo: LoosePaseoApiLike | null = null;
   let disposed = false;
@@ -391,10 +395,11 @@ export function createYuguangServer(
 
   // 1. 宿主设置注册（默认停用 enabled=false；R11 显式区分 pending/invalid/ready，绝不忽略读取失败或退回 default 域）
   const settingsHandle = server.registerSettings(yuguangSettings);
+  let receivedSettingsUpdate = false;
   const settingsInitPromise = settingsHandle
     .read()
     .then((state) => {
-      if (disposed) return;
+      if (disposed || receivedSettingsUpdate) return;
       const parsed = parseSettingsState(state);
       if (parsed.ok) {
         service.applySettings(
@@ -403,12 +408,13 @@ export function createYuguangServer(
             : parsed.data,
           { fromStartupRead: true },
         );
+        core.updateSettings(parsed.data);
       } else {
         service.markSettingsInvalid(`宿主初始设置未就绪或校验失败（${parsed.reason}）`);
       }
     })
     .catch((err) => {
-      if (disposed) return;
+      if (disposed || receivedSettingsUpdate) return;
       const msg = err instanceof Error ? err.message : String(err);
       service.markSettingsInvalid(`宿主初始设置读取失败：${msg}`);
     });
@@ -416,14 +422,22 @@ export function createYuguangServer(
 
   const removeSettingsSub = settingsHandle.subscribe((state) => {
     if (disposed) return;
+    receivedSettingsUpdate = true;
     const parsed = parseSettingsState(state);
     if (parsed.ok) {
       service.applySettings(parsed.data, { fromStartupRead: false });
+      core.updateSettings(parsed.data);
     } else {
       // RD03-B4: 启动前保持 fail-closed，运行期已 ready 时拒收坏更新并保留上次合法绑定与缓存
+      core.updateSettings();
       service.handleInvalidSettingsUpdate(`宿主设置更新无效（${parsed.reason}）`);
     }
   });
+
+  const preparePaseo = (paseo: unknown) => {
+    observePaseo(paseo);
+    return core.prepare(settingsInitPromise);
+  };
 
   // 2. 锁定 SDK 生命周期 Hook：只读观察 + 仅对完整通过资格校验的已绑定个人助理挂载作用域绑定只读工具
   const currentHostId = () => service.getState().hostId;
@@ -471,7 +485,7 @@ export function createYuguangServer(
   });
 
   const removeCreateHook = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
-    observePaseo(paseo);
+    await preparePaseo(paseo);
     service.observeHook({
       eventName: "agent.create.after",
       hostId: currentHostId(),
@@ -487,8 +501,11 @@ export function createYuguangServer(
 
   const removeTurnBeforeHook = server.addHook(
     "agent.turn.before",
-    async ({ agent, turnId }, { paseo }) => {
-      observePaseo(paseo);
+    async (payload, context) => {
+      const { agent, turnId } = payload;
+      await preparePaseo(context.paseo);
+      const daily = await core.forEvent(context, agent.id, { hookName: "agent.turn.before", turnId });
+      if (daily) await daily.runtime.onTurnBefore(payload, daily.context);
       service.observeHook({
         eventName: "agent.turn.before",
         hostId: currentHostId(),
@@ -506,8 +523,11 @@ export function createYuguangServer(
 
   const removeTurnAfterHook = server.addHook(
     "agent.turn.after",
-    async ({ agent, turnId, outcome }, { paseo }) => {
-      observePaseo(paseo);
+    async (payload, context) => {
+      const { agent, turnId, outcome } = payload;
+      await preparePaseo(context.paseo);
+      const daily = await core.forEvent(context, agent.id, { hookName: "agent.turn.after", turnId });
+      if (daily) await daily.runtime.onTurnAfter(payload, daily.context);
       service.observeHook({
         eventName: "agent.turn.after",
         hostId: currentHostId(),
@@ -526,8 +546,11 @@ export function createYuguangServer(
 
   const removePermBeforeHook = server.addHook(
     "agent.permission.before",
-    async ({ agent, request }, { paseo }) => {
-      observePaseo(paseo);
+    async (payload, context) => {
+      const { agent, request } = payload;
+      await preparePaseo(context.paseo);
+      const daily = await core.forEvent(context, agent.id);
+      if (daily) await daily.runtime.onPermissionBefore(payload, daily.context);
       service.observeHook({
         eventName: "agent.permission.before",
         hostId: currentHostId(),
@@ -548,8 +571,11 @@ export function createYuguangServer(
 
   const removePermAfterHook = server.addHook(
     "agent.permission.after",
-    async ({ agent, requestId }, { paseo }) => {
-      observePaseo(paseo);
+    async (payload, context) => {
+      const { agent, requestId } = payload;
+      await preparePaseo(context.paseo);
+      const daily = await core.forEvent(context, agent.id);
+      if (daily) await daily.runtime.onPermissionAfter(payload, daily.context);
       service.observeHook({
         eventName: "agent.permission.after",
         hostId: currentHostId(),
@@ -565,8 +591,11 @@ export function createYuguangServer(
     },
   );
 
-  const removeCloseHook = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-    observePaseo(paseo);
+  const removeCloseHook = server.addHook("agent.close.after", async (payload, context) => {
+    const { agent } = payload;
+    await preparePaseo(context.paseo);
+    const daily = await core.forEvent(context, agent.id);
+    if (daily) await daily.runtime.onCloseAfter(payload, daily.context);
     service.observeHook({
       eventName: "agent.close.after",
       hostId: currentHostId(),
@@ -580,8 +609,11 @@ export function createYuguangServer(
     });
   });
 
-  const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-    observePaseo(paseo);
+  const removeArchiveHook = server.addHook("agent.archive.after", async (payload, context) => {
+    const { agent } = payload;
+    await preparePaseo(context.paseo);
+    const daily = await core.forEvent(context, agent.id);
+    if (daily) await daily.runtime.onArchiveAfter(payload, daily.context);
     service.observeHook({
       eventName: "agent.archive.after",
       hostId: currentHostId(),
@@ -596,55 +628,77 @@ export function createYuguangServer(
   });
 
   // 3. RPC 与只读摘要流式订阅注册
-  server.handle(getStateRpc, (_input, { paseo }) => {
-    observePaseo(paseo);
+  server.handle(getStateRpc, async (_input, { paseo }) => {
+    await preparePaseo(paseo);
     return service.getState();
   });
 
   server.handle(configureBindingRpc, async (input, { paseo }) => {
     observePaseo(paseo);
-    return await service.configureBinding(input);
+    const finish = core.beginChange();
+    let bound = false;
+    try {
+      const result = await service.configureBinding(input);
+      bound = input.enabled && result.state.identity.status === "bound" &&
+        result.state.identity.scope?.assistantId === input.assistantId;
+      return result;
+    } finally {
+      finish(bound);
+    }
   });
 
   server.handle(switchEngineRpc, async (input, { paseo }) => {
     observePaseo(paseo);
-    return await service.switchEngine(input);
+    const finish = core.beginChange();
+    try {
+      return await service.switchEngine(input);
+    } finally {
+      finish();
+    }
   });
 
   server.handle(revokeAuthorizationRpc, (input, { paseo }) => {
     observePaseo(paseo);
-    return service.revokeAuthorization(input.reason);
+    const result = service.revokeAuthorization(input.reason);
+    core.revokePin();
+    return result;
   });
 
   server.handle(syncHostSessionsRpc, async (input, { paseo }) => {
-    observePaseo(paseo);
+    const ready = preparePaseo(paseo);
+    if (ready) await ready;
     return await service.syncHostSessions(input.hostId);
   });
 
   server.handle(queryMattersRpc, async (input, { paseo }) => {
-    observePaseo(paseo);
+    const ready = preparePaseo(paseo);
+    if (ready) await ready;
     return await service.queryMatters(input);
   });
 
   server.handle(getReadOnlySummaryRpc, async (input, { paseo }) => {
-    observePaseo(paseo);
+    const ready = preparePaseo(paseo);
+    if (ready) await ready;
     return await service.getReadOnlySummary(input);
   });
 
   server.handle(listSourcesRpc, async (_input, { paseo }) => {
-    observePaseo(paseo);
+    const ready = preparePaseo(paseo);
+    if (ready) await ready;
     const sources = await service.listSources();
     return { sources: [...sources] };
   });
 
   server.handle(publishSourceSnapshotRpc, async (input, { paseo }) => {
-    observePaseo(paseo);
+    const ready = preparePaseo(paseo);
+    if (ready) await ready;
     return await service.publishSourceSnapshot(input);
   });
 
   // S01/QA-05/ACP-05: 按锁定 SDK 与 Paseo subscription-handlers.js 契约保持订阅活跃直至 abort/dispose 或授权代次变更（绝不跨授权域延续旧订阅）
-  server.handle(summaryStreamSubscription, (input, { paseo, push, signal }) => {
-    observePaseo(paseo);
+  server.handle(summaryStreamSubscription, async (input, { paseo, push, signal }) => {
+    const ready = preparePaseo(paseo);
+    if (ready) await ready;
     const openedAuthGen = service.getState().authGeneration;
 
     return new Promise<void>((resolve) => {
@@ -724,6 +778,7 @@ export function createYuguangServer(
     removeArchiveHook();
     cachedPaseo = null;
     service.setHostReader(null);
+    await core.dispose();
   };
 
   return { service, dispose };
