@@ -41,8 +41,9 @@ import { TakeoverTransactionManager } from "./server/core/takeover-tx"; // 引�
 import { registerHooksModule } from "./server/modules/hooks"; // 引入 M4 Hooks 空壳槽
 import { registerImportsModule } from "./server/modules/imports"; // 引入 QI-01 跨工具快速导入模块
 import { registerMcpModule } from "./server/modules/mcp"; // 引入 M2 MCP 空壳槽
-import { registerProvidersModule } from "./server/modules/providers"; // 引入 M1 Providers 空壳槽
-import { rememberPaseoApi, schedulePaseoProviderRefresh } from "./server/modules/providers/agent-sync"; // 接管/还原 Pi 与 OpenCode 后异步刷新 Paseo 全工作区模型目录
+import { createProvidersModuleRegistrar, getProvidersStore } from "./server/modules/providers";
+import { resolveRoutingGroupPlan } from "./server/modules/providers/router/gateway";
+import { rememberPaseoApi, schedulePaseoProviderRefresh } from "./server/modules/providers/agent-sync"; // 接管与还原后异步同步 Paseo 模型目录
 import { accountHasUsableCredential } from "./server/modules/providers/helpers/upstream-request"; // 改动原因：复用账号可用凭据判定过滤未就绪账号；影响范围：index.server.ts
 import type { ProvidersConfigSection } from "./server/modules/providers/types"; // 改动原因：读取 ConfigStore providers 分区构造启用目录快照；影响范围：index.server.ts
 import { registerSkillsModule } from "./server/modules/skills"; // 引入 M3 Skills 空壳槽
@@ -159,6 +160,9 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
   let errorMessage: string | null = null; // 最近一次脱敏后的运行故障提示
 
   const emitEvent = (kind: PccEventKind, summary: string): void => { // 向全部事件订阅者广播脱敏事件
+    if (kind === "providers_changed" && /^(oauth_committed|oauth_refresh_failed|account_auth_expired|account_cooldown):/.test(summary)) {
+      void schedulePaseoProviderRefresh(ctx, "claude");
+    }
     const payload: EventPayload = { // 构造脱敏事件载荷
       kind,
       ts: clock.isoNow(),
@@ -193,8 +197,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     };
   };
 
-  const getProvidersCatalog = (): ProvidersCatalogSnapshot => { // 改动原因：从 ConfigStore 热缓存与 Vault 构造只读启用 PCC 目录快照（0 磁盘 I/O）；影响范围：index.server.ts
-    const section = config.read<ProvidersConfigSection>("providers"); // 读取当前内存热缓存 providers 分区
+  const getProvidersCatalog = (section = config.read<ProvidersConfigSection>("providers")): ProvidersCatalogSnapshot => {
     const groups = (section.groups ?? [])
       .filter((g) => !g.disabled) // 过滤已停用路由组
       .map((g) => ({
@@ -262,6 +265,32 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     tx,
     fileWriteLocks, // 改动原因：向 Hooks 等服务端模块注入同一共享物理文件写锁注册表（T02b-2）；影响范围：index.server.ts
     fsOptions,
+    getClaudeCatalog: async () => {
+      // 复用既有接管校验与启用目录，绝不将凭据或接管文件传给 Paseo。
+      const { targets: [target] } = await scanTargets("claude");
+      const status = target.dimensionStatuses.providers;
+      if (status === "parse_error") throw new Error("Claude settings unavailable");
+      if (status !== "taken_over" || !httpServer.isListening()) return null;
+      const section = getProvidersStore(ctx)?.getHotSection();
+      if (!section) throw new Error("Providers unavailable");
+      const now = clock.now();
+      let recheckAt: number | undefined;
+      for (const { disabled, state, cooldownUntil } of section.accounts) {
+        if (!disabled && state !== "auth_expired" && cooldownUntil !== null && cooldownUntil > now) {
+          recheckAt = Math.min(recheckAt ?? Infinity, cooldownUntil);
+        }
+      }
+      return {
+        ...getProvidersCatalog(section), recheckAt,
+        routeFor(id: string) {
+          // 与推理网关使用同一热快照、时点和凭据检查。禁用前缀兜底及组名遮蔽的直连项。
+          const plan = resolveRoutingGroupPlan(section, id, now, secrets);
+          if (!plan.foundRoute || plan.resolvedModel !== id || !plan.candidates.length) return null;
+          if (plan.source === "group") return plan.group?.modelAlias === id ? "group" : null;
+          return "account_model";
+        },
+      };
+    },
     getRuntimeStatus: getStatus,
     emitEvent,
     waitForReady: () => readyPromise, // 暴露启动异步水合屏障，防止 contribute 同步注册的 Hook 在配置就绪前丢弃首事件（修复 S13）
@@ -322,6 +351,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     }
     await httpServer.stop(); // 先彻底关闭旧监听释放端口
     const status = await startHttpOnPort(nextPort); // 在新端口尝试绑定
+    void schedulePaseoProviderRefresh(ctx, "claude");
     emitEvent("runtime_changed", `http_restarted:port=${status.activePort ?? status.configuredPort}`); // 广播运行态变化
     return status; // 返回新运行态
   };
@@ -388,7 +418,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     const result = await tx.takeover(input); // 执行带预览锚点复核与回滚的接管事务
     if (result.status === "committed") { // 接管提交后广播目标变更事件
       emitEvent("target_changed", `takeover_committed:${input.targetId}`); // 推送脱敏通知
-      if ((input.targetId === "pi" || input.targetId === "opencode") && input.dimensions.includes("providers")) {
+      if ((input.targetId === "pi" || input.targetId === "opencode" || input.targetId === "claude") && input.dimensions.includes("providers")) {
         schedulePaseoProviderRefresh(ctx, input.targetId, { paseo: handlerCtx?.paseo }); // 异步刷新 Paseo 全局与全工作区模型目录缓存
       }
     }
@@ -402,7 +432,7 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     if (result.status === "restored") { // 还原成功后广播目标变更事件
       emitEvent("target_changed", `restore_committed:${input.snapshotId}`); // 推送脱敏通知
       const txInfo = await tx.getTx(input.opId);
-      if (txInfo.tx?.targetId === "pi" || txInfo.tx?.targetId === "opencode") {
+      if (txInfo.tx?.targetId === "pi" || txInfo.tx?.targetId === "opencode" || txInfo.tx?.targetId === "claude") {
         schedulePaseoProviderRefresh(ctx, txInfo.tx.targetId, { paseo: handlerCtx?.paseo }); // 还原后异步刷新 Paseo 模型目录缓存
       }
     }
@@ -426,19 +456,21 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
     return getStatus(); // 返回运行态视图
   });
 
-  server.handle(runtimeRestartRpc, async (input) => { // 8. 重启本地数据面（支持改端口后生效）
+  server.handle(runtimeRestartRpc, async (input, handlerCtx) => { // 8. 重启本地数据面（支持改端口后生效）
+    rememberPaseoApi(ctx, handlerCtx?.paseo);
     return restartHttp(input.port); // 执行停服与重绑
   });
 
-  server.handle(runtimeRotateTokenRpc, async () => { // 9. 轮换本地网关 Bearer Token 并递增纪元
+  server.handle(runtimeRotateTokenRpc, async (_input, handlerCtx) => { // 9. 轮换本地网关 Bearer Token 并递增纪元
     await readyPromise; // 等待启动引导完成
     const rotated = await secrets.rotateGatewayToken(); // 原子写入 0600 secrets.json 并更新热缓存
+    void schedulePaseoProviderRefresh(ctx, "claude", { paseo: handlerCtx?.paseo });
     emitEvent("runtime_changed", `gateway_token_rotated:epoch=${rotated.epoch}`); // 广播纪元变更
     return { ok: true as const, epoch: rotated.epoch, masked: rotated.masked }; // 仅返回纪元与脱敏掩码
   });
 
   server.handle(eventsStreamSubscription, (_input, { push, signal, paseo }) => { // 10. 注册统一实时事件流订阅
-    rememberPaseoApi(ctx, paseo);
+    void schedulePaseoProviderRefresh(ctx, "claude", { paseo }); // 已接管的用户首次打开 PCC 时也能校准
     const listener = (event: EventPayload): void => { // 封装单订阅者异步推送回调
       if (signal.aborted) return; // 已中止订阅不再推送
       void push(event).catch(() => { // 忽略客户端断连引起的推送拒绝
@@ -457,7 +489,11 @@ export function createControlCenterServer( // 构造完整服务端运行时并�
 
   // ==================== 装配业务模块（含 M1–M4 与快速导入模块） ====================
   const registrars: readonly ServerModuleRegistrar[] = overrides.modules ?? [
-    registerProvidersModule,
+    createProvidersModuleRegistrar({
+      onCommitDecision: event => {
+        if (event.applied && event.outcome === "refresh_success") void schedulePaseoProviderRefresh(ctx, "claude");
+      },
+    }),
     registerMcpModule,
     registerSkillsModule,
     registerHooksModule,

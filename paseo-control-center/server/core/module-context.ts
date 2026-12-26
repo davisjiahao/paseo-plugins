@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server"; // 引入 Pa
 import type { ControlCenterSettings } from "../../shared/settings"; // 引入宿主轻量设置快照类型（供单句柄透传）
 import type { ManagedTargetId, RuntimeStatusView } from "../../shared/types"; // 引入受管目标与运行态视图类型
 import type { AtomicFsOptions } from "./atomic-fs"; // 引入文件系统接缝选项
-import type { ClientAdapter } from "./adapters/types"; // 引入客户端适配器接口
+import type { ClientAdapter, ProvidersCatalogSnapshot } from "./adapters/types"; // 引入客户端适配器接口
 import type { Clock } from "./clock"; // 引入可注入时钟
 import type { ConfigStore } from "./config-store"; // 引入配置存储接口
 import type { FaultInjector } from "./faults"; // 引入故障注入接口
@@ -40,6 +40,10 @@ export interface ModuleContext { // T0 冻结并注入 M1–M4 的全部核心�
   readonly tx: TakeoverTransactionManager; // 接管与还原事务管理器
   readonly fileWriteLocks?: FileWriteLockRegistry; // 改动原因：向 Hooks 等模块透传跨模块物理文件写锁注册表（T02b-2）；影响范围：module-context.ts、index.server.ts、hooks/
   readonly fsOptions: AtomicFsOptions; // 含沙箱可写根守卫与写观测的原子文件选项
+  readonly getClaudeCatalog?: () => Promise<(ProvidersCatalogSnapshot & {
+    routeFor(id: string): "group" | "account_model" | null;
+    recheckAt?: number;
+  }) | null>; // null 表示未接管，读取失败必须抛出
   readonly getRuntimeStatus: () => RuntimeStatusView; // 读取当前最新运行态快照
   readonly emitEvent: (kind: PccEventKind, summary: string) => void; // 向 pcc.events.stream 推送脱敏事件
   readonly waitForReady?: () => Promise<void>; // 等待启动阶段异步配置/凭据水合完成（供 contribute 同步注册的 addHook 分发器首事件等待，修复 S13）

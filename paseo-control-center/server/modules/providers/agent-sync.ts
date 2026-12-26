@@ -5,9 +5,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
+import { ClaudeCatalogSync } from "./claude-catalog";
 import type { ModuleContext } from "../../core/module-context";
 
-export type RefreshablePaseoProvider = "pi" | "opencode";
+export type RefreshablePaseoProvider = "pi" | "opencode" | "claude";
 
 export interface PaseoProviderRefreshRequest {
   readonly targetId: RefreshablePaseoProvider;
@@ -17,7 +18,8 @@ export interface PaseoProviderRefreshRequest {
   readonly env: NodeJS.ProcessEnv;
 }
 
-export type PaseoProviderRefreshRunner = (request: PaseoProviderRefreshRequest) => Promise<void>;
+export type PaseoProviderRefreshRunner<T extends RefreshablePaseoProvider = RefreshablePaseoProvider> =
+  (request: PaseoProviderRefreshRequest & { targetId: T }) => Promise<void>;
 
 const DEFAULT_PASEO_REFRESH_TIMEOUT_MS = 15_000;
 const OPENCODE_WORKSPACE_REFRESH_CONCURRENCY = 4;
@@ -155,39 +157,44 @@ const cliFallbackRefreshRunner: PaseoProviderRefreshRunner = async (request) => 
 };
 
 interface TargetRefreshState {
-  running: boolean;
-  pending: boolean;
+  running?: Promise<void>;
+  pending?: { runner: PaseoProviderRefreshRunner; timeoutMs: number };
   controller?: AbortController;
 }
 
 class PaseoProviderRefreshCoordinator {
   private disposed = false;
   private readonly states = new Map<RefreshablePaseoProvider, TargetRefreshState>();
+  readonly claude: ClaudeCatalogSync;
 
   constructor(private readonly ctx: ModuleContext) {
-    ctx.lifecycle.register("providers.paseo-catalog-refresh", () => {
+    this.claude = new ClaudeCatalogSync(ctx, () => void schedulePaseoProviderRefresh(ctx, "claude"));
+    ctx.lifecycle.register("providers.paseo-catalog-refresh", async () => {
       this.disposed = true;
       for (const state of this.states.values()) {
-        state.pending = false;
+        state.pending = undefined;
         state.controller?.abort();
       }
       this.states.clear();
+      await this.claude.dispose();
     });
   }
 
-  schedule(targetId: RefreshablePaseoProvider, runner: PaseoProviderRefreshRunner, timeoutMs: number): void {
-    if (this.disposed) return;
+  schedule(targetId: RefreshablePaseoProvider, runner: PaseoProviderRefreshRunner, timeoutMs: number): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     let state = this.states.get(targetId);
     if (!state) {
-      state = { running: false, pending: false };
+      state = {};
       this.states.set(targetId, state);
     }
     if (state.running) {
       // 同目标正在刷新时只合并标记为 pending，完成后补跑 1 次最新配置，杜绝子进程堆叠
-      state.pending = true;
-      return;
+      state.pending = { runner, timeoutMs };
+      if (targetId === "claude") state.controller?.abort(); // 新目录使在途旧读取失效
+      return state.running;
     }
-    void this.runLoop(targetId, state, runner, timeoutMs);
+    state.running = this.runLoop(targetId, state, runner, timeoutMs);
+    return state.running;
   }
 
   private async runLoop(
@@ -196,10 +203,10 @@ class PaseoProviderRefreshCoordinator {
     runner: PaseoProviderRefreshRunner,
     timeoutMs: number,
   ): Promise<void> {
-    state.running = true;
     try {
       do {
-        state.pending = false;
+        if (state.pending) ({ runner, timeoutMs } = state.pending);
+        state.pending = undefined;
         if (this.disposed) break;
         const controller = new AbortController();
         state.controller = controller;
@@ -212,13 +219,15 @@ class PaseoProviderRefreshCoordinator {
             env: this.ctx.paths.getEnv(),
           });
         } catch {
-          // 刷新失败或被卸载中止不影响已落盘配置
+          if (targetId === "claude" && !controller.signal.aborted) {
+            this.claude.reportFailure();
+          }
         } finally {
           if (state.controller === controller) state.controller = undefined;
         }
       } while (state.pending && !this.disposed);
     } finally {
-      state.running = false;
+      state.running = undefined;
       state.controller = undefined;
     }
   }
@@ -231,37 +240,39 @@ function isIsolatedSandboxContext(ctx: ModuleContext): boolean {
   return path.resolve(ctx.paths.homeDir()) !== path.resolve(os.homedir());
 }
 
-/** 写完 Pi/OpenCode 配置后异步通知 Paseo 强制刷新该 provider 模型目录（优先官方 PaseoApi 刷新全工作区，单飞合并、非阻塞、沙箱零外呼） */
-export function schedulePaseoProviderRefresh(
+/** 按目标合并刷新；Claude 在刷新前通过 SDK 更新原生扩展目录 */
+export function schedulePaseoProviderRefresh<T extends RefreshablePaseoProvider>(
   ctx: ModuleContext,
-  targetId: RefreshablePaseoProvider,
-  options?: { runner?: PaseoProviderRefreshRunner; timeoutMs?: number; paseo?: PaseoApi },
-): void {
+  targetId: T,
+  options?: { runner?: PaseoProviderRefreshRunner<T>; timeoutMs?: number; paseo?: PaseoApi },
+): Promise<void> {
   if (options?.paseo) rememberPaseoApi(ctx, options.paseo);
-  const paseoApi = options?.paseo ?? PASEO_API_BY_CTX.get(ctx);
-  if (!options?.runner && !paseoApi && isIsolatedSandboxContext(ctx)) return; // 隔离测试沙箱绝不外呼宿主机 Paseo CLI
+  const paseoApi = PASEO_API_BY_CTX.get(ctx);
+  // Claude 仅走宿主 SDK，沙箱中的其他目标也不能回退到本机 CLI。
+  if (!options?.runner && !paseoApi && (targetId === "claude" || isIsolatedSandboxContext(ctx))) {
+    return Promise.resolve();
+  }
   let coordinator = COORDINATORS_BY_CTX.get(ctx);
   if (!coordinator) {
     coordinator = new PaseoProviderRefreshCoordinator(ctx);
     COORDINATORS_BY_CTX.set(ctx, coordinator);
   }
-  const runner: PaseoProviderRefreshRunner =
-    options?.runner ??
-    (async (request) => {
-      const api = PASEO_API_BY_CTX.get(ctx);
-      if (api) {
-        await refreshViaPaseoApi(api, request);
-        return;
-      }
-      if (!isIsolatedSandboxContext(ctx)) {
-        await cliFallbackRefreshRunner(request);
-      }
-    });
-  coordinator.schedule(targetId, runner, options?.timeoutMs ?? DEFAULT_PASEO_REFRESH_TIMEOUT_MS);
+  const runner: PaseoProviderRefreshRunner = async (request) => {
+    if (options?.runner) return options.runner({ ...request, targetId });
+    const api = PASEO_API_BY_CTX.get(ctx);
+    if (targetId === "claude") {
+      if (api) await coordinator.claude.run(api, request.signal, request.timeoutMs);
+      return;
+    }
+    if (api) return refreshViaPaseoApi(api, request);
+    if (!isIsolatedSandboxContext(ctx)) await cliFallbackRefreshRunner(request);
+  };
+  return coordinator.schedule(targetId, runner, options?.timeoutMs ?? DEFAULT_PASEO_REFRESH_TIMEOUT_MS);
 }
 
-/** 仅刷新已由 PCC 接管的 Pi/OpenCode providers，复用预览锚点、快照、原子写与回滚；未接管工具零写盘 */
+/** Claude 只更新 Paseo；Pi/OpenCode 仍复用接管预览、原子写与回滚 */
 export async function syncTakenOverAgents(ctx: ModuleContext): Promise<void> {
+  void schedulePaseoProviderRefresh(ctx, "claude");
   const activePort = ctx.getRuntimeStatus().activePort;
   if (activePort === null) return;
   const token = ctx.secrets.getGatewayToken();
