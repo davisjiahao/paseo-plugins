@@ -36,8 +36,12 @@ function dailyStatus(rec: DailySessionRecord, agent: HostAgentSummary) {
       Date.parse(agent.updatedAt ?? agent.lastActivityAt ?? "") > Date.parse(rec.updatedAt)) return null;
   switch (rec.stage) {
     case "running":
-      return agent.status === "running" || agent.status === "initializing"
-        ? { label: "办理中", working: true } : null;
+      if (agent.status !== "running" && agent.status !== "initializing") return null;
+      // 宿主已进入新回合时，旧回合的 running 记录已失效，不得继续冒充当前办理或拖脏整源。
+      if (rec.activeTurnId && agent.activeTurn?.turnId && agent.activeTurn.turnId !== rec.activeTurnId) {
+        return null;
+      }
+      return { label: "办理中", working: true };
     case "resumed":
       return { label: "已排队续办", working: true };
     case "failed":
@@ -135,8 +139,16 @@ export function withCoreObservations(batch: SourceBatchReadResult, ctx: CoreCont
         // 宿主待审批和异常优先。已处理动作只压制旧记录，不能遮住后续新一轮办理。
         if (hostMatters.some(o => o.matterId === matterId &&
           (o.state !== "done" || !(ms > Date.parse(o.observedAt))))) continue;
+        // 同回合长运行以宿主实时活跃时间校核鲜度；未证实同回合或宿主自身超时仍严格判过期。
+        const hostActiveMs = rec.stage === "running" && rec.activeTurnId &&
+          agent.activeTurn?.turnId === rec.activeTurnId
+          ? Date.parse(agent.updatedAt ?? agent.lastActivityAt ?? "")
+          : Number.NaN;
+        const freshnessMs = Number.isFinite(hostActiveMs) && hostActiveMs >= ms && hostActiveMs <= nowMs
+          ? hostActiveMs
+          : ms;
         if (!Number.isFinite(ms) || ms < 0 || ms > nowMs ||
-            (ctx.staleTtlMs >= 0 && nowMs - ms > ctx.staleTtlMs)) {
+            (ctx.staleTtlMs >= 0 && nowMs - freshnessMs > ctx.staleTtlMs)) {
           expired = true;
           continue;
         }

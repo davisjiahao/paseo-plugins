@@ -65,6 +65,10 @@ interface LoosePaseoAgentLike {
   readonly requiresAttention?: boolean;
   readonly attentionReason?: "finished" | "error" | "permission" | null;
   readonly pendingPermissions?: readonly LoosePendingPermissionLike[];
+  readonly activeTurn?: {
+    readonly turnId?: string;
+    readonly startedAt?: string | null;
+  } | null;
   readonly lastActivityAt?: string;
   readonly updatedAt?: string;
   readonly labels?: Readonly<Record<string, string>>;
@@ -165,6 +169,15 @@ function createHostReaderFromPaseo(
           const a = entry.agent;
           if (!a?.id) continue;
           const pendingPerms = extractPendingPermissions(a.pendingPermissions);
+          const activeTurnId =
+            typeof a.activeTurn?.turnId === "string" ? a.activeTurn.turnId.trim() : "";
+          const activeTurn = activeTurnId
+            ? {
+                turnId: activeTurnId,
+                startedAt:
+                  typeof a.activeTurn?.startedAt === "string" ? a.activeTurn.startedAt : null,
+              }
+            : null;
           collected.push({
             id: a.id,
             hostId,
@@ -182,6 +195,7 @@ function createHostReaderFromPaseo(
               ? a.pendingPermissions.length
               : 0,
             ...(pendingPerms.length > 0 ? { pendingPermissions: pendingPerms } : {}),
+            ...(activeTurn ? { activeTurn } : {}),
             lastActivityAt: a.lastActivityAt,
             updatedAt: a.updatedAt,
             labels: a.labels ? { ...a.labels } : undefined,

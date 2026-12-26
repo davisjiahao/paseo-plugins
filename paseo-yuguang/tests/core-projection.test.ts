@@ -115,6 +115,110 @@ test("已关闭、已归档、跨宿主、失联、过期和闲聊记录不得�
   assert.equal(summary.availability, "stale");
 });
 
+test("同回合长运行按宿主实时活跃时间保鲜，宿主失活、无同回合证实或跨回合旧记录严格隔离", async t => {
+  const { write, agent, agents, service, bind, daily, record } = fixture(t);
+  write("scope.json", scope);
+  const oldAt = new Date(instant - 120_000).toISOString();
+  const freshAt = new Date(instant - 5_000).toISOString();
+  const futureAt = new Date(instant + 5_000).toISOString();
+  await bind();
+
+  // 1. 同回合长运行且宿主持续活跃：不误判 stale，正常投影为办理中
+  agents.push(agent("long-live", {
+    status: "running",
+    activeTurn: { turnId: "turn-live", startedAt: oldAt },
+    updatedAt: freshAt,
+  }));
+  // 2. 宿主已切到新回合（turn-3），账本停留在旧回合（turn-2）：旧记录自动失效，不拖脏整源
+  agents.push(agent("advanced-turn", {
+    status: "running",
+    activeTurn: { turnId: "turn-3", startedAt: freshAt },
+    updatedAt: freshAt,
+  }));
+  daily(
+    record("long-live", { activeTurnId: "turn-live", updatedAt: oldAt }),
+    record("advanced-turn", { activeTurnId: "turn-2", updatedAt: oldAt }),
+  );
+  const liveProjection = yuguangMatterProjectionSchema.parse(await service.queryMatters());
+  const liveDaily = liveProjection.sources.find(s => s.sourceId === "yuguang-daily");
+  assert.equal(liveDaily?.status, "ready");
+  assert.equal(liveDaily?.stale, false);
+  assert.equal(liveProjection.counts.inProgress, 1);
+  assert.equal(liveProjection.inProgress[0]?.openTarget?.agentId, "long-live");
+
+  // 3. 同回合但宿主自身也已超过 staleTtlMs 无活跃更新：仍必须判 stale
+  agents[1] = agent("long-live", {
+    status: "running",
+    activeTurn: { turnId: "turn-live", startedAt: oldAt },
+    updatedAt: new Date(instant - 60_001).toISOString(),
+  });
+  const hungSummary = await service.getReadOnlySummary();
+  assert.equal(hungSummary.availability, "stale");
+  assert.equal(hungSummary.trustworthyZero, false);
+  assert.equal(hungSummary.counts.inProgress, 0);
+
+  // 4. 宿主时间戳未来漂移（> nowMs）：拒绝借未来时间保鲜，回退按账本时间判 stale
+  agents[1] = agent("long-live", {
+    status: "running",
+    activeTurn: { turnId: "turn-live", startedAt: oldAt },
+    updatedAt: futureAt,
+  });
+  const futureSummary = await service.getReadOnlySummary();
+  assert.equal(futureSummary.availability, "stale");
+  assert.equal(futureSummary.trustworthyZero, false);
+  assert.equal(futureSummary.counts.inProgress, 0);
+});
+
+test("createYuguangServer 宿主读取器真实透传 activeTurn，长回合与跨回合旧记录端到端生效", async t => {
+  const { home, write, agent, agents, daily, record } = fixture(t);
+  write("scope.json", scope);
+  const oldAt = new Date(instant - 120_000).toISOString();
+  const freshAt = new Date(instant - 5_000).toISOString();
+  agents.push(
+    agent("same-turn", {
+      status: "running",
+      activeTurn: { turnId: "turn-same", startedAt: oldAt },
+      updatedAt: freshAt,
+    }),
+    agent("next-turn", {
+      status: "running",
+      activeTurn: { turnId: "turn-new", startedAt: freshAt },
+      updatedAt: freshAt,
+    }),
+  );
+  daily(
+    record("same-turn", { activeTurnId: "turn-same", updatedAt: oldAt }),
+    record("next-turn", { activeTurnId: "turn-old", updatedAt: oldAt }),
+  );
+  const handlers = new Map<string, (input: unknown, context: unknown) => unknown>();
+  const server = {
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", revision: "r1", values: {
+        enabled: true, hostId: scope.hostId, userScope: scope.userScope, defaultEngineId: scope.engineId,
+        staleTtlMs: 60_000,
+      } }),
+      subscribe: () => () => {},
+    }),
+    addHook: () => () => {},
+    handle: ({ name }: { name: string }, handler: (input: unknown, context: unknown) => unknown) =>
+      handlers.set(name, handler),
+  } as unknown as PluginServerContext;
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: scope.hostId } }) },
+    agents: { list: async () => ({ entries: agents.map(a => ({ agent: a })) }) },
+    workspaces: { list: async () => ({ entries: [] }) },
+  };
+  const plugin = createYuguangServer(server, { coreHome: home, now: () => instant });
+  t.after(() => plugin.dispose());
+  const query = queryMattersRpc.output.parse(await handlers.get(queryMattersRpc.name)!({}, { paseo }));
+  const dailySource = query.sources.find(s => s.sourceId === "yuguang-daily");
+  assert.equal(dailySource?.status, "ready");
+  assert.equal(dailySource?.stale, false);
+  assert.equal(query.degradedReasons.length, 0);
+  assert.equal(query.counts.inProgress, 1);
+  assert.equal(query.inProgress[0]?.openTarget?.agentId, "same-turn");
+});
+
 test("未绑定、无映射、四种错域、撤权标记与运行时失权均不展示核心账本", async t => {
   const { home, service, write, bind } = fixture(t);
   localCommand(home, ["add", secret]);

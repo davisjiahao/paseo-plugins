@@ -61,6 +61,12 @@ export const hostPendingPermissionSchema = z.object({
 });
 export type HostPendingPermission = z.infer<typeof hostPendingPermissionSchema>;
 
+export const hostActiveTurnSchema = z.object({
+  turnId: z.string().trim().min(1),
+  startedAt: z.string().nullable().optional(),
+});
+export type HostActiveTurn = z.infer<typeof hostActiveTurnSchema>;
+
 export const hostAgentSummarySchema = z.object({
   id: z.string().trim().min(1),
   hostId: z.string().trim().min(1),
@@ -76,6 +82,7 @@ export const hostAgentSummarySchema = z.object({
   attentionReason: z.enum(["finished", "error", "permission"]).nullable().optional(),
   pendingPermissionsCount: z.number().int().nonnegative().optional(),
   pendingPermissions: z.array(hostPendingPermissionSchema).optional(),
+  activeTurn: hostActiveTurnSchema.nullable().optional(),
   lastActivityAt: z.string().optional(),
   updatedAt: z.string().optional(),
   labels: z.record(z.string(), z.string()).optional(),

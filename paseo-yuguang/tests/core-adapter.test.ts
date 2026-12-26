@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -151,6 +152,39 @@ test("默认根与隔离根分离，显式默认 PASEO_HOME 仍读取独立账�
   }
   process.env.PASEO_HOME = "~/isolated";
   assert.equal(resolveCoreHome(), path.join(os.homedir(), "isolated/plugin-data/paseo-yuguang/core"));
+});
+
+test("测试预加载脚本隔离默认 PASEO_HOME，避免误读写本机 ~/.yuguang，同时保留显式自定义隔离根", () => {
+  const realCoreHome = path.join(os.homedir(), ".yuguang");
+  const probe = `
+    import { resolveCoreHome } from "./server/core-adapter.ts";
+    console.log(JSON.stringify({ paseoHome: process.env.PASEO_HOME, coreHome: resolveCoreHome() }));
+  `;
+  const runProbe = (paseoHome?: string) => {
+    const env: NodeJS.ProcessEnv = { HOME: os.homedir(), PATH: process.env.PATH };
+    if (paseoHome !== undefined) env.PASEO_HOME = paseoHome;
+    const stdout = execFileSync(
+      process.execPath,
+      ["--import", "./tests/isolate-paseo-home.ts", "--input-type=module", "-e", probe],
+      { cwd: path.resolve(import.meta.dirname, ".."), env, encoding: "utf8" },
+    );
+    return JSON.parse(stdout.trim()) as { paseoHome: string; coreHome: string };
+  };
+
+  for (const input of [undefined, "", "~/.paseo", "~/.paseo/", path.join(os.homedir(), ".paseo")]) {
+    const res = runProbe(input);
+    assert.notEqual(res.coreHome, realCoreHome, `input=${String(input)} 不得落到本机 ~/.yuguang`);
+    assert.equal(
+      res.coreHome,
+      path.join(res.paseoHome, "plugin-data", "paseo-yuguang", "core"),
+    );
+    assert.equal(fs.existsSync(res.paseoHome), false, "退出后应清理自动创建的临时隔离目录");
+  }
+
+  const explicitRoot = path.join(os.tmpdir(), "paseo-yuguang-explicit-custom-root");
+  const custom = runProbe(explicitRoot);
+  assert.equal(custom.paseoHome, explicitRoot);
+  assert.equal(custom.coreHome, path.join(explicitRoot, "plugin-data", "paseo-yuguang", "core"));
 });
 
 test("首个 hook 自行恢复合法绑定，原会话只读排队一次，投影与侧栏同源", async t => {

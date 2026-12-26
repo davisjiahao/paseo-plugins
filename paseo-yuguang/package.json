@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.ts",
+    "test": "node --import ./tests/isolate-paseo-home.ts --test tests/*.test.ts",
     "check": "npm run typecheck && npm test"
   },
   "dependencies": {
