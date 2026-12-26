@@ -1,3 +1,5 @@
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import type { watchConfirmCoordinationRpc } from "../shared/contracts";
 import {
   WATCH_CARD_KIND,
   WATCH_CARD_VERSION,
@@ -9,6 +11,49 @@ import {
 } from "../shared/watch-types";
 
 export type WatchConflictCardStep = "intro" | "plan" | "later" | "settled";
+
+export function buildCoordinationRequest(
+  input: Omit<RpcInput<typeof watchConfirmCoordinationRpc>, "requestId">,
+) {
+  // 请求号只标识单次点击。完整冲突信息由服务端另行构造去重键。
+  const nonce = globalThis.crypto?.randomUUID?.() ??
+    `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return { ...input, requestId: `ui-coord-${nonce}` };
+}
+
+export function resolveCoordinationSendError(error: unknown): string {
+  // 只有明确的入参拒绝能确认本次未发送。断连也可能发生在接收端写入之后。
+  const message = error instanceof Error ? error.message : String(error);
+  if (/"code"\s*:\s*"too_big"/.test(message) && /"path"\s*:\s*\[\s*"requestId"\s*\]/.test(message)) {
+    return "本次未发送分工。请求号过长，请更新插件后重新确认。";
+  }
+  return "暂时无法确认分工是否送达。请先核对双方回执，暂勿重发。";
+}
+
+export function resolveCoordinationSendNotice(
+  result: Pick<RpcOutput<typeof watchConfirmCoordinationRpc>, "status" | "message">,
+): string {
+  switch (result.status) {
+    case "blocked_disabled":
+    case "blocked_revoked":
+    case "blocked_generation_mismatch":
+    case "blocked_host_mismatch":
+      return "本次未发送分工。请检查当前助理会话的看护授权。";
+    case "blocked_no_channel":
+      return "本次未发送分工。隔离演练通道未开启，请检查通道设置。";
+    case "blocked_not_found":
+    case "blocked_scope_mismatch":
+    case "blocked_stale_evidence":
+      return "本次未发送分工。原方案已失效，请查看最新冲突并重新预览。";
+    case "partial_failed":
+      return "至少一方送达失败。请先只读核对双方回执，避免重复发送。";
+    case "receipt_unknown":
+      return "分工回执不完整，暂时无法确认是否全部送达。请先只读核对，暂勿重发。";
+    case "delivered":
+    case "deduplicated":
+      return result.message;
+  }
+}
 
 export interface WatchNavigationAdapter {
   readonly openAgent: (input: {

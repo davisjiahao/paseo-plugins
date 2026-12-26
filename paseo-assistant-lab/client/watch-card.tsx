@@ -20,7 +20,10 @@ import {
   type WatchTimelineCardData,
 } from "../shared/watch-types";
 import {
+  buildCoordinationRequest,
   navigateToWatchSession,
+  resolveCoordinationSendError,
+  resolveCoordinationSendNotice,
   resolveBriefingWatermarkLabel,
   resolveCoordinationPhaseLabel,
   resolveRiskLevelBadge,
@@ -103,14 +106,17 @@ export function WatchTimelineCard(
     setNotice(res.hint);
   }
 
-  async function runAction(fn: () => Promise<string>) {
+  async function runAction(
+    fn: () => Promise<string>,
+    errorNotice = (error: unknown) => error instanceof Error ? error.message : String(error),
+  ) {
     if (busy) return;
     setBusy(true);
     try {
       const msg = await fn();
       setNotice(msg);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      setNotice(errorNotice(err));
     } finally {
       setBusy(false);
     }
@@ -255,19 +261,18 @@ export function WatchTimelineCard(
               }}
               onPress={() =>
                 void runAction(async () => {
-                  const res = await confirmCoordination({
+                  const res = await confirmCoordination(buildCoordinationRequest({
                     hostId: briefing.hostId,
                     assistantAgentId: liveState?.auth.assistantAgentId ?? activeCard.agentId,
                     conflictId: conflict.conflictId,
                     scopeKey: conflict.scopeKey,
                     evidenceVersion: conflict.evidenceVersion,
                     expectedWatchGeneration: liveState?.auth.watchGeneration ?? activeCard.watchGeneration,
-                    requestId: `ui-coord-${conflict.conflictId}-${Date.now()}`,
-                  });
+                  }));
                   setLiveState(res.state);
                   setLocalSteps((p) => ({ ...p, [conflict.conflictId]: "intro" }));
-                  return res.message;
-                })
+                  return resolveCoordinationSendNotice(res);
+                }, resolveCoordinationSendError)
               }
             >
               <Text

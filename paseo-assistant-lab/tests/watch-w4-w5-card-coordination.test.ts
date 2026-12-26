@@ -4,11 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildCoordinationRequest,
   navigateToWatchSession,
+  resolveCoordinationSendError,
+  resolveCoordinationSendNotice,
   resolveBriefingWatermarkLabel,
   resolveCoordinationPhaseLabel,
   resolveWatchConflictStep,
 } from "../client/watch-card-model";
+import { watchConfirmCoordinationRpc } from "../shared/contracts";
 import { ParallelSessionWatchService } from "../server/watch-service";
 
 const SANDBOX_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "yuguang-watch-w4w5-"));
@@ -64,6 +68,41 @@ function setupConflictPair(name: string, channelMode: "none" | "isolated_mock_on
   const conflict = service.getConflicts()[0]!;
   return { dir, statePath, service, conflict };
 }
+
+test("W4: 长冲突标识完整保留，同一毫秒的两次确认有独立短请求号", (t) => {
+  t.mock.method(Date, "now", () => 1798267927478);
+  const hostId = "qa-watch-release-host";
+  const input = {
+    hostId,
+    assistantAgentId: "assistant",
+    conflictId: `conflict::${hostId}::matter::${hostId}::fx-route-matter::matter::${hostId}::fx-summary-matter`,
+    scopeKey: "code:repo:entry",
+    evidenceVersion: 1,
+    expectedWatchGeneration: 2,
+  };
+  const schema = watchConfirmCoordinationRpc.input;
+  const first = buildCoordinationRequest(input);
+  assert.equal(schema.safeParse({ ...input, requestId: "x".repeat(128) }).success, true);
+  assert.equal(schema.safeParse({ ...input, requestId: "x".repeat(129) }).success, false);
+  assert.deepEqual(schema.parse(first), { ...input, requestId: first.requestId });
+  assert.notEqual(buildCoordinationRequest(input).requestId, first.requestId);
+});
+
+test("W4: 发送提示区分校验拒绝、送达不明与业务拦截，不显示内部错误", () => {
+  const raw = 'Request failed: [{"code":"too_big","maximum":128,"path":["requestId"]}]';
+  assert.match(resolveCoordinationSendError(new Error(raw)), /未发送.*请求号/);
+  for (const err of [new Error("socket closed"), "handler_error", raw.replace("requestId", "other")]) {
+    const message = resolveCoordinationSendError(err);
+    assert.match(message, /无法确认.*送达.*重发/);
+    assert.doesNotMatch(message, /socket|handler_error|too_big|未发送/);
+  }
+  const message = "internal details";
+  assert.match(resolveCoordinationSendNotice({ status: "blocked_stale_evidence", message }), /未发送.*预览/);
+  assert.match(resolveCoordinationSendNotice({ status: "blocked_revoked", message }), /未发送.*授权/);
+  assert.match(resolveCoordinationSendNotice({ status: "receipt_unknown", message }), /回执.*核对/);
+  assert.match(resolveCoordinationSendNotice({ status: "partial_failed", message }), /失败.*核对/);
+  assert.equal(resolveCoordinationSendNotice({ status: "delivered", message }), message);
+});
 
 test("W4: 卡片交互状态机、阶段语义标签、水位提示与原会话导航（可用 vs SDK 缺口降级）", () => {
   const { service, conflict } = setupConflictPair("w4-model", "none");
