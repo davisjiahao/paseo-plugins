@@ -1,0 +1,21 @@
+paseo-multi-repo/server/assistant-events.ts
+  s_a38c0428bc5c3b::t_ea1871ca5e4ce1 26-28,861,1869
+paseo-multi-repo/tests/assistant-led-v2.test.ts
+  s_a38c0428bc5c3b::t_c0b67cb5645841 422-425,629,1413
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "443b6dc260d21ec5480c3feb222facc381b497d1",
+  "prompts": {},
+  "sessions": {
+    "s_a38c0428bc5c3b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ade0-6f08-7712-a4ca-878759daacc1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
