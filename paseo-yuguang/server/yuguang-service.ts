@@ -59,6 +59,7 @@ import {
   projectUnifiedMatters,
   type ActionTrackMemoryEntry,
 } from "./projection-engine.ts";
+import { withCoreObservations } from "./core-projection.ts";
 import { SourceAdapterRegistry } from "./source-registry.ts";
 
 export interface YuguangServiceOptions {
@@ -70,6 +71,8 @@ export interface YuguangServiceOptions {
   readonly requireSettingsInit?: boolean;
   /** 可选受控数据根目录（用于隔离测试，严禁由用户设置传入任意路径）。 */
   readonly dataDir?: string;
+  /** 由宿主入口指定的独立核心目录，不接受 RPC 或插件设置传入路径。 */
+  readonly coreHome?: string;
   /** 可选受控快照目录（优先于 dataDir/source-feeds，用于隔离测试）。 */
   readonly sourceFeedDir?: string;
   readonly engineRegistry?: EngineRegistry;
@@ -296,6 +299,7 @@ export class YuguangService {
   private hostSnapshotError: string | null = null;
   private lateDroppedCount = 0;
   private readonly now: () => number;
+  private readonly coreHome?: string;
   private readonly summaryListeners = new Set<() => void>();
   private readonly trackMemoryByScope = new Map<string, ReadonlyMap<string, ActionTrackMemoryEntry>>();
   private readonly openedInteractiveSessions = new Map<
@@ -314,6 +318,7 @@ export class YuguangService {
   private lastAutoResolvedIdentityKey: string | null = null;
 
   constructor(options: YuguangServiceOptions = {}) {
+    this.coreHome = options.coreHome;
     this.engineRegistry = options.engineRegistry ?? new EngineRegistry();
     this.sourceRegistry = options.sourceRegistry ?? new SourceAdapterRegistry();
     this.sessionSource = options.sessionSource ?? new PaseoSessionWatchSource();
@@ -1902,15 +1907,29 @@ export class YuguangService {
       };
     }
 
+    // 所有异步来源返回且身份、代次、快照顺序复核通过后，同步合并只读账本。
+    const deliveryMs = this.now();
+    const sources = this.coreHome && freshSnapshot && this.trustedHostVerified &&
+      this.trustedHostId === scope.hostId && this.settingsEnabled &&
+      !this.lastRejectedSettingsError && this.configuredDefaultEngineId === scope.engineId
+      ? withCoreObservations(batch, {
+          home: this.coreHome,
+          scope,
+          agents: freshSnapshot.agents,
+          hostSourceId: this.sessionSource.sourceId,
+          nowMs: deliveryMs,
+          staleTtlMs: this.staleTtlMs,
+        })
+      : batch;
     return {
       projection: projectUnifiedMatters({
         enabled: true,
         identityStatus: "bound",
         scope,
         engineId: scope.engineId,
-        sourceDiagnostics: batch.diagnostics,
-        observations: batch.observations,
-        nowIso: new Date(this.now()).toISOString(),
+        sourceDiagnostics: sources.diagnostics,
+        observations: sources.observations,
+        nowIso: new Date(deliveryMs).toISOString(),
         priorTrackMemory: this.trackMemoryByScope.get(scopeKey),
         sourceGenerations: batch.sourceGenerations,
         onTrackMemoryUpdated: (nextMemory) => {

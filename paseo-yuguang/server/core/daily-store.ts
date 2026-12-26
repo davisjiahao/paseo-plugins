@@ -17,7 +17,6 @@ const MAX_CONFLICTS = 8;
 const MAX_PENDING_OLD_TURNS = 10;
 
 export interface DailyPathOptions {
-  readonly paseoHome?: string;
   readonly dailyDir?: string;
 }
 
@@ -203,48 +202,24 @@ function resolveDailyDir(
   options: DailyPathOptions,
   create: boolean,
 ): { ok: boolean; exists: boolean; dir: string } {
-  const explicit = options.dailyDir?.trim();
-  if (explicit) {
-    if (!path.isAbsolute(explicit)) return { ok: false, exists: false, dir: explicit };
-    const normalized = path.normalize(explicit);
-    const parent = path.dirname(normalized);
-    const pCheck = checkOwned(parent, "dir");
-    if (pCheck === "invalid") return { ok: false, exists: false, dir: normalized };
-    if (pCheck === "missing") {
-      if (!create) return { ok: true, exists: false, dir: normalized };
-      fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-    }
-    let dCheck = checkOwned(normalized, "dir");
-    if (dCheck === "missing" && create) {
-      fs.mkdirSync(normalized, { mode: 0o700 });
-      dCheck = checkOwned(normalized, "dir");
-    }
-    return dCheck === "invalid"
-      ? { ok: false, exists: false, dir: normalized }
-      : { ok: true, exists: dCheck === "ok", dir: normalized };
+  const explicit = options.dailyDir ?? path.join(os.homedir(), ".yuguang", "daily");
+  if (!path.isAbsolute(explicit)) return { ok: false, exists: false, dir: explicit };
+  const normalized = path.normalize(explicit);
+  const parent = path.dirname(normalized);
+  const pCheck = checkOwned(parent, "dir");
+  if (pCheck === "invalid") return { ok: false, exists: false, dir: normalized };
+  if (pCheck === "missing") {
+    if (!create) return { ok: true, exists: false, dir: normalized };
+    fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   }
-
-  const home =
-    options.paseoHome?.trim() ||
-    process.env.PASEO_HOME?.trim() ||
-    path.join(os.homedir(), ".paseo");
-  if (!path.isAbsolute(home)) return { ok: false, exists: false, dir: home };
-
-  const normHome = path.normalize(home);
-  const fullDir = path.join(normHome, "plugin-data", "paseo-assistant-lab", "daily");
-  let cur = normHome;
-  for (const part of ["", "plugin-data", "paseo-assistant-lab", "daily"]) {
-    cur = part ? path.join(cur, part) : cur;
-    let check = checkOwned(cur, "dir");
-    if (check === "invalid") return { ok: false, exists: false, dir: fullDir };
-    if (check === "missing") {
-      if (!create) return { ok: true, exists: false, dir: fullDir };
-      fs.mkdirSync(cur, { mode: 0o700 });
-      check = checkOwned(cur, "dir");
-      if (check !== "ok") return { ok: false, exists: false, dir: fullDir };
-    }
+  let dCheck = checkOwned(normalized, "dir");
+  if (dCheck === "missing" && create) {
+    fs.mkdirSync(normalized, { mode: 0o700 });
+    dCheck = checkOwned(normalized, "dir");
   }
-  return { ok: true, exists: true, dir: fullDir };
+  return dCheck === "invalid"
+    ? { ok: false, exists: false, dir: normalized }
+    : { ok: true, exists: dCheck === "ok", dir: normalized };
 }
 
 /** 只读主控配置；缺省、损坏或归属/符号链接异常一律按关闭处理 */
@@ -417,7 +392,11 @@ export class DailyStore {
   private state: PersistedDailyState | null = null;
   private corrupted = false;
 
-  constructor(private readonly options: DailyPathOptions = {}) {}
+  private readonly options: DailyPathOptions;
+
+  constructor(options: DailyPathOptions = {}) {
+    this.options = options;
+  }
 
   isCorrupted(): boolean {
     this.ensureLoaded();

@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { AgentTimelineEntryPayloadSchema } from "@getpaseo/protocol/messages";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-import { reviewDailyTurn, type DailyEvidence } from "../server/daily-evidence";
+import { reviewDailyTurn, type DailyEvidence } from "../server/core/daily-evidence.ts";
 
 let seqCounter = 1;
 

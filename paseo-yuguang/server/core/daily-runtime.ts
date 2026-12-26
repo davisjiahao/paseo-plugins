@@ -1,13 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  PluginHookAgent,
-  PluginHookContext,
-  PluginHookEvents,
-  PluginServerContext,
-} from "@getpaseo/plugin/server";
-import { reviewDailyTurn, type DailyEvidence } from "./daily-evidence";
+import { reviewDailyTurn, type DailyEvidence } from "./daily-evidence.ts";
 import {
   DailyStore,
   readDailyConfig,
@@ -23,7 +17,7 @@ import {
   type DailyTurnDecisionEntry,
   type DailyTurnWindow,
   type PersistedDailyState,
-} from "./daily-store";
+} from "./daily-store.ts";
 
 export type { DailyEvidence };
 
@@ -82,7 +76,7 @@ type RefetchResultLike = {
   readonly error?: string | null;
 };
 
-type PaseoLike = {
+type DailyHost = {
   readonly agents?: {
     ref?: (agentId: string) => {
       readonly timeline?: {
@@ -99,13 +93,28 @@ type PaseoLike = {
         options?: { readonly activeTurnBehavior?: "queue"; readonly messageId?: string },
       ) => Promise<unknown>;
     };
-    list?: (options?: { readonly page?: { readonly limit?: number } }) => Promise<{
+    list?: (options: { readonly page: { readonly limit: number } }) => Promise<{
       readonly entries?: ReadonlyArray<{ readonly agent?: SnapshotLike }>;
     }>;
   };
 };
 
+export type DailyAgent = Pick<SnapshotLike, "workspaceId" | "parentAgentId" | "background" | "metadata"> & {
+  readonly id: string;
+  readonly provider: string;
+  readonly cwd: string;
+};
+
+type DailyContext = { readonly paseo: DailyHost; readonly signal?: AbortSignal };
+type AgentEvent = { readonly agent: DailyAgent };
+type TurnEvent = AgentEvent & { readonly turnId: string | null };
+type TurnResult = TurnEvent & { readonly outcome: { readonly kind: "completed" | "failed" | "canceled" } };
+type PermissionRequest = AgentEvent & { readonly request: { readonly id: string } };
+type PermissionResult = AgentEvent & { readonly requestId: string; readonly resolution: unknown };
+
 export interface DailyRuntimeOptions extends DailyPathOptions {
+  /** 由接入方按当前身份与授权代次实时判定，撤权后应创建新实例。 */
+  readonly isAuthorized: () => boolean;
   readonly settleDelaysMs?: readonly number[];
   readonly sendTimeoutMs?: number;
   readonly now?: () => number;
@@ -113,12 +122,12 @@ export interface DailyRuntimeOptions extends DailyPathOptions {
 }
 
 export interface DailyRuntimeController {
-  onTurnBefore(payload: PluginHookEvents["agent.turn.before"], context: PluginHookContext): void;
-  onTurnAfter(payload: PluginHookEvents["agent.turn.after"], context: PluginHookContext): Promise<void>;
-  onPermissionBefore(payload: PluginHookEvents["agent.permission.before"], context: PluginHookContext): void;
-  onPermissionAfter(payload: PluginHookEvents["agent.permission.after"], context: PluginHookContext): void;
-  onArchiveAfter(payload: PluginHookEvents["agent.archive.after"], context: PluginHookContext): void;
-  onCloseAfter(payload: PluginHookEvents["agent.close.after"], context: PluginHookContext): void;
+  onTurnBefore(payload: TurnEvent, context: DailyContext): void;
+  onTurnAfter(payload: TurnResult, context: DailyContext): Promise<void>;
+  onPermissionBefore(payload: PermissionRequest, context: DailyContext): void;
+  onPermissionAfter(payload: PermissionResult, context: DailyContext): void;
+  onArchiveAfter(payload: AgentEvent, context: DailyContext): void;
+  onCloseAfter(payload: AgentEvent, context: DailyContext): void;
   dispose(): Promise<void>;
 }
 
@@ -174,7 +183,7 @@ function hasSubagentMarker(
   );
 }
 
-function isEligibleHookAgent(agent: PluginHookAgent | null | undefined): agent is PluginHookAgent {
+function isEligibleHookAgent(agent: DailyAgent | null | undefined): agent is DailyAgent {
   return Boolean(
     agent &&
       typeof agent.id === "string" &&
@@ -511,7 +520,7 @@ function waitAbortable(ms: number, signals: readonly (AbortSignal | undefined)[]
   });
 }
 
-function createInitialRecord(agent: PluginHookAgent, canonicalCwd: string, nowIso: string): DailySessionRecord {
+function createInitialRecord(agent: DailyAgent, canonicalCwd: string, nowIso: string): DailySessionRecord {
   return {
     agentId: agent.id,
     shortId: toShortSessionId(agent.id),
@@ -615,12 +624,12 @@ function recomputeConflicts(
   target.conflicts = [...targetConflicts.values()];
 }
 
-export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRuntimeController {
+export function createDailyRuntime(options: DailyRuntimeOptions): DailyRuntimeController {
   const logger = options.logger ?? console;
   const nowFn = options.now ?? (() => Date.now());
   const settleDelaysMs = options.settleDelaysMs ?? DEFAULT_SETTLE_DELAYS_MS;
   const sendTimeoutMs = options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
-  const pathOptions: DailyPathOptions = { paseoHome: options.paseoHome, dailyDir: options.dailyDir };
+  const pathOptions: DailyPathOptions = { dailyDir: options.dailyDir };
   const store = new DailyStore(pathOptions);
 
   const disposeController = new AbortController();
@@ -646,7 +655,17 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     else map.set(key, next);
   };
 
-  const isDisposed = () => disposeController.signal.aborted;
+  // 每个异步边界和写入前重新验证，授权失效后旧任务不可随新授权复活。
+  const isStopped = () => {
+    if (disposeController.signal.aborted) return true;
+    try {
+      if (options.isAuthorized() === true) return false;
+    } catch (err) {
+      logger.warn(`[yuguang/daily] 授权核验失败（类别：${classifyError(err)}）`);
+    }
+    disposeController.abort();
+    return true;
+  };
   const nextGen = (agentId: string) => {
     const g = (sessionGen.get(agentId) ?? 0) + 1;
     sessionGen.set(agentId, g);
@@ -698,14 +717,14 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
   };
 
   const safeMutate = (mutator: (draft: ReturnType<DailyStore["getSnapshot"]>) => void): boolean => {
-    if (isDisposed()) return false;
+    if (isStopped()) return false;
     const cfg = readDailyConfig(pathOptions);
     if (!cfg.enabled) return false;
     try {
       store.mutate(cfg, mutator, new Date(nowFn()).toISOString());
       return true;
     } catch (err) {
-      logger.warn(`[paseo-assistant-lab/daily] 写入日常状态失败（类别：${classifyError(err)}）`);
+      logger.warn(`[yuguang/daily] 写入日常状态失败（类别：${classifyError(err)}）`);
       return false;
     }
   };
@@ -714,7 +733,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     agentId: string,
     workspaceId: string | null,
     canonicalCwd: string,
-    paseo: PaseoLike,
+    paseo: DailyHost,
   ): Promise<{ unsettled: boolean; reason?: string }> => {
     const snap = store.getSnapshot();
     const selfRef = { workspaceId, canonicalCwd };
@@ -743,6 +762,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     if (typeof paseo.agents?.list === "function") {
       try {
         const listed = await paseo.agents.list({ page: { limit: 100 } });
+        if (isStopped()) return { unsettled: true };
         for (const entry of listed.entries ?? []) {
           const other = entry?.agent;
           if (!other?.id || other.id === agentId) continue;
@@ -776,6 +796,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
         if (typeof peerRef?.refresh === "function") {
           try {
             live = (await peerRef.refresh())?.agent ?? null;
+            if (isStopped()) return { unsettled: true };
           } catch {
             live = null;
           }
@@ -795,12 +816,12 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
 
   /** 有界向前回溯旧回合时间线，兼容单页尾拉与 startCursor/before 分页宿主 */
   const fetchOldTurnTimeline = async (
-    ref: ReturnType<NonNullable<NonNullable<PaseoLike["agents"]>["ref"]>> | undefined,
+    ref: ReturnType<NonNullable<NonNullable<DailyHost["agents"]>["ref"]>> | undefined,
     targetTurnId: string,
     hookSignal?: AbortSignal,
     seedEntries?: readonly unknown[],
   ): Promise<OldTurnFetchResult> => {
-    if (isDisposed() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
+    if (isStopped() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
     if (seedEntries && inspectEntriesForTurn(seedEntries, targetTurnId).hasMatchingEntry) {
       const firstObj =
         seedEntries[0] && typeof seedEntries[0] === "object"
@@ -822,7 +843,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     let collected: unknown[] = [];
 
     for (let page = 0; page < MAX_OLD_TURN_BACKFILL_PAGES; page += 1) {
-      if (isDisposed() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
+      if (isStopped() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
       let res: RefetchResultLike;
       try {
         res = await ref.timeline.refetch(
@@ -831,10 +852,10 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
             : { direction: "tail", limit: OLD_TURN_BACKFILL_PAGE_LIMIT, wholeTurns: true },
         );
       } catch (err) {
-        logger.warn(`[paseo-assistant-lab/daily] 补查旧回合时间线失败（类别：${classifyError(err)}）`);
+        logger.warn(`[yuguang/daily] 补查旧回合时间线失败（类别：${classifyError(err)}）`);
         return { ok: false, reason: "error" };
       }
-      if (isDisposed() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
+      if (isStopped() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
       if (res.error) return { ok: false, reason: "error" };
       if (res.gap === true || res.hasGap === true) return { ok: false, reason: "gap" };
 
@@ -882,7 +903,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     }
 
     // 兜底：部分宿主/替身在 wholeTurns=true 时仅返回最新 1 轮且不返回游标，扩大非 wholeTurns tail limit 再查一次
-    if (isDisposed() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
+    if (isStopped() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
     let wideRes: RefetchResultLike;
     try {
       wideRes = await ref.timeline.refetch({
@@ -890,10 +911,10 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
         limit: OLD_TURN_BACKFILL_WIDE_TAIL_LIMIT,
       });
     } catch (err) {
-      logger.warn(`[paseo-assistant-lab/daily] 补查旧回合时间线失败（类别：${classifyError(err)}）`);
+      logger.warn(`[yuguang/daily] 补查旧回合时间线失败（类别：${classifyError(err)}）`);
       return { ok: false, reason: "error" };
     }
-    if (isDisposed() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
+    if (isStopped() || hookSignal?.aborted) return { ok: false, reason: "aborted" };
     if (wideRes.error) return { ok: false, reason: "error" };
     if (wideRes.gap === true || wideRes.hasGap === true) return { ok: false, reason: "gap" };
     const wideEntries = Array.isArray(wideRes.entries) ? wideRes.entries : [];
@@ -914,13 +935,13 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
       const ev = reviewDailyTurn(oldEntries, targetTurnId, canonicalCwd);
       return { ok: true, files: normalizeEvidenceFiles(ev.files, canonicalCwd) };
     } catch (err) {
-      logger.warn(`[paseo-assistant-lab/daily] 旧回合证据解析异常（类别：${classifyError(err)}）`);
+      logger.warn(`[yuguang/daily] 旧回合证据解析异常（类别：${classifyError(err)}）`);
       return { ok: false };
     }
   };
 
   const evaluateTurn = async (params: {
-    readonly agent: PluginHookAgent;
+    readonly agent: DailyAgent;
     readonly canonicalCwd: string;
     readonly turnId: string | null;
     readonly turnSeq: number;
@@ -928,7 +949,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     readonly turnEndedAtMs: number;
     readonly expectedGen: number;
     readonly supersededBeforeAfter: boolean;
-    readonly paseo: PaseoLike;
+    readonly paseo: DailyHost;
     readonly hookSignal?: AbortSignal;
   }): Promise<void> => {
     const {
@@ -945,7 +966,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     } = params;
 
     const abortedOrStale = () =>
-      isDisposed() ||
+      isStopped() ||
       Boolean(hookSignal?.aborted) ||
       (!supersededBeforeAfter && currentGen(agent.id) !== expectedGen);
 
@@ -964,6 +985,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
             (p) => p.turnId === turnId,
           );
           const fetchRes = await fetchOldTurnTimeline(ref, turnId, hookSignal);
+          if (isStopped()) return;
           const parsed = fetchRes.ok
             ? inspectOldTurnFiles(fetchRes.entries, turnId, canonicalCwd)
             : { ok: false as const };
@@ -1091,7 +1113,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
         try {
           res = await ref.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
         } catch (err) {
-          logger.warn(`[paseo-assistant-lab/daily] 读取时间线失败（类别：${classifyError(err)}）`);
+          logger.warn(`[yuguang/daily] 读取时间线失败（类别：${classifyError(err)}）`);
           if (abortedOrStale()) return;
           safeMutate((draft) => {
             if (currentGen(agent.id) !== expectedGen) return;
@@ -1187,7 +1209,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
             canonicalCwd,
           );
         } catch (err) {
-          logger.warn(`[paseo-assistant-lab/daily] 证据解析异常（类别：${classifyError(err)}）`);
+          logger.warn(`[yuguang/daily] 证据解析异常（类别：${classifyError(err)}）`);
           missingEvidence.push("证据解析执行异常");
         }
       }
@@ -1543,6 +1565,8 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
       }
       if (!reserved) return setSkip("skipped_already_resumed", dupReason || "已存在续办记录，跳过重复发送");
 
+      // 预占完成后若已撤权，保留未决记录防止重放，不再调用队列。
+      if (!readDailyConfig(pathOptions).resume || abortedOrStale()) return;
       try {
         await withTimeout(
           ref.send(FIXED_READONLY_RESUME_PROMPT, { activeTurnBehavior: "queue", messageId }),
@@ -1575,7 +1599,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
         const isUnknown =
           err instanceof Error &&
           (err.name === "SendTimeoutError" || /timeout|abort|disconnect|closed|socket|network/i.test(err.message));
-        logger.warn(`[paseo-assistant-lab/daily] 自动续办发送未确认成功（类别：${classifyError(err)}）`);
+        logger.warn(`[yuguang/daily] 自动续办发送未确认成功（类别：${classifyError(err)}）`);
         safeMutate((draft) => {
           const nowStr = new Date(nowFn()).toISOString();
           if (draft.resumes[resumeKey] && draft.resumes[resumeKey]!.status !== "sent") {
@@ -1605,7 +1629,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     }
   };
 
-  const markTerminalSession = (agent: PluginHookAgent, kind: "archived" | "closed") => {
+  const markTerminalSession = (agent: DailyAgent, kind: "archived" | "closed") => {
     nextGen(agent.id);
     activeTurns.delete(agent.id);
     pendingPermissions.delete(agent.id);
@@ -1631,7 +1655,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
 
   return {
     onTurnBefore(payload, _context) {
-      if (isDisposed() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
+      if (isStopped() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
         return;
       }
       const agent = payload.agent;
@@ -1686,7 +1710,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     },
 
     async onTurnAfter(payload, context) {
-      if (isDisposed() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
+      if (isStopped() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
         return;
       }
       const agent = payload.agent;
@@ -1746,7 +1770,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
         turnEndedAtMs: nowFn(),
         expectedGen,
         supersededBeforeAfter,
-        paseo: (context?.paseo ?? {}) as unknown as PaseoLike,
+        paseo: context?.paseo ?? {},
         hookSignal: context?.signal,
       });
       if (turnKey) inflightTurns.add(turnKey);
@@ -1760,7 +1784,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     },
 
     onPermissionBefore(payload, _context) {
-      if (isDisposed() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
+      if (isStopped() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
         return;
       }
       const agent = payload.agent;
@@ -1795,7 +1819,7 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     },
 
     onPermissionAfter(payload, _context) {
-      if (isDisposed() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
+      if (isStopped() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
         return;
       }
       const agent = payload.agent;
@@ -1854,14 +1878,14 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
     },
 
     onArchiveAfter(payload, _context) {
-      if (isDisposed() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
+      if (isStopped() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
         return;
       }
       markTerminalSession(payload.agent, "archived");
     },
 
     onCloseAfter(payload, _context) {
-      if (isDisposed() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
+      if (isStopped() || !readDailyConfig(pathOptions).enabled || !isEligibleHookAgent(payload?.agent)) {
         return;
       }
       markTerminalSession(payload.agent, "closed");
@@ -1875,26 +1899,6 @@ export function createDailyRuntime(options: DailyRuntimeOptions = {}): DailyRunt
         await Promise.allSettled([...inflight]);
       }
     },
-  };
-}
-
-/** 独立注册入口：供外部单测或宿主直接注册，返回清理函数 */
-export function registerDailyRuntime(
-  server: PluginServerContext,
-  options: DailyRuntimeOptions = {},
-): () => Promise<void> {
-  const runtime = createDailyRuntime(options);
-  const removers = [
-    server.addHook("agent.turn.before", async (p, c) => runtime.onTurnBefore(p, c)),
-    server.addHook("agent.turn.after", async (p, c) => runtime.onTurnAfter(p, c)),
-    server.addHook("agent.permission.before", async (p, c) => runtime.onPermissionBefore(p, c)),
-    server.addHook("agent.permission.after", async (p, c) => runtime.onPermissionAfter(p, c)),
-    server.addHook("agent.archive.after", async (p, c) => runtime.onArchiveAfter(p, c)),
-    server.addHook("agent.close.after", async (p, c) => runtime.onCloseAfter(p, c)),
-  ];
-  return async () => {
-    for (const remove of removers) remove();
-    await runtime.dispose();
   };
 }
 

@@ -1,6 +1,20 @@
-# `paseo-yuguang` — 余光统一个人助理（公开只读核心插件）
+# 余光个人助理
 
-`paseo-yuguang` 是面向 Paseo（`>= 0.19.1`）的**公开独立插件包**，实现「一个身份、一个会话入口、同一份事项状态」的统一个人助理只读核心纵切：
+余光核心在 [server/core/](server/core/README.md)。把这个目录单独复制到有 Node.js 23.10 或更新版本的机器，就可以管理本地事项、记录备注和检查到期提醒。运行时无需安装 npm 依赖或启动 Paseo。
+
+```bash
+node server/core/standalone.ts list
+node server/core/standalone.ts report
+node server/core/standalone.ts serve
+```
+
+最后一个命令在前台持续检查本地到期事项，按 Ctrl+C 退出。关闭进程期间不会弹出提醒，下次检查时处理到期项。
+
+## Paseo 接入
+
+`paseo-yuguang` 是唯一需要加载的余光插件。它提供会话事件、权限、原会话队列和侧栏接口。查询接口保持只读。仅在完成[数据与授权迁移](docs/migration-and-contracts.md#cutover)后，才允许处理已授权的日常会话。请勿与仍启用日常办理的旧版本同时运行。
+
+用户如需一次只读续办，在本人消息的首行单独写 `【余光续办一次】`，下一行写明本地只读目标。执行前会复核身份、未完成事项、冲突、待确认状态与证据。没有授权时不会排队。原会话仍受宿主的工具权限控制。
 
 - **单一身份与一致作用域**：仅从显式绑定或唯一合规的个人助理主会话协议信号（要求显式 `personal-assistant` 归属，拒绝无主或外部所有者信号）解析身份，宿主身份强制以 `paseo.hosts.list().self.serverId` 为可信来源（缺可信接口即 fail-closed 拒绝自证），作用域固定为 `(hostId, userScope, assistantId, engineId, authGeneration)`；无绑定绝不盲猜，绝不接管项目主控、研发工作区、旧 Bot（按 `workspaceDirectory`/元数据识别）或子会话，绝不新建平行 Bot。
 - **可替换引擎与正式入口可扩展**：自用默认注册 `hermes-acp`（兼容 `hermes` / `hermes-acp` / `hermes/<model>`），正式入口支持通过宿主可信设置声明兼容引擎（`engines`）与版本化只读可选来源（`optionalSources`，纯结构化声明，不开放任意脚本/路径/外联），并通过 `yuguang.switch-engine` 无缝切换。
@@ -22,6 +36,7 @@ paseo-yuguang/
     projection.ts                    # 唯一事项投影与只读摘要消费契约（v1）
     contracts.ts                     # Paseo RPC / Subscription / Settings 契约
   server/
+    core/                            # 零宿主依赖、可单独运行的本地核心、提醒、会话办理和迁移命令
     engine-registry.ts               # 可替换引擎适配器与 Hermes ACP 默认实现
     identity-resolver.ts             # Fail-closed 身份解析与准入守卫
     paseo-session-source.ts          # 内置 Paseo 会话只读看护来源（v1）
@@ -55,4 +70,4 @@ npm run typecheck
 npm test
 ```
 
-完整使用说明、出处与增量说明、未来多仓只读消费与私有提供方契约、迁移与回退步骤以及本轮未接线项，请阅读 [docs/migration-and-contracts.md](./docs/migration-and-contracts.md)。
+完整使用说明、只读摘要契约、迁移与回退步骤，请阅读 [docs/migration-and-contracts.md](./docs/migration-and-contracts.md)。

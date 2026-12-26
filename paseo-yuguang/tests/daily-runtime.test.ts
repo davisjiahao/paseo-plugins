@@ -3,26 +3,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
-import { createAssistantLabServer } from "../index.server";
 import {
   FIXED_READONLY_RESUME_PROMPT,
   readDailySummary,
-  registerDailyRuntime,
-} from "../server/daily-runtime";
+  createDailyRuntime,
+  type DailyAgent,
+  type DailyRuntimeOptions,
+} from "../server/core/daily-runtime.ts";
 import {
   DAILY_CONFIG_FILENAME,
   DAILY_REPORT_FILENAME,
   DAILY_STATE_FILENAME,
-} from "../server/daily-store";
-
-interface HookHandler {
-  (payload: unknown, context: unknown): Promise<unknown> | unknown;
-}
+} from "../server/core/daily-store.ts";
 
 function makeTempEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "yuguang-daily-runtime-"));
-  const paseoHome = path.join(root, "paseo-home");
   const worktreeA = path.join(root, "worktree-a");
   const worktreeB = path.join(root, "worktree-b");
   fs.mkdirSync(worktreeA, { recursive: true });
@@ -30,10 +25,9 @@ function makeTempEnv() {
   fs.writeFileSync(path.join(worktreeA, "shared.ts"), "export const v = 1;\n", "utf8");
   fs.writeFileSync(path.join(worktreeA, "other.ts"), "export const o = 1;\n", "utf8");
   fs.writeFileSync(path.join(worktreeB, "b.ts"), "export const b = 1;\n", "utf8");
-  const dailyDir = path.join(paseoHome, "plugin-data", "paseo-assistant-lab", "daily");
+  const dailyDir = path.join(root, "daily");
   return {
     root,
-    paseoHome,
     dailyDir,
     worktreeA,
     worktreeB,
@@ -55,50 +49,38 @@ function makeTempEnv() {
 }
 
 function createSingleSlotServerHarness() {
-  // 单槽 Map：验证 index.server.ts 不重复注册同名 hook，且模拟宿主 hook 返回后立即 abort signal
+  type HookHandler = (payload: unknown, context: unknown) => void | Promise<void>;
   const hooks = new Map<string, HookHandler>();
-  const fakeServer = {
-    registerSettings() {
-      return {
-        async read() {
-          return {
-            status: "ready" as const,
-            revision: "1",
-            values: { enabled: false, notificationsEnabled: false, hostLabel: "daily-test-host" },
-          };
-        },
-        subscribe() {
-          return () => {};
-        },
-      };
-    },
-    addHook(name: string, fn: HookHandler) {
-      hooks.set(name, fn);
-      return () => {
-        if (hooks.get(name) === fn) hooks.delete(name);
-      };
-    },
-    handle() {},
-    notifications: null,
-  } as unknown as PluginServerContext;
-
   return {
-    fakeServer,
-    hooks,
+    start(options: Omit<DailyRuntimeOptions, "isAuthorized">) {
+      const runtime = createDailyRuntime({ ...options, isAuthorized: () => true });
+      hooks.set("agent.turn.before", runtime.onTurnBefore as HookHandler);
+      hooks.set("agent.turn.after", runtime.onTurnAfter as HookHandler);
+      hooks.set("agent.permission.before", runtime.onPermissionBefore as HookHandler);
+      hooks.set("agent.permission.after", runtime.onPermissionAfter as HookHandler);
+      hooks.set("agent.archive.after", runtime.onArchiveAfter as HookHandler);
+      hooks.set("agent.close.after", runtime.onCloseAfter as HookHandler);
+      return async () => {
+        hooks.clear();
+        await runtime.dispose();
+      };
+    },
     async emit(name: string, payload: unknown, paseo: unknown, controller = new AbortController()) {
       const fn = hooks.get(name);
       assert.ok(fn, `应已注册 hook: ${name}`);
       try {
         await fn(payload, { paseo, signal: controller.signal });
       } finally {
-        // 真实 Paseo 宿主在 hook 返回后可能立即 abort signal
+        // 宿主在 hook 返回后可能立即 abort signal
         controller.abort();
       }
     },
   };
 }
 
-function makeAgent(overrides: Partial<PluginHookAgent> & { id: string; cwd: string }): PluginHookAgent {
+type TestAgent = DailyAgent & { title: string };
+
+function makeAgent(overrides: Partial<TestAgent> & { id: string; cwd: string }): TestAgent {
   return {
     id: overrides.id,
     workspaceId: overrides.workspaceId === undefined ? "wks-a" : overrides.workspaceId,
@@ -185,14 +167,14 @@ test("默认关闭态零副作用：不创建目录、不写盘、不调用 SDK�
     },
   };
 
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [10, 20],
     logger: { info() {}, warn() {}, error() {} },
   });
 
   try {
-    assert.match(readDailySummary({ paseoHome: env.paseoHome }), /未开启/);
+    assert.match(readDailySummary({ dailyDir: env.dailyDir }), /未开启/);
     const agent = makeAgent({ id: "agent-disabled-1", cwd: env.worktreeA });
     await harness.emit("agent.turn.before", { agent, turnId: "t1" }, fakePaseo);
     await harness.emit(
@@ -232,8 +214,8 @@ test("过滤后台会话与子任务，仅跟进真实顶层工作会话", async
     },
   };
 
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [10],
     logger: { info() {}, warn() {}, error() {} },
   });
@@ -310,7 +292,7 @@ test("真实消费 daily-evidence + hook 返回后 signal abort：在 signal 存
                     status: "running",
                     activeTurn: { turnId: "turn-r1", startedAt: new Date().toISOString() },
                     pendingPermissions: [],
-                    lastUserMessageAt: "2026-12-26T09:00:00.000Z",
+                    lastUserMessageAt: entries[0]!.timestamp,
                   },
                 };
               }
@@ -323,7 +305,7 @@ test("真实消费 daily-evidence + hook 返回后 signal abort：在 signal 存
                   status: "idle",
                   activeTurn: null,
                   pendingPermissions: [],
-                  lastUserMessageAt: "2026-12-26T09:00:00.000Z",
+                  lastUserMessageAt: entries[0]!.timestamp,
                 },
               };
             },
@@ -338,7 +320,7 @@ test("真实消费 daily-evidence + hook 返回后 signal abort：在 signal 存
                 status: "idle",
                 activeTurn: null,
                 pendingPermissions: [],
-                lastUserMessageAt: "2026-12-26T09:00:00.000Z",
+                lastUserMessageAt: entries[0]!.timestamp,
               },
             };
           },
@@ -368,8 +350,8 @@ test("真实消费 daily-evidence + hook 返回后 signal abort：在 signal 存
     },
   };
 
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [15, 30],
     logger: { info() {}, warn() {}, error() {} },
   });
@@ -409,7 +391,7 @@ test("真实消费 daily-evidence + hook 返回后 signal abort：在 signal 存
     assert.equal(sent.length, 1);
     assert.equal(env.readState().sessions[agent.id].stage, "resumed");
 
-    const summary = readDailySummary({ paseoHome: env.paseoHome });
+    const summary = readDailySummary({ dailyDir: env.dailyDir });
     assert.match(summary, /已开启/);
     assert.match(summary, /top-agen/);
     assert.equal(summary.includes(env.worktreeA), false);
@@ -488,8 +470,8 @@ test("真实宿主乱序时序（harness §3）：turn.before 新轮先于旧 af
     },
   };
 
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [10],
     now: () => fakeNow,
     logger: { info() {}, warn() {}, error() {} },
@@ -669,8 +651,8 @@ test("同工作树并行同文件冲突建议：保留先结束一方、确认�
     },
   };
 
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [10],
     now: () => fakeNow,
     logger: { info() {}, warn() {}, error() {} },
@@ -754,14 +736,14 @@ test("写前持久预占、跨重载不重放、未知回执绝不补发与并�
   });
 
   const h1 = createSingleSlotServerHarness();
-  const d1 = registerDailyRuntime(h1.fakeServer, { paseoHome: env.paseoHome, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
+  const d1 = h1.start({ dailyDir: env.dailyDir, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
   await h1.emit("agent.turn.after", { agent: agentA, turnId: "turn-once", outcome: { kind: "completed" } }, makePaseo());
   assert.equal(sendCount, 1);
   await d1();
 
   // 重载后重放同一 turnId 绝不重发，也不覆盖已有 resumed 状态
   const h2 = createSingleSlotServerHarness();
-  const d2 = registerDailyRuntime(h2.fakeServer, { paseoHome: env.paseoHome, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
+  const d2 = h2.start({ dailyDir: env.dailyDir, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
   await h2.emit("agent.turn.after", { agent: agentA, turnId: "turn-once", outcome: { kind: "completed" } }, makePaseo());
   assert.equal(sendCount, 1);
   assert.equal(env.readState().sessions["reload-agent-1"].stage, "resumed");
@@ -802,14 +784,14 @@ test("写前持久预占、跨重载不重放、未知回执绝不补发与并�
   };
 
   const h3 = createSingleSlotServerHarness();
-  const d3 = registerDailyRuntime(h3.fakeServer, { paseoHome: env.paseoHome, settleDelaysMs: [5], sendTimeoutMs: 25, logger: { info() {}, warn() {}, error() {} } });
+  const d3 = h3.start({ dailyDir: env.dailyDir, settleDelaysMs: [5], sendTimeoutMs: 25, logger: { info() {}, warn() {}, error() {} } });
   await h3.emit("agent.turn.after", { agent: agentU, turnId: "turn-u1", outcome: { kind: "completed" } }, uPaseo);
   assert.equal(sawReserved, true);
   assert.equal(env.readState().resumes["unknown-agent-2::turn-u1"].status, "unknown");
   await d3();
 
   const h4 = createSingleSlotServerHarness();
-  const d4 = registerDailyRuntime(h4.fakeServer, { paseoHome: env.paseoHome, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
+  const d4 = h4.start({ dailyDir: env.dailyDir, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
   await h4.emit("agent.turn.after", { agent: agentU, turnId: "turn-u1", outcome: { kind: "completed" } }, uPaseo);
   assert.equal(uSendCalls, 1, "未知回执在重载后绝不补发");
 
@@ -867,11 +849,9 @@ test("写前持久预占、跨重载不重放、未知回执绝不补发与并�
   env.cleanup();
 });
 
-test("index.server.ts 嵌入独立运行 + 排队输入/signal 中止/符号链接/损坏状态安全降级", async () => {
+test("核心独立运行 + 排队输入/signal 中止/符号链接/损坏状态安全降级", async () => {
   const env = makeTempEnv();
   env.writeConfig({ version: 1, enabled: true, resume: false });
-  const prevHome = process.env.PASEO_HOME;
-  process.env.PASEO_HOME = env.paseoHome;
 
   const harness = createSingleSlotServerHarness();
   const agent = makeAgent({ id: "server-hook-agent", cwd: env.worktreeA, workspaceId: "wks-a" });
@@ -900,8 +880,8 @@ test("index.server.ts 嵌入独立运行 + 排队输入/signal 中止/符号链�
     },
   };
 
-  const dispose = createAssistantLabServer(harness.fakeServer, {
-    eventBridgePort: null,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     logger: { info() {}, warn() {}, error() {} },
   });
 
@@ -917,8 +897,6 @@ test("index.server.ts 嵌入独立运行 + 排队输入/signal 中止/符号链�
     assert.match(fs.readFileSync(path.join(env.dailyDir, DAILY_REPORT_FILENAME), "utf8"), /阶段：已归档/);
   } finally {
     await dispose();
-    if (prevHome === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = prevHome;
   }
 
   // 延迟等待期间 signal 中止或 dispose -> 立即停止且不再发二次 refetch
@@ -948,8 +926,8 @@ test("index.server.ts 嵌入独立运行 + 排队输入/signal 中止/符号链�
       },
     },
   };
-  const dAbort = registerDailyRuntime(hAbort.fakeServer, {
-    paseoHome: abortEnv.paseoHome,
+  const dAbort = hAbort.start({
+    dailyDir: abortEnv.dailyDir,
     settleDelaysMs: [150, 150],
     logger: { info() {}, warn() {}, error() {} },
   });
@@ -971,14 +949,14 @@ test("index.server.ts 嵌入独立运行 + 排队输入/signal 中止/符号链�
     const realCfg = path.join(badEnv.root, "real-enabled.json");
     fs.writeFileSync(realCfg, JSON.stringify({ version: 1, enabled: true, resume: true }), "utf8");
     fs.symlinkSync(realCfg, path.join(badEnv.dailyDir, DAILY_CONFIG_FILENAME));
-    assert.match(readDailySummary({ paseoHome: badEnv.paseoHome }), /配置无效|归属异常/);
+    assert.match(readDailySummary({ dailyDir: badEnv.dailyDir }), /配置无效|归属异常/);
 
     fs.unlinkSync(path.join(badEnv.dailyDir, DAILY_CONFIG_FILENAME));
     badEnv.writeConfig({ version: 1, enabled: true, resume: true });
     const corruptPath = path.join(badEnv.dailyDir, DAILY_STATE_FILENAME);
     fs.writeFileSync(corruptPath, "{broken", { encoding: "utf8", mode: 0o600 });
     const hBad = createSingleSlotServerHarness();
-    const dBad = registerDailyRuntime(hBad.fakeServer, { paseoHome: badEnv.paseoHome, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
+    const dBad = hBad.start({ dailyDir: badEnv.dailyDir, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
     await hBad.emit(
       "agent.turn.after",
       { agent: makeAgent({ id: "corrupt-agent", cwd: badEnv.worktreeA }), turnId: "t-obs", outcome: { kind: "completed" } },
@@ -1015,8 +993,8 @@ test("修正(1): 开轮序号防旧 after/异步回执串轮、archive 后 close
   try {
     // (a) before(1) -> before(2) -> after(2) 在读尾页期间 after(1) 到达，不能中止/覆盖 2
     const h1 = createSingleSlotServerHarness();
-    const d1 = registerDailyRuntime(h1.fakeServer, {
-      paseoHome: env.paseoHome,
+    const d1 = h1.start({
+      dailyDir: env.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -1207,7 +1185,7 @@ test("修正(1): 开轮序号防旧 after/异步回执串轮、archive 后 close
 
     // 模拟插件重载后重放同一 after
     const h2 = createSingleSlotServerHarness();
-    const d2 = registerDailyRuntime(h2.fakeServer, { paseoHome: env.paseoHome, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
+    const d2 = h2.start({ dailyDir: env.dailyDir, settleDelaysMs: [5], logger: { info() {}, warn() {}, error() {} } });
     await h2.emit("agent.turn.after", { agent: agObs, turnId: "t-obs-1", outcome: { kind: "completed" } }, replayPaseo("t-obs-1", false));
     await h2.emit("agent.turn.after", { agent: agNewIn, turnId: "t-newin-1", outcome: { kind: "completed" } }, replayPaseo("t-newin-1", false));
     assert.equal(replaySends, 0, "跨重载重放 observe/新输入已跳过回合绝不能补发");
@@ -1222,8 +1200,8 @@ test("修正(2): 新轮与异常清空旧验收/续办字段、运行时日志�
   env.writeConfig({ version: 1, enabled: true, resume: true });
   const harness = createSingleSlotServerHarness();
   const warnLogs: string[] = [];
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [5],
     logger: {
       info() {},
@@ -1314,8 +1292,8 @@ test("修正(3): 续办轮有效回显保留 stage=completed 与 resumeStatus=se
   const env = makeTempEnv();
   env.writeConfig({ version: 1, enabled: true, resume: true });
   const harness = createSingleSlotServerHarness();
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [5],
     logger: { info() {}, warn() {}, error() {} },
   });
@@ -1437,8 +1415,8 @@ test("修正(4): 归档历史冲突不阻断后续只读检查；off 漏收结�
   env.writeConfig({ version: 1, enabled: true, resume: true });
   const harness = createSingleSlotServerHarness();
   let fakeNow = 20_000;
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [5],
     now: () => fakeNow,
     logger: { info() {}, warn() {}, error() {} },
@@ -1661,8 +1639,8 @@ test("特批限修(1): A1/B1 并改 shared.ts、A2 开始后才收 A1 canceled/�
     },
   });
 
-  const dispose = registerDailyRuntime(harness.fakeServer, {
-    paseoHome: env.paseoHome,
+  const dispose = harness.start({
+    dailyDir: env.dailyDir,
     settleDelaysMs: [5],
     now: () => fakeNow,
     logger: { info() {}, warn() {}, error() {} },
@@ -1714,8 +1692,8 @@ test("特批限修(1): A1/B1 并改 shared.ts、A2 开始后才收 A1 canceled/�
     await dispose();
 
     const h2 = createSingleSlotServerHarness();
-    const d2 = registerDailyRuntime(h2.fakeServer, {
-      paseoHome: env.paseoHome,
+    const d2 = h2.start({
+      dailyDir: env.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -1755,8 +1733,8 @@ test("特批限修(2): 跨先后顺序（A2 先结束、A1 补查中并发、跨
   try {
     // (a) A2 先结束时 A1 仍在途未到 after -> A2 保守暂停并提示；随后 A1 迟到 -> 合并双方冲突且不覆盖 A2 验收
     const h1 = createSingleSlotServerHarness();
-    const d1 = registerDailyRuntime(h1.fakeServer, {
-      paseoHome: env.paseoHome,
+    const d1 = h1.start({
+      dailyDir: env.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -1931,8 +1909,8 @@ test("特批限修(2): 跨先后顺序（A2 先结束、A1 补查中并发、跨
     const env3 = makeTempEnv();
     env3.writeConfig({ version: 1, enabled: true, resume: true });
     const h3 = createSingleSlotServerHarness();
-    const d3 = registerDailyRuntime(h3.fakeServer, {
-      paseoHome: env3.paseoHome,
+    const d3 = h3.start({
+      dailyDir: env3.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -2045,8 +2023,8 @@ test("特批限修(2): 跨先后顺序（A2 先结束、A1 补查中并发、跨
       // 重载后 G1 才到达
       g1Visible = true;
       const h4 = createSingleSlotServerHarness();
-      const d4 = registerDailyRuntime(h4.fakeServer, {
-        paseoHome: env3.paseoHome,
+      const d4 = h4.start({
+        dailyDir: env3.dailyDir,
         settleDelaysMs: [5],
         now: () => fakeNow,
         logger: { info() {}, warn() {}, error() {} },
@@ -2090,8 +2068,8 @@ test("特批限修(3): 旧轮补查缺证（查不到/异常/gap）保守暂停�
     env.writeConfig({ version: 1, enabled: true, resume: true });
     const harness = createSingleSlotServerHarness();
     let fakeNow = 50_000;
-    const dispose = registerDailyRuntime(harness.fakeServer, {
-      paseoHome: env.paseoHome,
+    const dispose = harness.start({
+      dailyDir: env.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -2200,8 +2178,8 @@ test("特批限修(3): 旧轮补查缺证（查不到/异常/gap）保守暂停�
     env.writeConfig({ version: 1, enabled: true, resume: true });
     const harness = createSingleSlotServerHarness();
     let fakeNow = 60_000;
-    const dispose = registerDailyRuntime(harness.fakeServer, {
-      paseoHome: env.paseoHome,
+    const dispose = harness.start({
+      dailyDir: env.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -2296,8 +2274,8 @@ test("特批限修(3): 旧轮补查缺证（查不到/异常/gap）保守暂停�
     env.writeConfig({ version: 1, enabled: true, resume: true });
     const harness = createSingleSlotServerHarness();
     let fakeNow = 70_000;
-    const dispose = registerDailyRuntime(harness.fakeServer, {
-      paseoHome: env.paseoHome,
+    const dispose = harness.start({
+      dailyDir: env.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -2383,8 +2361,8 @@ test("特批限修(3): 旧轮补查缺证（查不到/异常/gap）保守暂停�
     env.writeConfig({ version: 1, enabled: true, resume: true });
     const harness = createSingleSlotServerHarness();
     let fakeNow = 80_000;
-    const dispose = registerDailyRuntime(harness.fakeServer, {
-      paseoHome: env.paseoHome,
+    const dispose = harness.start({
+      dailyDir: env.dailyDir,
       settleDelaysMs: [5],
       now: () => fakeNow,
       logger: { info() {}, warn() {}, error() {} },
@@ -2508,3 +2486,66 @@ test("特批限修(3): 旧轮补查缺证（查不到/异常/gap）保守暂停�
     }
   }
 });
+
+for (const phase of ["读取时间线", "预占后发送前", "等待回执"] as const) {
+  test(`${phase}期间撤权，停止写入和发起续办，重新授权不恢复旧实例`, async (t) => {
+    const env = makeTempEnv();
+    t.after(env.cleanup);
+    env.writeConfig({ version: 1, enabled: true, resume: true });
+    const agent = makeAgent({ id: "daily-revoke", cwd: env.worktreeA });
+    const turnId = "turn-revoke";
+    const key = `${agent.id}::${turnId}`;
+    const files = () => [DAILY_STATE_FILENAME, DAILY_REPORT_FILENAME].map((name) =>
+      fs.readFileSync(path.join(env.dailyDir, name), "utf8"),
+    );
+    let atRevocation: string[] | undefined;
+    let authorized = true;
+    let sends = 0;
+    const revoke = () => {
+      atRevocation = files();
+      authorized = false;
+    };
+    const runtime = createDailyRuntime({
+      dailyDir: env.dailyDir,
+      isAuthorized() {
+        if (phase === "预占后发送前" && !atRevocation &&
+            fs.existsSync(path.join(env.dailyDir, DAILY_STATE_FILENAME)) &&
+            env.readState().resumes[key]?.status === "reserved") {
+          revoke();
+        }
+        return authorized;
+      },
+    });
+    t.after(() => runtime.dispose());
+    const agents = {
+      ref: () => ({
+        timeline: {
+          async refetch() {
+            if (phase === "读取时间线") revoke();
+            return {
+              agent: { ...agent, status: "idle" },
+              entries: [
+                makeUserEntry(turnId, "【余光续办一次】\n请只读核对本地项目代码清单与单测状态"),
+                makeAssistantEntry(turnId, "已完成第一部分核对，仍有 1 项待核对。"),
+              ],
+            };
+          },
+        },
+        async send() {
+          sends += 1;
+          if (phase === "等待回执") revoke();
+        },
+      }),
+    };
+    const ctx = { paseo: { agents } };
+    runtime.onTurnBefore({ agent, turnId }, ctx);
+    await runtime.onTurnAfter({ agent, turnId, outcome: { kind: "completed" } }, ctx);
+    assert.ok(atRevocation, "必须真实到达撤权节点");
+    assert.equal(sends, phase === "等待回执" ? 1 : 0);
+    assert.deepEqual(files(), atRevocation);
+    if (phase !== "读取时间线") assert.equal(env.readState().resumes[key].status, "reserved");
+    authorized = true;
+    runtime.onCloseAfter({ agent }, ctx);
+    assert.deepEqual(files(), atRevocation);
+  });
+}
