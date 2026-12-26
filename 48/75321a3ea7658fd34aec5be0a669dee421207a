@@ -1,0 +1,45 @@
+paseo-yuguang/tests/12-open-target-url-credentials.test.ts
+  s_120c4c692f6a2e::t_ba666e06c214be 273,310-311
+paseo-multi-repo/server/local-daemon-transport.ts
+  s_fa23e684b54bae::t_a9edbccf704885 1-187
+session-dock/tests/attention-alerts.test.ts
+  s_120c4c692f6a2e::t_b994bce25ea7c8 349,352,359-369,441,443-446,454-466,534-535
+paseo-multi-repo/tests/w2-sidebar-and-attention.test.ts
+  s_120c4c692f6a2e::t_c7ef3ced592457 819,825,827-830,839-840
+paseo-multi-repo/server/attention-client.ts
+  s_120c4c692f6a2e::t_072ab5e839bd0e 243,245-246,253,377
+paseo-multi-repo/tests/local-plugin-rpc-bare-load.test.ts
+  s_fa23e684b54bae::t_649f57e73c42d2 1-199
+paseo-yuguang/server/optional-source-feed.ts
+  s_120c4c692f6a2e::t_2ea3c0bf727661 90-94
+paseo-yuguang/tests/10-v1-1-duty-opentarget-and-file-feed-spi.test.ts
+  s_120c4c692f6a2e::t_ca6d3db6824e6e 6,218-229
+paseo-yuguang/server/projection-engine.ts
+  s_120c4c692f6a2e::t_8c628f42efe455 189-195,233,636
+session-dock/server/attention-client.ts
+  s_120c4c692f6a2e::t_fd14e516aa2699 194,199-204,206,285-286,291-292,546-548,550,559-560,562-564,580-581
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "4875321a3ea7658fd34aec5be0a669dee421207a",
+  "prompts": {},
+  "sessions": {
+    "s_120c4c692f6a2e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b14a-bbc0-7303-8251-438b5e49a8e7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_fa23e684b54bae": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ad007d59-4446-4787-b1e7-9a09cf8b4e36",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
