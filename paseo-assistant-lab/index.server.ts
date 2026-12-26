@@ -47,6 +47,7 @@ import {
   type WatchSdkSnapshotAgentInput,
   type WatchSdkSnapshotWorkspaceInput,
 } from "./server/watch-service";
+import { createDailyRuntime } from "./server/daily-runtime";
 
 export interface AssistantLabServerOverrides {
   readonly store?: AssistantLabStore;
@@ -96,6 +97,15 @@ export function createAssistantLabServer(
         listener();
       }
     },
+  });
+
+  // 余光日常模式独立运行时（不依赖实验开关，默认关闭零副作用；既有单测传入隔离 store/目录时自动隔离目录）
+  const dailyRuntime = createDailyRuntime({
+    dailyDir:
+      overrides.store !== undefined || overrides.isolatedDataDir !== undefined
+        ? path.join(watchBaseDir, "daily")
+        : undefined,
+    logger,
   });
 
   // 同步宿主插件设置（默认停用 enabled=false；若持久化文件已有手动切换则保留显式设置）
@@ -184,7 +194,8 @@ export function createAssistantLabServer(
       });
     }
   });
-  const removeTurnBeforeHook = server.addHook("agent.turn.before", async (payload, { paseo }) => {
+  const removeTurnBeforeHook = server.addHook("agent.turn.before", async (payload, ctx) => {
+    const { paseo } = ctx;
     observePaseo(paseo);
     if (payload?.agent) {
       engine.observeHostAgent(payload.agent);
@@ -201,8 +212,10 @@ export function createAssistantLabServer(
         turnId: payload.turnId,
       });
     }
+    dailyRuntime.onTurnBefore(payload, ctx);
   });
-  const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, { paseo }) => {
+  const removeTurnAfterHook = server.addHook("agent.turn.after", async (payload, ctx) => {
+    const { paseo } = ctx;
     observePaseo(paseo);
     if (payload?.agent) {
       engine.observeHostAgent(payload.agent);
@@ -220,8 +233,10 @@ export function createAssistantLabServer(
         turnOutcome: payload.outcome?.kind,
       });
     }
+    await dailyRuntime.onTurnAfter(payload, ctx);
   });
-  const removePermissionBeforeHook = server.addHook("agent.permission.before", async (payload, { paseo }) => {
+  const removePermissionBeforeHook = server.addHook("agent.permission.before", async (payload, ctx) => {
+    const { paseo } = ctx;
     observePaseo(paseo);
     if (payload?.agent) {
       watchService.observeSdkHook({
@@ -236,8 +251,10 @@ export function createAssistantLabServer(
         metadata: payload.agent.metadata,
       });
     }
+    dailyRuntime.onPermissionBefore(payload, ctx);
   });
-  const removePermissionAfterHook = server.addHook("agent.permission.after", async (payload, { paseo }) => {
+  const removePermissionAfterHook = server.addHook("agent.permission.after", async (payload, ctx) => {
+    const { paseo } = ctx;
     observePaseo(paseo);
     if (payload?.agent) {
       watchService.observeSdkHook({
@@ -252,8 +269,10 @@ export function createAssistantLabServer(
         metadata: payload.agent.metadata,
       });
     }
+    dailyRuntime.onPermissionAfter(payload, ctx);
   });
-  const removeArchiveHook = server.addHook("agent.archive.after", async (payload, { paseo }) => {
+  const removeArchiveHook = server.addHook("agent.archive.after", async (payload, ctx) => {
+    const { paseo } = ctx;
     observePaseo(paseo);
     if (payload?.agent) {
       watchService.observeSdkHook({
@@ -268,8 +287,10 @@ export function createAssistantLabServer(
         metadata: payload.agent.metadata,
       });
     }
+    dailyRuntime.onArchiveAfter(payload, ctx);
   });
-  const removeCloseHook = server.addHook("agent.close.after", async (payload, { paseo }) => {
+  const removeCloseHook = server.addHook("agent.close.after", async (payload, ctx) => {
+    const { paseo } = ctx;
     observePaseo(paseo);
     if (payload?.agent) {
       engine.observeHostAgent(payload.agent);
@@ -285,6 +306,7 @@ export function createAssistantLabServer(
         metadata: payload.agent.metadata,
       });
     }
+    dailyRuntime.onCloseAfter(payload, ctx);
   });
 
   server.handle(getLabStateRpc, ({ agentId }, { paseo }) => {
@@ -625,6 +647,7 @@ export function createAssistantLabServer(
     removeCloseHook();
     watchListeners.clear();
     cachedPaseo = null;
+    await dailyRuntime.dispose();
     if (bridge) {
       await bridge.close();
     }
