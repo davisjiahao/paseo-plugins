@@ -1,0 +1,35 @@
+paseo-assistant-lab/server/daily-control.mjs
+  s_98be9d15e71e7e::t_1bc58def5b7267 36-40
+paseo-assistant-lab/README.md
+  s_98be9d15e71e7e::t_343fc52c64d217 1-17
+paseo-assistant-lab/tests/daily-evidence.test.ts
+  s_3df068b513fe7a::t_a89135e368b41b 1-841
+paseo-assistant-lab/server/daily-evidence.ts
+  s_3df068b513fe7a::t_3669a12fcbb750 1-59,129,131-135,137-159,166-198,350-567,569,571,573-575,579,927-992,994-998,1002-1020,1022-1024,1026-1039,1041-1051,1057,1059,1061,1063-1065,1070-1071,1073-1077,1079-1082,1092,1095,1098,1108,1114-1115,1122,1392,1398-1399,1401-1404,1424,1426-1429,1439-1446,1448-1450,1452-1460,1462-1464,1466-1475,1477-1479,1481-1488,1491-1493,1495-1501,1511-1512,1514-1527,1531-1587,1593-1595,1598-1610,1612-1702,1712-1717,1724,1726,1732-1744,1746-1768,1770-1772,1776-1778,1798,1809-1817,1819-1820,1829,1832-1838,1864,1867,1872-1880,1883-1884,1916-1942,1944-1945,1953-1956,1959-1984,1989-2017,2019,2037-2054,2056-2062,2066-2067,2072-2088
+paseo-assistant-lab/tests/daily-control.test.ts
+  s_98be9d15e71e7e::t_71d22c6d6a9ab6 1-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "9a4293bbc7b2852868a6c54af9bb90186a17956b",
+  "prompts": {},
+  "sessions": {
+    "s_3df068b513fe7a": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f29ce5fa-467d-4f6f-9a4d-b80b55bd3562",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    },
+    "s_98be9d15e71e7e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b0bd-b130-71e2-86d1-b85c6b8041eb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "davisjiahao <davisjiahao@users.noreply.github.com>"
+    }
+  }
+}
