@@ -14,7 +14,6 @@ import {
   AssistantRouteTaskInputSchema,
   AssistantRouteTaskOutputSchema,
   AssistantWatchEventsInputSchema,
-  MultiRepoMetaSchema,
   resolveWorkspacePlanningPhase,
   type AssistantGetRepoStandardsInput,
   type AssistantGetRepoStandardsOutput,
@@ -101,6 +100,10 @@ import {
 } from "./provisioner";
 import { hasVerifiableRepoStandards, loadRepoStandardsForMember } from "./repo-standards";
 import { sanitizeSecrets } from "./secret-sanitizer";
+import {
+  type LegacyExternalBindingStatus,
+  safeParsePersistedMultiRepoMeta,
+} from "./workspace-meta-persistence";
 
 const MAX_WORKSPACE_LIST_PAGES = 100;
 const WORKSPACE_LIST_PAGE_LIMIT = 100;
@@ -975,7 +978,14 @@ async function listActiveAssistantWorkspacesByScope(
     readonly taskKey?: string;
     readonly stopAtFirst?: boolean;
   },
-): Promise<Array<{ readonly workspaceId: string; readonly title?: string; readonly meta: MultiRepoMeta }>> {
+): Promise<
+  Array<{
+    readonly workspaceId: string;
+    readonly title?: string;
+    readonly meta: MultiRepoMeta;
+    readonly legacyBindingStatus: LegacyExternalBindingStatus;
+  }>
+> {
   const listFn = paseo.workspaces?.list as
     | ((opts?: {
         readonly filter?: { readonly includeArchived?: boolean; readonly includeBackground?: boolean };
@@ -988,7 +998,12 @@ async function listActiveAssistantWorkspacesByScope(
 
   let cursor: string | undefined;
   const seenCursors = new Set<string>();
-  const matches: Array<{ readonly workspaceId: string; readonly title?: string; readonly meta: MultiRepoMeta }> = [];
+  const matches: Array<{
+    readonly workspaceId: string;
+    readonly title?: string;
+    readonly meta: MultiRepoMeta;
+    readonly legacyBindingStatus: LegacyExternalBindingStatus;
+  }> = [];
 
   for (let pageIndex = 0; pageIndex < MAX_WORKSPACE_LIST_PAGES; pageIndex += 1) {
     const rawPage = await listFn({
@@ -999,7 +1014,7 @@ async function listActiveAssistantWorkspacesByScope(
 
     for (const ws of items) {
       if (!ws?.id || isWorkspaceArchivedLike(ws)) continue;
-      const parsed = MultiRepoMetaSchema.safeParse(ws.metadata?.multiRepo);
+      const parsed = safeParsePersistedMultiRepoMeta(ws.metadata);
       if (!parsed.success) continue;
       if (!matchesAssistantScope(parsed.data.assistantOrigin, scope)) continue;
       const rawTitle = (ws as { readonly title?: unknown; readonly name?: unknown }).title;
@@ -1007,7 +1022,12 @@ async function listActiveAssistantWorkspacesByScope(
         typeof rawTitle === "string" && rawTitle.trim().length > 0
           ? sanitizeSecrets(rawTitle.trim()).slice(0, 240)
           : undefined;
-      matches.push({ workspaceId: ws.id, title, meta: parsed.data });
+      matches.push({
+        workspaceId: ws.id,
+        title,
+        meta: parsed.data,
+        legacyBindingStatus: parsed.legacyBindingStatus,
+      });
       if (scope.stopAtFirst) {
         return matches;
       }
@@ -1029,7 +1049,12 @@ async function listActiveAssistantWorkspacesByScope(
 async function findActiveAssistantWorkspaceByTaskKey(
   paseo: AiSessionPlanningPaseoApi,
   scope: Pick<AssistantRouteOrigin, "sourceKind" | "hostId" | "assistantSessionId" | "taskKey">,
-): Promise<{ readonly workspaceId: string; readonly title?: string; readonly meta: MultiRepoMeta } | null> {
+): Promise<{
+  readonly workspaceId: string;
+  readonly title?: string;
+  readonly meta: MultiRepoMeta;
+  readonly legacyBindingStatus: LegacyExternalBindingStatus;
+} | null> {
   const list = await listActiveAssistantWorkspacesByScope(paseo, { ...scope, stopAtFirst: true });
   return list[0] ?? null;
 }
@@ -1046,7 +1071,17 @@ function assertNoTaskConflict(
     readonly externalIssueIdentifier?: string;
     readonly ledMode?: AssistantLedMode;
   },
+  legacyBindingStatus: LegacyExternalBindingStatus = "none",
 ): void {
+  if (
+    legacyBindingStatus === "unverified_nested" ||
+    (legacyBindingStatus === "unverified_flat_only" &&
+      Boolean(incoming.externalIssueId || incoming.externalIssueIdentifier))
+  ) {
+    throw new Error(
+      "[ASSISTANT_ROUTE_CONFLICT] 同 taskKey 已存在无法证明来源一致性的外部工单绑定，拒绝误合并",
+    );
+  }
   if (existing.externalIssueId && incoming.externalIssueId && existing.externalIssueId !== incoming.externalIssueId) {
     throw new Error(
       `[ASSISTANT_ROUTE_CONFLICT] 同 taskKey 已绑定不同外部工单（已存在 ${existing.externalIssueId}，传入 ${incoming.externalIssueId}），拒绝误合并`,
@@ -1101,7 +1136,7 @@ async function resolveScopedAssistantWorkspace(
     if (!refreshed || isWorkspaceArchivedLike(refreshed)) {
       return null;
     }
-    const parsedMeta = MultiRepoMetaSchema.safeParse(refreshed.metadata?.multiRepo);
+    const parsedMeta = safeParsePersistedMultiRepoMeta(refreshed.metadata);
     if (!parsedMeta.success || !matchesAssistantScope(parsedMeta.data.assistantOrigin, scope)) {
       return null;
     }
@@ -1352,11 +1387,15 @@ async function planWorkspaceVerified(
     // 2. 持久化活跃工作区精确幂等查找（完整分页至末页，忽略已归档工作区）
     const existing = await findActiveAssistantWorkspaceByTaskKey(paseo, normalizedOrigin);
     if (existing) {
-      assertNoTaskConflict(existing.meta, {
-        externalIssueId: input.externalIssueId,
-        externalIssueIdentifier: input.externalIssueIdentifier,
-        ledMode: explicitLedMode,
-      });
+      assertNoTaskConflict(
+        existing.meta,
+        {
+          externalIssueId: input.externalIssueId,
+          externalIssueIdentifier: input.externalIssueIdentifier,
+          ledMode: explicitLedMode,
+        },
+        existing.legacyBindingStatus,
+      );
       let state = await getPlanningState(
         paseo,
         { workspaceId: existing.workspaceId },
@@ -4456,7 +4495,7 @@ export async function watchAssistantEvents(
       return null;
     }
     if (!refreshed || isWorkspaceArchivedLike(refreshed)) return null;
-    const parsedMeta = MultiRepoMetaSchema.safeParse(refreshed.metadata?.multiRepo);
+    const parsedMeta = safeParsePersistedMultiRepoMeta(refreshed.metadata);
     if (!parsedMeta.success || !matchesAssistantScope(parsedMeta.data.assistantOrigin, input)) {
       return null;
     }
@@ -4750,6 +4789,15 @@ export async function assistantRouteTask(
   if (input.routeIntent === "continuation") {
     const existingMulti = await findActiveAssistantWorkspaceByTaskKey(paseo, normalizedOrigin);
     if (existingMulti) {
+      assertNoTaskConflict(
+        existingMulti.meta,
+        {
+          externalIssueId: input.externalIssueId,
+          externalIssueIdentifier: input.externalIssueIdentifier,
+          ledMode: input.ledMode ?? input.origin.ledMode,
+        },
+        existingMulti.legacyBindingStatus,
+      );
       const queried = await assistantQueryWorkspace(
         paseo,
         {

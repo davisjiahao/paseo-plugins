@@ -108,6 +108,7 @@ import {
 import {
   MULTI_REPO_META_FILENAME,
   persistWorkspaceMetaWithRollback,
+  safeParsePersistedMultiRepoMeta,
   withWorkspaceLock,
   writeMetaMirrorFile,
   writeRootFileAtomic,
@@ -1138,7 +1139,7 @@ export async function listMultiRepoWorkspaces(
         if (seenIds.has(entry.id)) continue;
         seenIds.add(entry.id);
         if (filterSet && !filterSet.has(entry.id)) continue;
-        const parsed = MultiRepoMetaSchema.safeParse(entry.metadata?.multiRepo);
+        const parsed = safeParsePersistedMultiRepoMeta(entry.metadata);
         if (parsed.success) {
           collected.push({
             workspaceId: entry.id,
@@ -1174,7 +1175,7 @@ export async function listMultiRepoWorkspaces(
           if (typeof handle?.refresh === "function") {
             const refreshed = await handle.refresh();
             if (refreshed) {
-              const parsed = MultiRepoMetaSchema.safeParse(refreshed.metadata?.multiRepo);
+              const parsed = safeParsePersistedMultiRepoMeta(refreshed.metadata);
               if (parsed.success) {
                 index.set(targetId, parsed.data);
                 return [{ workspaceId: targetId, meta: parsed.data }];
@@ -2875,7 +2876,7 @@ export async function readWorkspaceMultiRepoMeta(
   } else { // 只读与清理兼容模式保留原有回退行为
     workspaceDirectory = refreshedDirectory !== undefined ? refreshedDirectory : handle.directory; // 非严格模式下缺省回退句柄目录绑定
   } // 结束 strictRefresh 目录裁定分支
-  const parsed = MultiRepoMetaSchema.safeParse(rawMetadata?.multiRepo);
+  const parsed = safeParsePersistedMultiRepoMeta(rawMetadata);
   if (!parsed.success) {
     throw new Error(`工作区 (${workspaceId}) 不是有效的多仓工作区或缺少 multiRepo 元数据`);
   }
@@ -4373,21 +4374,22 @@ export async function cleanupArchivedMultiRepo(
   const result = await withWorkspaceLock(workspace.id, async (): Promise<ArchiveCleanupResult> => {
     // T2: 在写锁内通过可选 paseo 句柄 refresh() 复读最新权威 metadata，防止遗漏锁前刚挂载的子仓；
     // 若工作区记录已被宿主彻底移除导致无法读取，则安全回退到传入快照。
-    let rawMultiRepo: unknown = workspace.metadata?.multiRepo;
+    let rawMetadata: Readonly<Record<string, unknown>> | null | undefined = workspace.metadata;
     if (opts.paseo) {
       try {
         const handle = opts.paseo.workspaces.ref(workspace.id);
         const refreshed = handle.refresh ? await handle.refresh().catch(() => null) : null;
-        const freshRaw = refreshed?.metadata?.multiRepo ?? handle.metadata?.multiRepo;
-        if (freshRaw !== undefined) {
-          rawMultiRepo = freshRaw;
+        if (refreshed?.metadata?.multiRepo !== undefined) {
+          rawMetadata = refreshed.metadata;
+        } else if (handle.metadata?.multiRepo !== undefined) {
+          rawMetadata = handle.metadata;
         }
       } catch {
         // 无法读取宿主记录时回退传入快照
       }
     }
 
-    const parsed = MultiRepoMetaSchema.safeParse(rawMultiRepo);
+    const parsed = safeParsePersistedMultiRepoMeta(rawMetadata);
     if (!parsed.success) {
       return {
         handled: false,

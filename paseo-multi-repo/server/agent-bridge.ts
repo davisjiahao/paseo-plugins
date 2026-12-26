@@ -21,7 +21,6 @@ import {
   isSafeBranchName, // 改动原因：校验自动生成特性分支名合法性；业务背景：CONTRACT-MRS001-T2 分支对齐与避冲突后缀；影响范围：server/agent-bridge.ts
   isSafePathSegment, // 改动原因：校验自动推导子仓别名路径安全；业务背景：CONTRACT-MRS001-T2 自动别名生成；影响范围：server/agent-bridge.ts
   type MultiRepoMeta,
-  MultiRepoMetaSchema,
   type MultiRepoSettings, // 改动原因：引入宿主配置类型以透传 readLatestSettings；业务背景：IMP-MRS001-03；影响范围：server/agent-bridge.ts
   PlanQueriedToolsSchema,
   PlanSourceSchema,
@@ -72,7 +71,11 @@ import {
 } from "./provisioner";
 import { hasVerifiableRepoStandards, loadRepoStandardsForMember } from "./repo-standards";
 import { sanitizeSecrets } from "./secret-sanitizer"; // 改动原因：引入统一脱敏器（CR-P1-07）；业务背景：对 MCP 只读探针错误原因脱敏避免头/环境变量凭据外泄；影响范围：server/agent-bridge.ts
-import { persistWorkspaceMetaWithRollback, withWorkspaceLock } from "./workspace-meta-persistence"; // 交接后继迁移 planningSession/devLeadSession 指针时复用工作区互斥锁与原子双写
+import {
+  persistWorkspaceMetaWithRollback,
+  safeParsePersistedMultiRepoMeta,
+  withWorkspaceLock,
+} from "./workspace-meta-persistence"; // 交接后继迁移 planningSession/devLeadSession 指针时复用工作区互斥锁与原子双写
 
 const MULTI_REPO_TOOL_NAMES = new Set([
   "multi_repo_list",
@@ -236,11 +239,11 @@ async function migrateHandoffSessionLink(
     let latestMeta: MultiRepoMeta;
     if (typeof handle.refresh === "function") {
       const refreshed = await handle.refresh().catch(() => null);
-      const refreshedParsed = MultiRepoMetaSchema.safeParse(refreshed?.metadata?.multiRepo);
+      const refreshedParsed = safeParsePersistedMultiRepoMeta(refreshed?.metadata);
       if (refreshedParsed.success) {
         latestMeta = refreshedParsed.data;
       } else {
-        const handleParsed = MultiRepoMetaSchema.safeParse(handle.metadata?.multiRepo);
+        const handleParsed = safeParsePersistedMultiRepoMeta(handle.metadata);
         if (!handleParsed.success) {
           // fail-open：refresh 失败或返回无效 metadata 且 handle.metadata 也未通过校验时，禁止拿过期 fallbackMeta 覆写并发变更
           return;
@@ -366,18 +369,16 @@ async function readMultiRepoMetaForWorkspace(
     const handle = paseo.workspaces.ref(workspaceId);
     if (handle?.refresh) {
       const refreshed = await handle.refresh().catch(() => null);
-      const refreshedRaw = refreshed?.metadata?.multiRepo;
-      if (refreshedRaw !== undefined) {
-        const parsed = MultiRepoMetaSchema.safeParse(refreshedRaw);
+      if (refreshed?.metadata?.multiRepo !== undefined) {
+        const parsed = safeParsePersistedMultiRepoMeta(refreshed.metadata);
         if (parsed.success) {
           index.set(workspaceId, parsed.data);
           return parsed.data;
         }
       }
     }
-    const directRaw = handle?.metadata?.multiRepo;
-    if (directRaw !== undefined) {
-      const parsed = MultiRepoMetaSchema.safeParse(directRaw);
+    if (handle?.metadata?.multiRepo !== undefined) {
+      const parsed = safeParsePersistedMultiRepoMeta(handle.metadata);
       if (parsed.success) {
         index.set(workspaceId, parsed.data);
         return parsed.data;
@@ -390,13 +391,20 @@ async function readMultiRepoMetaForWorkspace(
   if (cached) return cached;
 
   const handle = paseo.workspaces.ref(workspaceId);
-  let rawMultiRepo = handle.metadata?.multiRepo;
+  let rawMetadata = handle.metadata;
+  let rawMultiRepo = rawMetadata?.multiRepo;
   if (rawMultiRepo === undefined && handle.refresh) {
     const refreshed = await handle.refresh().catch(() => null);
-    rawMultiRepo = refreshed?.metadata?.multiRepo ?? handle.metadata?.multiRepo;
+    if (refreshed?.metadata?.multiRepo !== undefined) {
+      rawMetadata = refreshed.metadata;
+      rawMultiRepo = refreshed.metadata.multiRepo;
+    } else {
+      rawMetadata = handle.metadata;
+      rawMultiRepo = handle.metadata?.multiRepo;
+    }
   }
   if (!rawMultiRepo) return null;
-  const parsed = MultiRepoMetaSchema.safeParse(rawMultiRepo);
+  const parsed = safeParsePersistedMultiRepoMeta(rawMetadata);
   if (parsed.success) {
     index.set(workspaceId, parsed.data);
     return parsed.data;
@@ -422,9 +430,8 @@ async function readMultiRepoMetaBounded(
   if (indexed) return indexed;
 
   const handle = paseo.workspaces.ref(workspaceId);
-  const directRaw = handle.metadata?.multiRepo;
-  if (directRaw !== undefined) {
-    const parsed = MultiRepoMetaSchema.safeParse(directRaw);
+  if (handle.metadata?.multiRepo !== undefined) {
+    const parsed = safeParsePersistedMultiRepoMeta(handle.metadata);
     if (parsed.success) {
       index.set(workspaceId, parsed.data);
       return parsed.data;
@@ -448,9 +455,8 @@ async function readMultiRepoMetaBounded(
         timer = setTimeout(() => resolve(null), timeoutMs);
       }),
     ]);
-    const refreshedRaw = refreshed?.metadata?.multiRepo;
-    if (refreshedRaw === undefined) return null;
-    const parsed = MultiRepoMetaSchema.safeParse(refreshedRaw);
+    if (refreshed?.metadata?.multiRepo === undefined) return null;
+    const parsed = safeParsePersistedMultiRepoMeta(refreshed.metadata);
     if (parsed.success) {
       index.set(workspaceId, parsed.data);
       return parsed.data;
