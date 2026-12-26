@@ -235,11 +235,24 @@ export function isKnownBotWorkspace<W extends WorkspaceLike>(
 }
 
 const ASSISTANT_EXCLUDED_ISSUE_META_KEYS = [
-  "melos.issueId",
-  "melos.issueIdentifier",
-  "melosIssueId",
-  "melosIssueIdentifier",
+  "external.issueId",
+  "external.issueIdentifier",
+  "externalIssueId",
+  "externalIssueIdentifier",
 ] as const;
+
+const VENDOR_ISSUE_META_KEY_RE = /^[a-z][a-z0-9_-]{0,31}\.(?:issueId|issueIdentifier)$/i;
+
+function hasExcludedIssueMetadata(
+  meta: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
+  if (!meta) return false;
+  if (ASSISTANT_EXCLUDED_ISSUE_META_KEYS.some((k) => Boolean(meta[k]))) return true;
+  for (const [key, value] of Object.entries(meta)) {
+    if (VENDOR_ISSUE_META_KEY_RE.test(key) && Boolean(value)) return true;
+  }
+  return false;
+}
 
 /**
  * 判断工作区是否可被个人助理接纳（同 Host、非 Bot、无研发轨道或工单元数据）。
@@ -254,7 +267,7 @@ export function isAssistantAcceptableWorkspace<W extends WorkspaceLike>(
   if (isKnownBotWorkspace(workspace, managedBotDirs)) return false;
   const wm = (workspace as WorkspaceWithOptionalMetadata<W>).metadata;
   if (wm?.["paseo.taskTrack"] === "rd") return false;
-  if (ASSISTANT_EXCLUDED_ISSUE_META_KEYS.some((k) => Boolean(wm?.[k]))) return false;
+  if (hasExcludedIssueMetadata(wm)) return false;
   return true;
 }
 
@@ -832,7 +845,7 @@ export function resolvePersonalAssistantState<
     if (isKnownBotOwnedAgent(agent, ws, managedBotDirs)) continue;
     const wm=(ws as WorkspaceWithOptionalMetadata<W>|undefined)?.metadata;
     if(isProjectLeadSignal(agent)||agent.metadata?.["paseo.taskTrack"]==="rd"||wm?.["paseo.taskTrack"]==="rd"||
-      ASSISTANT_EXCLUDED_ISSUE_META_KEYS.some(k=>agent.metadata?.[k]||wm?.[k]))continue;
+      hasExcludedIssueMetadata(agent.metadata)||hasExcludedIssueMetadata(wm))continue;
 
     const isPersistedTarget = persistedBinding?.hostId === targetHostId && persistedBinding.agentId === agent.id;
     if (isPersistedTarget || isOwnedPersonalAssistantSession(agent)) {
@@ -1445,8 +1458,7 @@ export function projectAssistantRows<A extends AgentLike, W extends WorkspaceLik
     const ws = byKey.get(toHostScopedKey(a.hostId, a.workspaceId));
     const meta = (ws as WorkspaceWithOptionalMetadata<W> | undefined)?.metadata;
     const track = a.metadata?.["paseo.taskTrack"] ?? meta?.["paseo.taskTrack"];
-    const issueKeys = ["melos.issueId", "melos.issueIdentifier", "melosIssueId", "melosIssueIdentifier"];
-    if (track === "rd" || issueKeys.some(key => a.metadata?.[key] || meta?.[key])) continue;
+    if (track === "rd" || hasExcludedIssueMetadata(a.metadata) || hasExcludedIssueMetadata(meta)) continue;
     if (track === "daily" || isChatFolderPath(ws?.projectRootPath) ||
         ["quick_ask", "weekly_report", "writing", "general"].includes(String(a.metadata?.["paseo.dailyCategory"]))) {
       sessions.push(item);

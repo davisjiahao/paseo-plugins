@@ -4785,7 +4785,7 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
   it("isSubagentFinalDeliveryCompleted matches 12:12 c0c4a8a4 Markdown-decorated WARN report & long-span report paths while gating incomplete todos/signals", () => {
     // 1) 正例：脱敏复现 12:12 QA 子会话 c0c4a8a4 末轮真实报告（含 **结论**：**`WARN`**、超过 40 字的「已完成…验收」与「所有…报告均落盘」）
     const c0c4a8a4Text = [
-      "已完成 `melos-hub` 在真实 Chromium 移动视口（`390×844 @2x`, `isMobile: true`, `hasTouch: true`）下的只读全链路展示与交互验收，所有脚本、14 张 `@2x` 截图与报告均落盘在 `/tmp/opencode/melos-hub-mobile-qa/`。",
+      "已完成 `work-hub` 在真实 Chromium 移动视口（`390×844 @2x`, `isMobile: true`, `hasTouch: true`）下的只读全链路展示与交互验收，所有脚本、14 张 `@2x` 截图与报告均落盘在 `/tmp/opencode/work-hub-mobile-qa/`。",
       "",
       "- **结论**：**`WARN`**",
     ].join("\n");
@@ -4800,7 +4800,7 @@ describe("Batch 2b: defaults, hop thinking step-down, mid-turn protection, and s
     const positiveSamples = [
       "- **结论**：**`WARN`**",
       "__总体结论__：`PASS`",
-      "已完成 `melos-hub` 在真实 Chromium 移动视口（`390×844 @2x`, `isMobile: true`, `hasTouch: true`）下的只读全链路展示与交互验收。",
+      "已完成 `work-hub` 在真实 Chromium 移动视口（`390×844 @2x`, `isMobile: true`, `hasTouch: true`）下的只读全链路展示与交互验收。",
       "所有脚本、14 张 `@2x` 截图与报告均落盘在 `/tmp/opencode/qa/`。",
       "验收报告已落盘至 `/tmp/opencode/qa-report.md`。",
       "调研报告均已输出。",

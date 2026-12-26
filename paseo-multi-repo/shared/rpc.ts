@@ -4,6 +4,7 @@ import {
   externalTaskFeedItemSchema,
   externalTaskOpenTargetSchema,
 } from "./external-task-feed-contract";
+import { yuguangReadOnlySummarySchema } from "./yuguang-readonly-summary-v1";
 import {
   AbandonEmptyWorkspaceInputSchema, // 改动原因：引入 MRA-002 放弃空多仓入参 Schema；业务背景：定义 abandonEmptyWorkspaceRpc；影响范围：shared/rpc.ts
   AbandonEmptyWorkspaceOutputSchema, // 引入放弃空多仓出参 Schema
@@ -19,6 +20,18 @@ import {
   AiResendLeadOutputSchema, // 引入重发 Lead 出参 Schema（CONTRACT-MRA001-05）
   ApproveAndCommitPlanInputSchema, // 改动原因：引入 MRA-002 确认提案并后台建仓入参 Schema；业务背景：定义 approveAndCommitPlanRpc；影响范围：shared/rpc.ts
   ApproveAndCommitPlanOutputSchema, // 引入确认提案并后台建仓出参 Schema
+  AssistantGetRepoStandardsInputSchema, // V2：常驻个人助理按需取回与核对逐仓规范入参 Schema
+  AssistantGetRepoStandardsOutputSchema, // V2：常驻个人助理逐仓规范出参 Schema
+  AssistantManageProjectInputSchema, // V2：常驻个人助理受控项目管理（授权/绑定执行者/更新进度/事件对账）入参 Schema
+  AssistantManageProjectOutputSchema, // V2：常驻个人助理受控项目管理出参 Schema
+  AssistantPlanWorkspaceInputSchema, // 常驻个人助理受限空多仓规划入口入参 Schema
+  AssistantPlanWorkspaceOutputSchema, // 常驻个人助理受限空多仓规划入口出参 Schema
+  AssistantProjectEventSchema, // V2：常驻个人助理关键事件实时推送 Schema
+  AssistantQueryWorkspaceInputSchema, // 常驻个人助理受限只读查询入口入参 Schema
+  AssistantQueryWorkspaceOutputSchema, // 常驻个人助理受限只读查询入口出参 Schema
+  AssistantRouteTaskInputSchema, // V2：常驻个人助理结构化四路路由入参 Schema
+  AssistantRouteTaskOutputSchema, // V2：常驻个人助理结构化四路路由出参 Schema
+  AssistantWatchEventsInputSchema, // V2：常驻个人助理事件订阅入参 Schema
   AttachRepoInputSchema,
   AttachRepoOutputSchema,
   BatchCommitInputSchema, // 引入 Phase 2 跨仓批量提交入参 Schema（CONTRACT-MRP2001-02）
@@ -52,8 +65,8 @@ import {
   PreUpgradeCheckOutputSchema, // 改动原因：引入 MRS-001 单仓升级预检出参 Schema（CONTRACT-MRS001-07）；业务背景：定义 preUpgradeCheckRpc；影响范围：shared/rpc.ts
   ProbeGitRepoInputSchema, // 引入 Git 探测入参 Schema（CONTRACT-MRW001-02）
   ProbeGitRepoOutputSchema, // 引入 Git 探测出参 Schema（CONTRACT-MRW001-02）
-  RecommendMelosProjectInputSchema, // Task-First Wave 1：开工确认卡自动推荐 Melos 项目入参 Schema
-  RecommendMelosProjectOutputSchema, // Task-First Wave 1：开工确认卡自动推荐 Melos 项目出参 Schema
+  RecommendExternalProjectInputSchema, // Task-First Wave 1：开工确认卡自动推荐外部项目入参 Schema
+  RecommendExternalProjectOutputSchema, // Task-First Wave 1：开工确认卡自动推荐外部项目出参 Schema
   RegisterProjectInputSchema, // 引入项目注册入参 Schema（CONTRACT-MRW001-03）
   RegisterProjectOutputSchema, // 引入项目注册出参 Schema（CONTRACT-MRW001-03）
   RepoChangesSchema,
@@ -446,11 +459,11 @@ export const retryPlanningSessionRpc = defineRpc({ // 重试失败的只读规�
   output: RetryPlanningSessionOutputSchema, // 绑定重试后最新元数据出参
 }); // 结束 retryPlanningSessionRpc 定义
 
-/** Task-First Wave 1：根据选中代码仓自动推荐 Melos 目标项目与候选列表（fail-open 不阻断开工）。 */
-export const recommendMelosProjectRpc = defineRpc({
-  name: "multi_repo.recommend_melos_project",
-  input: RecommendMelosProjectInputSchema,
-  output: RecommendMelosProjectOutputSchema,
+/** Task-First Wave 1：根据选中代码仓自动推荐外部目标项目与候选列表（fail-open 不阻断开工）。 */
+export const recommendExternalProjectRpc = defineRpc({
+  name: "multi_repo.recommend_external_project",
+  input: RecommendExternalProjectInputSchema,
+  output: RecommendExternalProjectOutputSchema,
 });
 
 export const watchPlanningProgressSubscription = defineSubscription({ // 实时订阅空多仓规划态与后台建仓逐仓进度
@@ -481,95 +494,79 @@ export const getRepoPrFeedbackRpc = defineRpc({
 });
 
 /**
- * 跨插件只读摘要文件 `melos-hub/dchat-twin/sidebar-summary.json` 原始输入 Schema（严格校验 version === 1，
- * Zod 默认 strip 模式自动剥离任意未知敏感字段）。
+ * 余光（paseo-yuguang）v1.1 个人助理只读摘要 RPC 出参 Schema：
+ * 严格区分 `ready` / `not_installed` / `version_mismatch` / `unavailable`，严禁异常态伪造 0 待办。
  */
-export const DchatTwinAiDraftStatusSchema = z.enum(["idle", "generating", "ready", "failed"]);
+export const AssistantSummaryInstallStateSchema = z.enum([
+  "ready",
+  "not_installed",
+  "version_mismatch",
+  "unavailable",
+]);
 
-export const DchatTwinSummaryUrgentItemInputSchema = z.object({
-  // 输入层放宽为 z.string()，防止单条超长/纯空白/带首尾空白 ID 拖垮整份摘要；逐项严格校验在 normalizeUrgentItem 完成
-  id: z.string(),
-  title: z.string().max(240),
-  senderName: z.string().max(120),
-  channelType: z.enum(["dm", "group"]),
-  kind: z.string().trim().min(1).max(32),
-  level: z.enum(["L0", "L1", "L2"]),
-  linkedIssueIdentifier: z.string().trim().max(64).nullable().optional(),
-  displayRef: z.string().max(64).nullable().optional(),
-  aiDraftStatus: DchatTwinAiDraftStatusSchema.nullable().optional(),
-  aiSummary: z.string().max(240).nullable().optional(),
-  updatedAt: z.string().trim().min(1).max(64),
+export const AssistantSummaryResultSchema = z.object({
+  installState: AssistantSummaryInstallStateSchema,
+  summary: yuguangReadOnlySummarySchema.nullable(),
+  reason: z.string().optional(),
+  hostId: z.string().optional(),
 });
+export type AssistantSummaryResultOutput = z.output<typeof AssistantSummaryResultSchema>;
 
-export const DchatTwinSidebarSummaryInputSchema = z.object({
-  personalScope:z.literal("dchat-local").optional(),
-  verified:z.boolean().optional(),
-  lastApprovalAt:z.string().datetime({offset:true}).optional(),
-  lastReceiveAt:z.string().datetime({offset:true}).optional(),
-  version: z.literal(1),
-  updatedAt: z.string().trim().min(1).max(64),
-  listening: z.boolean(),
-  dmEnabled: z.boolean(),
-  whitelistGroupCount: z.number().int().nonnegative(),
-  pendingCount: z.number().int().nonnegative(),
-  urgentApprovalCount: z.number().int().nonnegative(),
-  autoHandledTodayCount: z.number().int().nonnegative(),
-  archivedCount: z.number().int().nonnegative().nullable().optional(),
-  windowDays: z.number().int().positive().nullable().optional(),
-  botBoundLabel: z.string().max(120).nullable().optional(),
-  aiAutoDraftEnabled: z.boolean().nullable().optional(),
-  urgentItems: z.array(DchatTwinSummaryUrgentItemInputSchema).max(50),
-});
-
-/** 经服务端脱敏与归一化后返回给侧栏的单条高优摘要 Schema（已将 `null` 归一化为缺省）。 */
-export const DchatTwinSummaryUrgentItemOutputSchema =
-  DchatTwinSummaryUrgentItemInputSchema.extend({
-    id: z.string().min(1).max(256),
-    linkedIssueIdentifier: z.string().trim().max(64).optional(),
-    displayRef: z.string().trim().max(32).optional(),
-    aiDraftStatus: DchatTwinAiDraftStatusSchema.optional(),
-    aiSummary: z.string().trim().max(120).optional(),
-  });
-
-/** 经服务端脱敏与 TTL 判定后返回给侧栏的归一化摘要 Schema。 */
-export const DchatTwinSidebarSummaryOutputSchema = DchatTwinSidebarSummaryInputSchema.extend({
-  archivedCount: z.number().int().nonnegative().optional(),
-  windowDays: z.number().int().positive().optional(),
-  botBoundLabel: z.string().trim().max(64).optional(),
-  aiAutoDraftEnabled: z.boolean().optional(),
-  urgentItems: z.array(DchatTwinSummaryUrgentItemOutputSchema).max(50).readonly(),
-  stale: z.boolean(),
-});
-
-/** 侧栏 V2 任务流轻量只读读取 Work Hub D-Chat 数字分身摘要 RPC（fail-open，缺失/损坏/越权返回 null）。 */
-export const getDchatTwinSidebarSummaryRpc = defineRpc({
-  name: "multi_repo.get_dchat_twin_sidebar_summary",
-  input: z.object({}),
-  output: DchatTwinSidebarSummaryOutputSchema.nullable(),
+/** 侧栏只读读取余光（paseo-yuguang）统一个人助理摘要 RPC（fail-open，绝不抛错阻塞侧栏）。 */
+export const getAssistantSummaryRpc = defineRpc({
+  name: "multi_repo.get_assistant_summary",
+  input: z.object({
+    hostId: z.string().trim().min(1).optional(),
+    userScope: z.string().trim().min(1).optional(),
+    assistantId: z.string().trim().min(1).optional(),
+  }),
+  output: AssistantSummaryResultSchema,
 });
 
 /**
- * 侧栏兜底只读映射：从 smartspace-bridge/melos-watch-state.json 投影的
- * workspaceId / agentId -> 规范化大写 Melos 单号（绝不透出路径/PII）。
+ * 侧栏兜底只读映射：从 external-task-watch/*.json 投影的
+ * workspaceId / agentId -> 规范化大写外部工单单号（绝不透出路径/PII）。
  */
-export const MelosWatchBindingsOutputSchema = z.object({
+export const ExternalWatchBindingsOutputSchema = z.object({
   byWorkspaceId: z.record(z.string(), z.string()),
   byAgentId: z.record(z.string(), z.string()),
 });
-export type MelosWatchBindingsOutput = z.output<typeof MelosWatchBindingsOutputSchema>;
+export type ExternalWatchBindingsOutput = z.output<typeof ExternalWatchBindingsOutputSchema>;
 
-export const getMelosWatchBindingsRpc = defineRpc({
-  name: "multi_repo.melos_watch_bindings",
+export const getExternalWatchBindingsRpc = defineRpc({
+  name: "multi_repo.get_external_watch_bindings",
   input: z.object({}),
-  output: MelosWatchBindingsOutputSchema,
+  output: ExternalWatchBindingsOutputSchema,
 });
 
-/** 外部任务源快照出参 Schema（供左侧任务流只读消费，严守 multiRepoContracts 原 10 项不变）。 */
+export const ExternalTaskFeedSourceSummarySchema = z.object({
+  source: z.string(),
+  displayName: z.string().optional(),
+  generatedAt: z.string(),
+  truncated: z.boolean(),
+  itemCount: z.number().int().nonnegative(),
+});
+export type ExternalTaskFeedSourceSummaryOutput = z.output<
+  typeof ExternalTaskFeedSourceSummarySchema
+>;
+
+export const ExternalTaskFeedSnapshotItemSchema = externalTaskFeedItemSchema
+  .extend({
+    source: z.string().optional(),
+    sourceDisplayName: z.string().optional(),
+  })
+  .refine((item) => item.open.params.issue === item.id, {
+    message: "open.params.issue 必须与 id 一致",
+    path: ["open", "params", "issue"],
+  });
+
+/** 外部任务源多源快照出参 Schema（供左侧任务流只读消费，严守 multiRepoContracts 原 10 项不变）。 */
 export const ExternalTaskFeedSnapshotOutputSchema = z.object({
   source: z.string(),
   generatedAt: z.string().nullable(),
   truncated: z.boolean(),
-  items: z.array(externalTaskFeedItemSchema),
+  feeds: z.array(ExternalTaskFeedSourceSummarySchema).default([]),
+  items: z.array(ExternalTaskFeedSnapshotItemSchema),
 });
 export type ExternalTaskFeedSnapshotOutput = z.output<
   typeof ExternalTaskFeedSnapshotOutputSchema
@@ -605,4 +602,46 @@ export const requestExternalTaskOpenRpc = defineRpc({
   name: "multi_repo.request_external_task_open",
   input: externalTaskOpenTargetSchema,
   output: RequestExternalTaskOpenOutputSchema,
+});
+
+/** 常驻个人助理受限入口：幂等创建空多仓工作区并发起只读选仓规划（严守 multiRepoContracts 既有 10 项不变）。 */
+export const assistantPlanWorkspaceRpc = defineRpc({
+  name: "multi_repo.assistant_plan_workspace",
+  input: AssistantPlanWorkspaceInputSchema,
+  output: AssistantPlanWorkspaceOutputSchema,
+});
+
+/** 常驻个人助理受限入口：按真实来源与 taskKey/workspaceId 只读查询规划态与候选提案（严格隔离不同来源，禁止全量扫描）。 */
+export const assistantQueryWorkspaceRpc = defineRpc({
+  name: "multi_repo.assistant_query_workspace",
+  input: AssistantQueryWorkspaceInputSchema,
+  output: AssistantQueryWorkspaceOutputSchema,
+});
+
+/** V2：按已确认成员真实路径受控加载/核对逐仓规范（仅作规范数据不赋权，不将全文塞入全局状态）。 */
+export const assistantGetRepoStandardsRpc = defineRpc({
+  name: "multi_repo.assistant_get_repo_standards",
+  input: AssistantGetRepoStandardsInputSchema,
+  output: AssistantGetRepoStandardsOutputSchema,
+});
+
+/** V2：受控项目管理入口（显式开发授权、绑定执行者至成员 worktree、更新进度/分仓验证、事件对账确认）。 */
+export const assistantManageProjectRpc = defineRpc({
+  name: "multi_repo.assistant_manage_project",
+  input: AssistantManageProjectInputSchema,
+  output: AssistantManageProjectOutputSchema,
+});
+
+/** V2：宿主原生插件订阅流，按真实来源隔离并增量回放/实时推送关键项目事件（不发 DC、不伪造用户、不打断回合）。 */
+export const assistantWatchEventsSubscription = defineSubscription({
+  name: "multi_repo.assistant_watch_events",
+  input: AssistantWatchEventsInputSchema,
+  event: AssistantProjectEventSchema,
+});
+
+/** V2：结构化四路个人助理路由入口（普通咨询不建区 / 明确单仓独立工作树 / 跨仓或不确定空多仓先确认 / 续办按来源+taskKey 复用）。 */
+export const assistantRouteTaskRpc = defineRpc({
+  name: "multi_repo.assistant_route_task",
+  input: AssistantRouteTaskInputSchema,
+  output: AssistantRouteTaskOutputSchema,
 });

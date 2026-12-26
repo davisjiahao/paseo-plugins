@@ -158,11 +158,11 @@ export function SkipProvisionUnlockModal({
                 planningPhase: ready（0 仓）
               </Text>
             </View>
-            {meta?.melosIssueIdentifier ? (
+            {meta?.externalIssueIdentifier ? (
               <View style={styles.kvRow}>
                 <Text style={[styles.kvKey, { color: theme.colors.foregroundMuted }]}>关联单号</Text>
                 <Text style={[styles.kvVal, { color: theme.colors.accent }]}>
-                  {meta.melosIssueIdentifier}（保持绑定）
+                  {meta.externalIssueIdentifier}（保持绑定）
                 </Text>
               </View>
             ) : null}

@@ -49,6 +49,7 @@ const VERIFIED_PASEO_0_18_1_LUCIDE_ICONS = new Set<string>([
   "GitCompare",
   "Info",
   "Layers",
+  "Loader2", // 改动原因：补齐 BotsAndTeamsSidebarSection 既有用例（d7a78cd）使用的创建态图标（本机 Paseo.app bundle index-dce8ff286672cf877bc45ef7a9c5ed08.js 2118 图标实测存在；与 bots-teams-ui.test.ts:1558 对齐，未删任何白名单断言）
   "Maximize2",
   "MessageSquarePlus", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：Diff 代码行新增 Review 批注图标；影响范围：客户端图标白名单校验
   "MessageSquareText", // 改动原因：追加 Phase 2 新增图标（03 §5.4）；业务背景：Fix comments 入口与已有批注图标；影响范围：客户端图标白名单校验

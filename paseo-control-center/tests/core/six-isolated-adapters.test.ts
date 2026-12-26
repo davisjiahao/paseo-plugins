@@ -241,9 +241,9 @@ test("HERMES-02 · 按服务独立 MCP 维度（encodeURIComponent、保留手�
     });
 
     const ctx = makeWriteCtx(sandbox, {
-      mcpServerIds: ["dchat-smartwork", "team/code graph", "loginsight-trace"],
+      mcpServerIds: ["team-chat", "team/code graph", "trace-inspector"],
       settings: {
-        selectedMcpIds: ["dchat-smartwork", "team/code graph", "not-in-catalog"],
+        selectedMcpIds: ["team-chat", "team/code graph", "not-in-catalog"],
       },
     });
 
@@ -259,7 +259,7 @@ test("HERMES-02 · 按服务独立 MCP 维度（encodeURIComponent、保留手�
 
     const yamlAfter = await fs.readFile(cfgPath, "utf8");
     assert.ok(yamlAfter.includes("default: user-manual-model"), "仅接管 MCP 时不得改动 model 配置");
-    assert.ok(yamlAfter.includes("http://127.0.0.1:3460/mcp/hermes/dchat-smartwork"));
+    assert.ok(yamlAfter.includes("http://127.0.0.1:3460/mcp/hermes/team-chat"));
     assert.ok(yamlAfter.includes("http://127.0.0.1:3460/mcp/hermes/team%2Fcode%20graph"));
     assert.ok(!yamlAfter.includes("3425"), "必须清除旧 Magpie 3425 MCP 条目");
     assert.ok(yamlAfter.includes("manual-collision.js"), "同名手工 MCP 服务必须保留，不得被 PCC 覆盖");
@@ -268,7 +268,7 @@ test("HERMES-02 · 按服务独立 MCP 维度（encodeURIComponent、保留手�
     const inspected = await adapter.inspect(3460, 1, ctx.gatewayToken);
     assert.equal(inspected.dimensionStatuses.mcp, "taken_over");
     assert.equal(inspected.dimensionStatuses.providers, "unmanaged");
-    assert.deepEqual(inspected.settings?.selectedMcpIds?.sort(), ["dchat-smartwork", "team/code graph"]);
+    assert.deepEqual(inspected.settings?.selectedMcpIds?.sort(), ["team-chat", "team/code graph"]);
 
     const probes = await adapter.resolveEffectiveProbes(3460);
     assert.ok(probes.some((p) => p.dimension === "mcp" && p.endpointPath === "/mcp/hermes/team%2Fcode%20graph" && p.token === ctx.gatewayToken));
@@ -276,8 +276,8 @@ test("HERMES-02 · 按服务独立 MCP 维度（encodeURIComponent、保留手�
     // 取消勾选其中一个服务后，只删被取消的 PCC 项，保留其余 PCC 项与手工服务
     const shrinkCtx = makeWriteCtx(sandbox, {
       gatewayToken: ctx.gatewayToken,
-      mcpServerIds: ["dchat-smartwork", "team/code graph"],
-      settings: { selectedMcpIds: ["dchat-smartwork"] },
+      mcpServerIds: ["team-chat", "team/code graph"],
+      settings: { selectedMcpIds: ["team-chat"] },
     });
     await adapter.applyTakeover(["mcp"], shrinkCtx);
     assert.deepEqual(await adapter.verifyEffectiveConfig(["mcp"], 3460, ctx.gatewayToken, shrinkCtx), { ok: true });
@@ -288,7 +288,7 @@ test("HERMES-02 · 按服务独立 MCP 维度（encodeURIComponent、保留手�
     // 空选（selectedMcpIds: []）：仅移除 PCC 托管条目，绝不误删任何手工服务
     const emptyCtx = makeWriteCtx(sandbox, {
       gatewayToken: ctx.gatewayToken,
-      mcpServerIds: ["dchat-smartwork", "team/code graph"],
+      mcpServerIds: ["team-chat", "team/code graph"],
       settings: { selectedMcpIds: [] },
     });
     await adapter.applyTakeover(["mcp"], emptyCtx);
@@ -317,7 +317,7 @@ test("HERMES-02 · 按服务独立 MCP 维度（encodeURIComponent、保留手�
       port: 3460,
     });
     const freshEmptyCtx = makeWriteCtx(sandbox, {
-      mcpServerIds: ["dchat-smartwork"],
+      mcpServerIds: ["team-chat"],
       settings: { profile: "fresh-new", primaryModel: "fresh-model-1", selectedMcpIds: [] },
     });
     await freshAdapter.applyTakeover(["providers", "mcp"], freshEmptyCtx);
@@ -330,12 +330,12 @@ test("HERMES-02 · 按服务独立 MCP 维度（encodeURIComponent、保留手�
     // 对新建配置补选单个独立服务，验证正常新增及快照还原删除新建文件
     const freshMcpCtx = makeWriteCtx(sandbox, {
       gatewayToken: freshEmptyCtx.gatewayToken,
-      mcpServerIds: ["dchat-smartwork"],
-      settings: { profile: "fresh-new", selectedMcpIds: ["dchat-smartwork"] },
+      mcpServerIds: ["team-chat"],
+      settings: { profile: "fresh-new", selectedMcpIds: ["team-chat"] },
     });
     await freshAdapter.applyTakeover(["mcp"], freshMcpCtx);
     assert.deepEqual(await freshAdapter.verifyEffectiveConfig(["mcp"], 3460, freshEmptyCtx.gatewayToken, freshMcpCtx), { ok: true });
-    assert.ok((await fs.readFile(freshPath, "utf8")).includes("http://127.0.0.1:3460/mcp/hermes/dchat-smartwork"));
+    assert.ok((await fs.readFile(freshPath, "utf8")).includes("http://127.0.0.1:3460/mcp/hermes/team-chat"));
 
     await snapshots.restoreFiles(freshSnap.snapshotId, { opId: "op-hermes-fresh-restore", isRollback: false });
     await assert.rejects(() => fs.stat(freshPath), /ENOENT/);

@@ -4,10 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  EXTERNAL_TASK_FEED_DIR_ENV,
+  EXTERNAL_TASK_FEED_HOME_ENV,
+} from "../server/external-task-feed-reader";
+import {
   EXTERNAL_TASK_OPEN_REQUEST_ID_REGEX,
   EXTERNAL_TASK_OPEN_REQUEST_SOURCE,
   EXTERNAL_TASK_OPEN_REQUEST_VERSION,
   generateExternalTaskOpenRequestId,
+  resolveExternalTaskOpenRequestPaths,
   writeExternalTaskOpenRequest,
   type ExternalTaskOpenRequestPayload,
 } from "../server/external-task-open-request-writer";
@@ -15,9 +20,9 @@ import type { ExternalTaskOpenTarget } from "../shared/external-task-feed-contra
 
 function makeOpenTarget(overrides: Partial<ExternalTaskOpenTarget> = {}): ExternalTaskOpenTarget {
   return {
-    pluginId: overrides.pluginId ?? "melos-hub",
-    screenId: overrides.screenId ?? "melos-board",
-    params: overrides.params ?? { issue: "BAOX-1363" },
+    pluginId: overrides.pluginId ?? "external-tracker",
+    screenId: overrides.screenId ?? "task-board",
+    params: overrides.params ?? { issue: "PROJ-1363" },
   };
 }
 
@@ -26,7 +31,7 @@ test("writeExternalTaskOpenRequest: 正常原子写入、目录自动创建、�
   try {
     const fixedDate = new Date("2026-12-23T12:34:56.789Z");
     const target = makeOpenTarget({
-      params: { issue: "BAOX-1363", workspaceId: "ws-main" },
+      params: { issue: "PROJ-1363", workspaceId: "ws-main" },
     });
 
     const result = await writeExternalTaskOpenRequest(target, {
@@ -45,7 +50,7 @@ test("writeExternalTaskOpenRequest: 正常原子写入、目录自动创建、�
       "plugin-data",
       "external-task-feed",
       "open-requests",
-      "melos-hub",
+      "external-tracker",
     );
     const expectedPath = path.join(expectedDir, `${result.requestId}.json`);
     assert.equal(result.filePath, expectedPath);
@@ -68,9 +73,9 @@ test("writeExternalTaskOpenRequest: 正常原子写入、目录自动创建、�
       source: EXTERNAL_TASK_OPEN_REQUEST_SOURCE,
       createdAt: fixedDate.toISOString(),
       open: {
-        pluginId: "melos-hub",
-        screenId: "melos-board",
-        params: { issue: "BAOX-1363", workspaceId: "ws-main" },
+        pluginId: "external-tracker",
+        screenId: "task-board",
+        params: { issue: "PROJ-1363", workspaceId: "ws-main" },
       },
     });
   } finally {
@@ -117,7 +122,7 @@ test("writeExternalTaskOpenRequest: 父目录、插件子目录或根目录为 s
     const home2 = path.join(root, "home-2");
     const openReqDir2 = path.join(home2, "plugin-data", "external-task-feed", "open-requests");
     await fs.mkdir(openReqDir2, { recursive: true });
-    await fs.symlink(realSink2, path.join(openReqDir2, "melos-hub"));
+    await fs.symlink(realSink2, path.join(openReqDir2, "external-tracker"));
 
     const res2 = await writeExternalTaskOpenRequest(makeOpenTarget(), { paseoHome: home2 });
     assert.equal(res2.ok, false);
@@ -145,8 +150,8 @@ test("writeExternalTaskOpenRequest: 非法入参（路径穿越/非法单号/多
     const resTraversal = await writeExternalTaskOpenRequest(
       {
         pluginId: "../escape",
-        screenId: "melos-board",
-        params: { issue: "BAOX-1363" },
+        screenId: "task-board",
+        params: { issue: "PROJ-1363" },
       },
       { paseoHome: tmpHome },
     );
@@ -155,8 +160,8 @@ test("writeExternalTaskOpenRequest: 非法入参（路径穿越/非法单号/多
 
     const resBadIssue = await writeExternalTaskOpenRequest(
       {
-        pluginId: "melos-hub",
-        screenId: "melos-board",
+        pluginId: "external-tracker",
+        screenId: "task-board",
         params: { issue: "bad/issue" },
       },
       { paseoHome: tmpHome },
@@ -179,7 +184,7 @@ test("writeExternalTaskOpenRequest: 并发写入 16 次互不冲突、无残留�
       Array.from({ length: count }, (_, idx) =>
         writeExternalTaskOpenRequest(
           makeOpenTarget({
-            params: { issue: `BAOX-${1000 + idx}` },
+            params: { issue: `PROJ-${1000 + idx}` },
           }),
           { paseoHome: tmpHome },
         ),
@@ -201,7 +206,7 @@ test("writeExternalTaskOpenRequest: 并发写入 16 次互不冲突、无残留�
       "plugin-data",
       "external-task-feed",
       "open-requests",
-      "melos-hub",
+      "external-tracker",
     );
     const files = await fs.readdir(pluginDir);
     assert.equal(files.length, count);
@@ -219,5 +224,121 @@ test("writeExternalTaskOpenRequest: 并发写入 16 次互不冲突、无残留�
     assert.equal(seenIssues.size, count);
   } finally {
     await fs.rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("F6: resolveExternalTaskOpenRequestPaths 与写入器遵循统一 DIR/HOME 优先级并保留安全隔离", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-open-req-f6-"));
+  const savedKeys = [
+    "HOME",
+    "PASEO_HOME",
+    EXTERNAL_TASK_FEED_DIR_ENV,
+    EXTERNAL_TASK_FEED_HOME_ENV,
+  ] as const;
+  const savedEnv = Object.fromEntries(savedKeys.map((k) => [k, process.env[k]]));
+  const resetEnv = (fakeHome: string) => {
+    process.env.HOME = fakeHome;
+    delete process.env.PASEO_HOME;
+    delete process.env[EXTERNAL_TASK_FEED_DIR_ENV];
+    delete process.env[EXTERNAL_TASK_FEED_HOME_ENV];
+  };
+
+  try {
+    const fakeHome = path.join(root, "fake-home");
+    const pHome = path.join(root, "paseo-home");
+    const fHome = path.join(root, "feed-home");
+    const optHome = path.join(root, "opt-home");
+    const envDirParent = path.join(root, "env-parent");
+    const envDir = path.join(envDirParent, "custom-feed");
+    const optDir = path.join(root, "opt-feed");
+    await fs.mkdir(fakeHome, { recursive: true });
+    await fs.mkdir(envDirParent, { recursive: true, mode: 0o755 });
+    await fs.chmod(envDirParent, 0o755);
+
+    const expectedReqDir = (feedDir: string) =>
+      path.join(feedDir, "open-requests", "external-tracker");
+
+    // 1) 优先级矩阵：feedDir > DIR env > paseoHome > FEED_HOME env > PASEO_HOME > ~/.paseo
+    resetEnv(fakeHome);
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker").pluginDir,
+      expectedReqDir(path.join(fakeHome, ".paseo", "plugin-data", "external-task-feed")),
+    );
+
+    process.env.PASEO_HOME = pHome;
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker").pluginDir,
+      expectedReqDir(path.join(pHome, "plugin-data", "external-task-feed")),
+    );
+
+    process.env[EXTERNAL_TASK_FEED_HOME_ENV] = fHome;
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker").pluginDir,
+      expectedReqDir(path.join(fHome, "plugin-data", "external-task-feed")),
+    );
+
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker", { paseoHome: optHome }).pluginDir,
+      expectedReqDir(path.join(optHome, "plugin-data", "external-task-feed")),
+    );
+
+    process.env[EXTERNAL_TASK_FEED_DIR_ENV] = envDir;
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker", { paseoHome: optHome }).pluginDir,
+      expectedReqDir(envDir),
+    );
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker", { feedDir: optDir, paseoHome: optHome }).pluginDir,
+      expectedReqDir(optDir),
+    );
+
+    // 2) 空白回退与 ~/ 展开
+    process.env[EXTERNAL_TASK_FEED_DIR_ENV] = "   ";
+    process.env[EXTERNAL_TASK_FEED_HOME_ENV] = "   ";
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker", { feedDir: "  ", paseoHome: "  " }).pluginDir,
+      expectedReqDir(path.join(pHome, "plugin-data", "external-task-feed")),
+    );
+
+    process.env[EXTERNAL_TASK_FEED_DIR_ENV] = "~/tilde-feed";
+    assert.equal(
+      resolveExternalTaskOpenRequestPaths("external-tracker").pluginDir,
+      expectedReqDir(path.join(fakeHome, "tilde-feed")),
+    );
+
+    // 3) DIR 覆盖真实落盘：父目录权限不变，受管目录 0700、文件 0600，不污染 fakeHome/.paseo 与 pHome
+    resetEnv(fakeHome);
+    process.env.PASEO_HOME = pHome;
+    process.env[EXTERNAL_TASK_FEED_DIR_ENV] = envDir;
+    const writeRes = await writeExternalTaskOpenRequest(makeOpenTarget(), {
+      nowFn: () => new Date("2026-12-26T10:00:00.000Z"),
+    });
+    assert.equal(writeRes.ok, true);
+    if (!writeRes.ok) return;
+    assert.equal(path.dirname(writeRes.filePath), expectedReqDir(envDir));
+    assert.equal((await fs.lstat(envDirParent)).mode & 0o777, 0o755);
+    assert.equal((await fs.lstat(envDir)).mode & 0o777, 0o700);
+    assert.equal((await fs.lstat(expectedReqDir(envDir))).mode & 0o777, 0o700);
+    assert.equal((await fs.lstat(writeRes.filePath)).mode & 0o777, 0o600);
+    assert.equal(await fs.lstat(path.join(fakeHome, ".paseo")).catch(() => null), null);
+    assert.equal(await fs.lstat(pHome).catch(() => null), null);
+
+    // 4) DIR 指向 symlink 时仍严格拒写且目标目录零落盘
+    const realSink = path.join(root, "real-sink");
+    const symFeedDir = path.join(root, "sym-feed");
+    await fs.mkdir(realSink, { recursive: true });
+    await fs.symlink(realSink, symFeedDir);
+    process.env[EXTERNAL_TASK_FEED_DIR_ENV] = symFeedDir;
+    const symRes = await writeExternalTaskOpenRequest(makeOpenTarget());
+    assert.equal(symRes.ok, false);
+    if (!symRes.ok) assert.equal(symRes.reason, "unsafe_directory");
+    assert.deepEqual(await fs.readdir(realSink), []);
+  } finally {
+    for (const key of savedKeys) {
+      const value = savedEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await fs.rm(root, { recursive: true, force: true });
   }
 });

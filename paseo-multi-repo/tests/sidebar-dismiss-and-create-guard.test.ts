@@ -248,7 +248,10 @@ const tanstackStubUrl = writeTempStub(
     "    return { data: { bots: [], sourcesDetected: { paseoBots: false, localStore: false } }, status: 'success' };",
     "  }",
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('externalTaskFeed')) {",
-    "    return { data: state.externalTaskFeed ?? { source: 'melos-hub', generatedAt: null, truncated: false, items: [] }, dataUpdatedAt: state.externalTaskFeedUpdatedAt ?? 1, status: 'success' };",
+    "    return { data: state.externalTaskFeed ?? { source: 'issue-hub', generatedAt: null, truncated: false, items: [] }, dataUpdatedAt: state.externalTaskFeedUpdatedAt ?? 1, status: 'success' };",
+    "  }",
+    "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('assistant-summary')) {",
+    "    return { data: state.assistantSummary ?? { installState: 'not_installed', summary: null }, status: 'success' };",
     "  }",
     "  return { data: { workspaces: state.multiRepoList ?? [] }, status: 'success' };",
     "}",
@@ -2891,19 +2894,19 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     }
   });
 
-  await t.test("Phase B2: 外部任务卡片渲染 Melos 来源标签，点击触发 requestExternalTaskOpenRpc（含成功与 fail-open 失败路径）", async () => {
+  await t.test("Phase B2: 外部任务卡片渲染外部来源标签，点击触发 requestExternalTaskOpenRpc（含成功与 fail-open 失败路径）", async () => {
     function makeSidebarExternalTask(id: string) {
       return {
         id,
-        title: `外部 Melos ${id}`,
+        title: `外部工单 ${id}`,
         status: "待协作审批",
         statusCategory: "review",
         projectKey: id.split("-")[0],
         isMine: true,
         updatedAt: "2026-12-23T11:55:00.000Z",
         open: {
-          pluginId: "melos-hub",
-          screenId: "melos-board",
+          pluginId: "issue-hub",
+          screenId: "issue-board",
           params: { issue: id },
         },
       };
@@ -2950,21 +2953,21 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     (globalThis as Record<string, unknown>)[DATA_KEY] = {
       ...makeSidebarFixtureData(),
       externalTaskFeed: {
-        source: "melos-hub",
+        source: "issue-hub",
         generatedAt: "2026-12-23T12:00:00.000Z",
         truncated: false,
         items: [
           {
             id: "BAOX-1363",
-            title: "外部 Melos 工单测试",
+            title: "外部工单测试",
             status: "待协作审批",
             statusCategory: "review",
             projectKey: "BAOX",
             isMine: true,
             updatedAt: "2026-12-23T11:55:00.000Z",
             open: {
-              pluginId: "melos-hub",
-              screenId: "melos-board",
+              pluginId: "issue-hub",
+              screenId: "issue-board",
               params: { issue: "BAOX-1363" },
             },
           },
@@ -2997,24 +3000,24 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
         },
       });
       try {
-        const expectedCardId = "task-flow-card-external:melos-hub:BAOX-1363";
+        const expectedCardId = "task-flow-card-external:issue-hub:BAOX-1363";
         const card = mounted.getNodes().find(
           (n) => n.type === "Pressable" && n.props.testID === expectedCardId,
         );
-        assert.ok(card, "必须渲染外部 Melos 工单卡片");
+        assert.ok(card, "必须渲染外部工单卡片");
 
         const badge = mounted.getNodes().find(
-          (n) => n.props.testID === "task-flow-external-source-external:melos-hub:BAOX-1363",
+          (n) => n.props.testID === "task-flow-external-source-external:issue-hub:BAOX-1363",
         );
-        assert.ok(badge, "外部任务卡片必须渲染 Melos 来源标识");
+        assert.ok(badge, "外部任务卡片必须渲染外部来源标识");
 
         // 正常路径：触发 requestExternalTaskOpenRpc 并收起紧凑抽屉
         (card.props.onPress as () => void)();
         await flushMicrotasks();
         assert.deepEqual(openReqCalls, [
           {
-            pluginId: "melos-hub",
-            screenId: "melos-board",
+            pluginId: "issue-hub",
+            screenId: "issue-board",
             params: { issue: "BAOX-1363" },
           },
         ]);
@@ -3062,7 +3065,7 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       projectKey: "BAOX",
       isMine: true,
       updatedAt: "2026-12-23T11:55:00.000Z",
-      open: { pluginId: "melos-hub", screenId: "melos-board", params: { issue: id } },
+      open: { pluginId: "issue-hub", screenId: "issue-board", params: { issue: id } },
     });
     const props: PluginSidebarViewProps = {
       theme: TEST_THEME as PluginSidebarViewProps["theme"],
@@ -3092,26 +3095,26 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
     const push = (id: string) => (state.externalTaskSubscriptionHandler as (event: unknown) => void)({ items: [makeItem(id)] });
     try {
       push("BAOX-10");
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-10"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-10"]);
 
       // 同一 Host 收到更新的 Query 时，不得永久停留在旧推送快照。
       state.externalTaskFeedUpdatedAt = Date.now() + 1;
       state.externalTaskFeed = { items: [makeItem("BAOX-11")] };
       mounted.rerender(props);
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-11"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-11"]);
 
       push("BAOX-20");
       state.externalTaskSubscription = { status: "closed" };
       state.externalTaskFeed = { items: [makeItem("BAOX-21")] };
       mounted.rerender(props);
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-21"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-21"]);
       push("BAOX-OLD");
       mounted.rerender(props);
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-21"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-21"]);
 
       state.externalTaskSubscription = { status: "error", error: new Error("closed") };
       mounted.rerender(props);
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-21"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-21"]);
 
       // Host B 的 Query 与旧 Host A 推送同时存在时，只能展示 B，且保存的旧 A 观察者投递合法事件不得覆盖 B。
       const observers = state.externalTaskSubscriptionObservers as Array<{
@@ -3130,16 +3133,16 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       assert.equal(observers.length, 2);
       const observerB = observers[1]!;
       assert.equal(observerB.unsubscribed, false);
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-30"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-30"]);
 
       // 旧 Host A 的观察者在切换后继续投递合法事件，必须被彻底拦截，界面仍显示 Host B 的 Query。
       observerA.emit({ items: [makeItem("BAOX-12")] });
       mounted.rerender(props);
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-30"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-30"]);
 
       // 仅 Host B 自身新观察者的推送可以更新 Host B 列表。
       observerB.emit({ items: [makeItem("BAOX-31")] });
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-31"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-31"]);
 
       // 切回 Host A（B -> A）：不得复活 A 旧代次推送，且旧 B/旧 A 观察者的迟到事件均不得污染 A。
       state.selfHostId = "host-1";
@@ -3149,15 +3152,15 @@ test("MOB001-T02: 全导航 dismiss?.() 守卫与三类创建后置失败防重�
       assert.equal(observerB.unsubscribed, true);
       assert.equal(observers.length, 3);
       const observerA2 = observers[2]!;
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-4"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-4"]);
 
       observerB.emit({ items: [makeItem("BAOX-32")] });
       observerA.emit({ items: [makeItem("BAOX-13")] });
       mounted.rerender(props);
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-4"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-4"]);
 
       observerA2.emit({ items: [makeItem("BAOX-5")] });
-      assert.deepEqual(renderedIds(), ["task-flow-card-external:melos-hub:BAOX-5"]);
+      assert.deepEqual(renderedIds(), ["task-flow-card-external:issue-hub:BAOX-5"]);
     } finally {
       mounted.unmount();
       uiStoreMod.setSidebarViewMode("repos");

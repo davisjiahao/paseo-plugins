@@ -22,7 +22,6 @@ import {
   submitPlanningProposal,
 } from "../server/ai-session-planning";
 import {
-  CLAIM_BRIDGE_CALLER_PLUGIN,
   CLAIM_BRIDGE_PROTOCOL_VERSION,
   type ClaimBridgeHandle,
   type ClaimBridgeResponse,
@@ -236,10 +235,10 @@ afterEach(async () => {
 
 describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持", () => {
   it("1. Schema 与 claim-bridge 契约校验：保留合法 reworkRepos、拒绝危险分支名", async () => {
-    // 1.1 合法条目解析（对齐 melos-hub MultiRepoClaimReworkRepo）
+    // 1.1 合法条目解析（对齐外部工单平台 MultiRepoClaimReworkRepo）
     const validInput = StartAiSessionPlanningInputSchema.parse({
       requirementText: "返工修复 BAOX-1634 缺陷",
-      melosIssueIdentifier: "BAOX-1634",
+      externalIssueIdentifier: "BAOX-1634",
       seedContext: {
         domain: "车险",
         reworkRepos: [
@@ -311,13 +310,13 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
       JSON.stringify({
         version: CLAIM_BRIDGE_PROTOCOL_VERSION,
         requestId: okReqId,
-        callerPlugin: CLAIM_BRIDGE_CALLER_PLUGIN,
+        callerPlugin: "paseo-yuguang",
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + 60_000).toISOString(),
         input: {
           requirementText: "BAOX-1634 返工修复校验逻辑",
           slug: "baox-1634-rework",
-          melosIssueIdentifier: "BAOX-1634",
+          externalIssueIdentifier: "BAOX-1634",
           seedContext: {
             domain: "车险",
             reworkRepos: [
@@ -362,7 +361,7 @@ describe("paseo-multi-repo seedContext.reworkRepos 原生返工原分支支持",
       JSON.stringify({
         version: CLAIM_BRIDGE_PROTOCOL_VERSION,
         requestId: badReqId,
-        callerPlugin: CLAIM_BRIDGE_CALLER_PLUGIN,
+        callerPlugin: "paseo-yuguang",
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + 60_000).toISOString(),
         input: {

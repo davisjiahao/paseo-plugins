@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "description": "Zero-runtime thin contract and shared-util sync manifest. Managed by scripts/sync-shared-utils.mjs.",
+  "entries": [
+    {
+      "source": "contracts/labels.ts",
+      "targets": [
+        "paseo-yuguang/shared/labels.ts",
+        "paseo-multi-repo/shared/labels.ts"
+      ]
+    },
+    {
+      "source": "contracts/shared-utils/redact-secrets.ts",
+      "targets": [
+        "paseo-yuguang/shared/redact-secrets.ts",
+        "paseo-multi-repo/shared/redact-secrets.ts"
+      ]
+    },
+    {
+      "source": "contracts/shared-utils/resolve-parent-agent-id.ts",
+      "targets": [
+        "paseo-yuguang/shared/resolve-parent-agent-id.ts",
+        "paseo-multi-repo/shared/resolve-parent-agent-id.ts"
+      ]
+    },
+    {
+      "source": "contracts/shared-utils/safe-atomic-mailbox.ts",
+      "targets": [
+        "paseo-yuguang/server/safe-atomic-mailbox.ts",
+        "paseo-multi-repo/server/safe-atomic-mailbox.ts"
+      ]
+    },
+    {
+      "source": "contracts/source-adapter-v1.ts",
+      "targets": [
+        "paseo-multi-repo/shared/source-adapter-v1.ts"
+      ]
+    },
+    {
+      "source": "contracts/yuguang-readonly-summary-v1.ts",
+      "targets": [
+        "paseo-multi-repo/shared/yuguang-readonly-summary-v1.ts"
+      ]
+    },
+    {
+      "source": "contracts/external-task-feed-v1.ts",
+      "targets": [
+        "paseo-multi-repo/shared/external-task-feed-contract.ts"
+      ]
+    }
+  ]
+}

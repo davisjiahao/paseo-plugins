@@ -791,17 +791,17 @@ test("V5 真机#2: scanHostGlobalNavItems 合并平级 trailing 数字角标至�
   const obsTrailing = makeNode({ text: "4", aria: "需要处理 4 个，查看是谁" });
   obsRow.appendChild(obsPrimary);
   obsRow.appendChild(obsTrailing);
-  const workHubRow = makeNode();
-  const workHubBtn = makeNode({ text: "Work Hub", testId: "plugin-sidebar-melos-hub-work-hub" });
-  workHubRow.appendChild(workHubBtn);
+  const issueHubRow = makeNode();
+  const issueHubBtn = makeNode({ text: "Issue Hub", testId: "plugin-sidebar-issue-hub-home" });
+  issueHubRow.appendChild(issueHubBtn);
   const pccBtn = makeNode({ text: "Control Center", testId: "plugin-sidebar-paseo-control-center-pcc" });
   const archiveBtn = makeNode({ aria: "已归档会话", testId: "plugin-sidebar-agent-observatory-archives" });
   const scheduleBtn = makeNode({ aria: "定时运行", testId: "plugin-sidebar-agent-observatory-schedule-runs" });
   navA.appendChild(obsRow);
-  navA.appendChild(workHubRow);
+  navA.appendChild(issueHubRow);
 
   const itemsA = scanHostGlobalNavItems({
-    querySelectorAll: () => [obsPrimary, obsTrailing, workHubBtn, pccBtn, archiveBtn, scheduleBtn],
+    querySelectorAll: () => [obsPrimary, obsTrailing, issueHubBtn, pccBtn, archiveBtn, scheduleBtn],
     contains: (other) => navA.contains(other) || other === pccBtn || other === archiveBtn || other === scheduleBtn,
   });
   assert.deepEqual(
@@ -1389,7 +1389,7 @@ test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px �
     shellEl.appendChild(railEl);
     const handleEl = makeEl({ testId: "left-sidebar-resize-handle" });
     handleEl.previousElementSibling = shellEl;
-    // 左侧紧邻 40px 竖栏的 Work Hub 顶栏（left=40）
+    // 左侧紧邻 40px 竖栏的外部插件顶栏（left=40）
     const primaryHeader = makeEl({ testId: "composer-dock-header", width: 900, left: 40 });
     // 右侧分屏顶栏（left=620 -> 不应施加避让）
     const rightSplitHeader = makeEl({ testId: "composer-dock-header", width: 500, left: 620 });
@@ -1428,7 +1428,7 @@ test("macOS Electron 交通灯双向避让：rail-only 为 40px 竖栏补 53px �
         },
       },
       defaultView: {
-        location: { pathname: "/h/srv_1/plugin/melos-hub/surface/melos-board" },
+        location: { pathname: "/h/srv_1/plugin/issue-hub/surface/issue-board" },
         paseoDesktop: paseoDesktop
           ? {
               windowChromeMode: paseoDesktop.windowChromeMode,

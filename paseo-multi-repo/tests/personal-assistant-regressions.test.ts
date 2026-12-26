@@ -224,7 +224,10 @@ const tanstackStubUrl = writeTempStub(
     "    return { data: { bots: state.bots ?? [], sourcesDetected: { paseoBots: false, localStore: false } }, status: 'success' };",
     "  }",
     "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('externalTaskFeed')) {",
-    "    return { data: { source: 'melos-hub', generatedAt: null, truncated: false, items: [] }, dataUpdatedAt: 1, status: 'success' };",
+    "    return { data: { source: 'issue-hub', generatedAt: null, truncated: false, items: [] }, dataUpdatedAt: 1, status: 'success' };",
+    "  }",
+    "  if (Array.isArray(opts?.queryKey) && opts.queryKey.includes('assistant-summary')) {",
+    "    return { data: state.assistantSummary ?? { installState: 'not_installed', summary: null }, status: 'success' };",
     "  }",
     "  return { data: { workspaces: [] }, status: 'success' };",
     "}",
@@ -2520,7 +2523,7 @@ test("V2 已归档的日常会话和标注研发归属的候选不能混入助�
   const ws = makeRawWorkspace({hostId:"a",id:"ws"});
   const agents = [
     makeRawAgent({hostId:"a",workspaceId:"ws",id:"gone",metadata:{"paseo.taskTrack":"daily", archived:true}}),
-    makeRawAgent({hostId:"a",workspaceId:"ws",id:"issue",metadata:{"paseo.taskTrack":"daily", melosIssueId:"x"}}),
+    makeRawAgent({hostId:"a",workspaceId:"ws",id:"issue",metadata:{"paseo.taskTrack":"daily", externalIssueId:"x"}}),
     makeRawAgent({hostId:"a",workspaceId:"ws",id:"normal",metadata:{"paseo.dailyCategory":"quick_ask"}}),
   ];
   const state = resolvePersonalAssistantState({agents,workspaces:[ws],currentHostId:"a",persistedBindingByHost:{}});
@@ -2528,15 +2531,49 @@ test("V2 已归档的日常会话和标注研发归属的候选不能混入助�
   assert.equal(state.primarySession,null);
 });
 
-test("R2 仅保留一个明确标注 DChat 范围的收件箱入口", async t => {
+test("R2 仅保留一个明确标注统一助理待办的收件箱入口", async t => {
   const h = await mountR2(t);
+  (h.data as Record<string, unknown>).assistantSummary = {
+    installState: "ready",
+    hostId: "a",
+    summary: {
+      contractVersion: 1,
+      contractMinor: 1,
+      pluginId: "paseo-yuguang",
+      readOnlyMode: true,
+      availability: "ready",
+      trustworthyZero: false,
+      degradedReasons: [],
+      scope: null,
+      engineId: "yuguang-core",
+      updatedAt: "2026-12-26T00:00:00.000Z",
+      duty: { state: "listening", listening: true, lastReceiveAt: "2026-12-26T00:00:00.000Z" },
+      counts: { waitingDecision: 1, inProgress: 1, todoTotal: 2, discoveryCount: 0, doneCount: 0 },
+      waitingDecision: [],
+      inProgress: [],
+      discoveries: [],
+      sources: [],
+      replacesNativeTaskCounts: false,
+      replacesApprovalCounts: false,
+    },
+  };
+  h.view.rerender();
   const button = h.view.getNodes().find(n => n.props.testID === "sidebar-assistant-inbox");
-  assert.equal(button?.props.accessibilityLabel, "DChat 待办");
-  assert.equal(h.view.getNodes().filter(n => n.props.accessibilityLabel === "DChat 待办").length, 1);
+  assert.equal(button?.props.accessibilityLabel, "待办 2");
+  assert.equal(h.view.getNodes().filter(n => n.props.testID === "sidebar-assistant-inbox").length, 1);
+  const card = h.view.getNodes().find(n => n.props.testID === "sidebar-personal-assistant-card");
+  assert.ok(card?.props.onLayout);
+  (card.props.onLayout as (e: { nativeEvent: { layout: { width: number } } }) => void)({
+    nativeEvent: { layout: { width: 340 } },
+  });
+  h.view.rerender();
+  const wideButton = h.view.getNodes().find(n => n.props.testID === "sidebar-assistant-inbox");
+  assert.equal(wideButton?.props.accessibilityLabel, "待我处理 2");
+  assert.equal(h.view.getNodes().filter(n => n.props.testID === "sidebar-assistant-inbox").length, 1);
 });
 
 for (const [label, excludedMeta] of [
-  ["工单标记 melos.issueId", { "melos.issueId": "ISS-101" }],
+  ["工单标记 external.issueId", { "external.issueId": "ISS-101" }],
   ["研发轨道 paseo.taskTrack=rd", { "paseo.taskTrack": "rd" }],
 ] as const) {
   test(`P1-1 旧绑定所在工作区带${label}且有安全聊天区时：首次仅在安全区建主并可见，二次仅建分支主绑定不变`, async t => {
@@ -2582,16 +2619,16 @@ for (const [label, excludedMeta] of [
 }
 
 for (const [label, openResult] of [
-  ["open 返回带 melos.issueId 的已有工作区", { id: "work", directory: "/repos/rd-work" }],
+  ["open 返回带 external.issueId 的已有工作区", { id: "work", directory: "/repos/rd-work" }],
   ["open 返回带 paseo.taskTrack=rd 的工作区", { id: "opened-rd", directory: "/home/u/.paseo-chat", metadata: { "paseo.taskTrack": "rd" } }],
   ["open 返回 Bot 托管目录工作区", { id: "opened-bot", directory: "/isolated/paseo-bots/shared/Bots/bot-alpha", projectRootPath: "/isolated/paseo-bots/shared/Bots/bot-alpha" }],
   ["open 返回跨主机工作区", { id: "opened-b", hostId: "b", directory: "/home/u/.paseo-chat" }],
 ] as const) {
   test(`P1-1 无安全聊天区且 ${label} 时禁止盲创并明确提示`, async t => {
     const h = await mountR2(t);
-    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a", directory: "/repos/rd-work", projectRootPath: "/repos/rd-work" }), metadata: { "melos.issueId": "ISS-202" } };
-    const badChatWs = { ...makeRawWorkspace({ id: "chat-rd", hostId: "a", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" }), metadata: { "melosIssueIdentifier": "ISS-203" } };
-    h.data.rawWorkspaces = [workWs, badChatWs];
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a", directory: "/repos/rd-work", projectRootPath: "/repos/rd-work" }), metadata: { "external.issueId": "ISS-202" } };
+    const unsafeChatWs = { ...makeRawWorkspace({ id: "chat-rd", hostId: "a", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" }), metadata: { "externalIssueIdentifier": "ISS-203" } };
+    h.data.rawWorkspaces = [workWs, unsafeChatWs];
     h.data.rawAgents = [
       makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", metadata: { "paseo.assistantOwner": "personal-assistant", "paseo.assistantRole": "primary" } }),
     ];
@@ -2616,7 +2653,7 @@ test("P1-1 对照：无聊天区 open 返回安全区成功；普通绑定、无
   // 1) 无聊天区但 open 返回合法安全区：应成功建主并可见
   {
     const h = await mountR2(t);
-    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a" }), metadata: { "melos.issueId": "ISS-301" } };
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a" }), metadata: { "external.issueId": "ISS-301" } };
     const remoteChatWs = makeRawWorkspace({ id: "chat-b", hostId: "b", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" });
     h.data.rawWorkspaces = [workWs, remoteChatWs];
     h.data.rawAgents = [makeRawAgent({ id: "old", hostId: "a", workspaceId: "work", metadata: { "paseo.assistantRole": "primary" } })];
@@ -2651,7 +2688,7 @@ test("P1-1 对照：无聊天区 open 返回安全区成功；普通绑定、无
   // 3) 无绑定对照：存在安全聊天区时直接建主，二次建分支
   {
     const h = await mountR2(t);
-    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a" }), metadata: { "melos.issueId": "ISS-302" } };
+    const workWs = { ...makeRawWorkspace({ id: "work", hostId: "a" }), metadata: { "external.issueId": "ISS-302" } };
     const chatWs = makeRawWorkspace({ id: "chat-safe", hostId: "a", name: ".paseo-chat", directory: "/home/u/.paseo-chat", projectRootPath: "/home/u/.paseo-chat" });
     h.data.rawWorkspaces = [workWs, chatWs];
     h.data.rawAgents = [];
@@ -2696,7 +2733,7 @@ test("P1-1 对照：无聊天区 open 返回安全区成功；普通绑定、无
 
 for (const sdkVersion of ["0.18.1", "0.22.4"] as const) {
   for (const [label, excludedMeta] of [
-    ["melos.issueId", { "melos.issueId": "ISS-401" }],
+    ["external.issueId", { "external.issueId": "ISS-401" }],
     ["paseo.taskTrack=rd", { "paseo.taskTrack": "rd" }],
   ] as const) {
     test(`P1-1-LATE-WS [SDK ${sdkVersion}][${label}] 旧主会话先到且工作区缺失时禁落单并提示，回填不自动建，手动重试在安全聊天区建主并二次建分支`, async t => {

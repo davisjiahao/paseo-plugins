@@ -6,7 +6,7 @@
 > - [03 技术方案](03-tech-spec.md) `v1.1` (`12fd39f5`)
 > - [04 测试方案](04-test-plan.md) `v1.1` (`1ffe43a9`)
 >
-> 执行约束：全部工单归属 `paseo-multi-repo/` 单仓单写者，按 `T1 → T2 → T3` 串行派发给 `[fe]`（`worker-agy-neon`），每票控制在约 100K 上下文内完成；严禁触碰 `context-handoff/`、`dchat-bridge/`、`smartspace-sync/`、`.gitignore`；每行代码改动必须带中文注释（说明原因、业务背景与影响范围），循 TDD（RED → GREEN → REFACTOR）。
+> 执行约束：全部工单归属 `paseo-multi-repo/` 单仓单写者，按 `T1 → T2 → T3` 串行派发给 `[fe]`（`worker-agy-neon`），每票控制在约 100K 上下文内完成；严禁触碰 `context-handoff/`、消息桥接插件、协作同步插件、`.gitignore`；每行代码改动必须带中文注释（说明原因、业务背景与影响范围），循 TDD（RED → GREEN → REFACTOR）。
 
 ## 依赖拓扑
 

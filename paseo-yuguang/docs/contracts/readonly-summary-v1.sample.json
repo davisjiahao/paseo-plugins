@@ -1,0 +1,85 @@
+{
+  "contractVersion": 1,
+  "pluginId": "paseo-yuguang",
+  "readOnlyMode": true,
+  "availability": "ready",
+  "trustworthyZero": false,
+  "degradedReasons": [],
+  "scope": {
+    "hostId": "host-sample",
+    "userScope": "user-sample",
+    "assistantId": "assistant-primary-01",
+    "engineId": "hermes-acp",
+    "authGeneration": 2
+  },
+  "engineId": "hermes-acp",
+  "updatedAt": "2026-12-25T10:05:00.000Z",
+  "counts": {
+    "waitingDecision": 1,
+    "inProgress": 1,
+    "todoTotal": 2,
+    "discoveryCount": 1,
+    "doneCount": 0
+  },
+  "waitingDecision": [
+    {
+      "sourceId": "paseo-session-watch",
+      "matterId": "session:worker-01",
+      "actionKey": "permission",
+      "latestRoundKey": "perm-01",
+      "bucket": "waiting_decision",
+      "countsAsTodo": true,
+      "title": "核对发布前检查单",
+      "statusLabel": "待你确认",
+      "priority": "high",
+      "reopenCount": 0,
+      "updatedAt": "2026-12-25T10:04:00.000Z"
+    }
+  ],
+  "inProgress": [
+    {
+      "sourceId": "paseo-session-watch",
+      "matterId": "session:worker-02",
+      "actionKey": "delegated_work",
+      "latestRoundKey": "run-worker-02",
+      "bucket": "in_progress",
+      "countsAsTodo": true,
+      "title": "整理周报草稿",
+      "statusLabel": "执行中",
+      "priority": "normal",
+      "reopenCount": 0,
+      "updatedAt": "2026-12-25T10:04:30.000Z"
+    }
+  ],
+  "discoveries": [
+    {
+      "sourceId": "paseo-session-watch",
+      "matterId": "session:worker-03",
+      "actionKey": "finished_notice",
+      "latestRoundKey": "fin-2026-12-25T10:03:00.000Z",
+      "bucket": "discovery",
+      "countsAsTodo": false,
+      "title": "资料汇总已完成",
+      "statusLabel": "有新回复",
+      "priority": "low",
+      "reopenCount": 0,
+      "updatedAt": "2026-12-25T10:03:00.000Z"
+    }
+  ],
+  "sources": [
+    {
+      "sourceId": "paseo-session-watch",
+      "displayName": "Paseo 会话只读看护",
+      "kind": "builtin_host",
+      "contractVersion": 1,
+      "expectedContractVersion": 1,
+      "status": "ready",
+      "stale": false,
+      "itemCount": 3,
+      "observedAt": "2026-12-25T10:05:00.000Z",
+      "reason": null
+    }
+  ],
+  "replacesNativeTaskCounts": false,
+  "replacesApprovalCounts": false
+}

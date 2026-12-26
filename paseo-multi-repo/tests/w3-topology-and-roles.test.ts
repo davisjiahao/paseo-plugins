@@ -191,7 +191,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     }
   });
 
-  it("1. 旧版无 role/serviceMeta/melosIssueId 的 .multi-repo.json 解析与建区 100% 兼容", async () => {
+  it("1. 旧版无 role/serviceMeta/externalIssueId 的 .multi-repo.json 解析与建区 100% 兼容", async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "w3-compat-"));
     tempDirs.push(tmpRoot);
     const repoA = await createTempGitRepo(tmpRoot, "legacy-service", "main");
@@ -218,7 +218,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     const parsedLegacy = MultiRepoMetaSchema.parse(legacyRaw);
     assert.equal(parsedLegacy.repos[0]?.role, undefined);
     assert.equal(parsedLegacy.repos[0]?.serviceMeta, undefined);
-    assert.equal(parsedLegacy.melosIssueId, undefined);
+    assert.equal(parsedLegacy.externalIssueId, undefined);
     assert.equal(parsedLegacy.releaseOrder, undefined);
     assert.equal(parsedLegacy.mapSnapshotId, undefined);
     assert.equal(parsedLegacy.seedContext, undefined);
@@ -271,9 +271,9 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
       planningOrigin: "ai-session",
       planningPhase: "planning",
       originalRequirementText: "调整保单承保接口字段，同步回归核保服务",
-      melosIssueId: "issue-uuid-888",
-      melosIssueIdentifier: "INS-888",
-      melosProjectAlias: "insurance-core",
+      externalIssueId: "issue-uuid-888",
+      externalIssueIdentifier: "INS-888",
+      externalProjectAlias: "insurance-core",
       mapSnapshotId: "snap-20261221",
       releaseOrder: ["order-svc", "underwriting-svc"],
       seedContext: {
@@ -290,7 +290,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     assert.match(prompt, /getBlastRadius/);
     assert.match(prompt, /resolveSymbolOwner/);
     assert.match(prompt, /listServiceAnomalies/);
-    assert.match(prompt, /Cooper/);
+    assert.match(prompt, /外部需求文档/);
     assert.match(prompt, /非修改业务源码的操作/);
     assert.doesNotMatch(prompt, /严禁调用任何写操作工具/);
     assert.match(prompt, /INS-888/);
@@ -350,14 +350,14 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
       {
         requirementText: "新增保单折扣字段并对齐 IDL 契约",
         slug: "ins-901-discount",
-        melosIssueId: "uuid-901",
-        melosIssueIdentifier: "INS-901",
-        melosProjectAlias: "insurance-core",
+        externalIssueId: "uuid-901",
+        externalIssueIdentifier: "INS-901",
+        externalProjectAlias: "insurance-core",
         seedContext: { domain: "寿险", projectResources: ["policy-svc", "contract-idl"] },
       },
       { index, registry },
     );
-    assert.equal(started.meta.melosIssueIdentifier, "INS-901");
+    assert.equal(started.meta.externalIssueIdentifier, "INS-901");
     assert.equal(started.meta.seedContext?.domain, "寿险");
 
     const openHandler = createAgentOpenBeforeHandler(index, undefined, {
@@ -412,7 +412,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
             reason: "写主权服务，需修改折扣计算逻辑",
             serviceMeta: {
               serviceCode: "ins-policy-svc",
-              odinNs: "ins.policy.prod",
+              serviceNamespace: "ins.policy.prod",
               owner: "alice",
               domain: "寿险",
               ownedResources: ["table:t_policy_discount"],
@@ -430,7 +430,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
             reason: "仅参考上游协议契约",
             serviceMeta: {
               serviceCode: "ins-contract-idl",
-              odinNs: "ins.idl.prod",
+              serviceNamespace: "ins.idl.prod",
             },
           },
         ],
@@ -449,7 +449,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     );
     const persisted = MultiRepoMetaSchema.parse(mirrorJson);
     assert.equal(persisted.planningPhase, "proposal_ready");
-    assert.equal(persisted.melosIssueIdentifier, "INS-901");
+    assert.equal(persisted.externalIssueIdentifier, "INS-901");
     assert.equal(persisted.mapSnapshotId, "map-snap-901");
     assert.deepEqual(persisted.releaseOrder, ["policy-svc"]);
     assert.equal(persisted.pendingPlan?.mapSnapshotId, "map-snap-901");
@@ -491,7 +491,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
       {
         requirementText: "理赔服务新增字段，参考 shared-idl 契约定义",
         slug: "ins-902-claim",
-        melosIssueIdentifier: "INS-902",
+        externalIssueIdentifier: "INS-902",
       },
       { index, registry },
     );
@@ -531,7 +531,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
             baseBranch: "main",
             branch: "feat/ins-902",
             role: "write",
-            serviceMeta: { serviceCode: "ins-claim", odinNs: "ins.claim.prod", ownedResources: ["t_claim"] },
+            serviceMeta: { serviceCode: "ins-claim", serviceNamespace: "ins.claim.prod", ownedResources: ["t_claim"] },
           },
           {
             alias: "shared-idl",
@@ -665,8 +665,8 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
       requirementText: "跨服务升级保单接口",
       requirementSummary: "修改主写仓并回归下游",
       externalRefs: [],
-      melosIssueIdentifier: "INS-999",
-      melosProjectAlias: "crm-cn",
+      externalIssueIdentifier: "INS-999",
+      externalProjectAlias: "crm-cn",
       mapSnapshotId: "snap-999",
       releaseOrder: ["core-svc", "downstream-svc"],
       repos: [
@@ -680,7 +680,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
           role: "write",
           serviceMeta: {
             serviceCode: "svc-core",
-            odinNs: "ins.core.prod",
+            serviceNamespace: "ins.core.prod",
             ownedResources: ["mysql:t_order", "redis:order_cache"],
             upstream: ["idl-repo"],
             downstream: ["downstream-svc"],
@@ -714,7 +714,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     const md = buildManagedAgentsMd(richCtx);
     assert.equal(isUnmodifiedManagedAgentsMd(md), true);
     assert.match(md, /^<!-- paseo-multi-repo-managed:v2 sha256=[0-9a-f]{64} -->/);
-    assert.match(md, /关联 Melos 工单：`INS-999`（项目：crm-cn）/);
+    assert.match(md, /关联外部工单：`INS-999`（项目：crm-cn）/);
     assert.match(md, /服务地图快照 ID：`snap-999`/);
     assert.match(md, /建议发布顺序：`core-svc` → `downstream-svc`/);
     assert.match(md, /svc-core \/ ins\.core\.prod/);
@@ -750,7 +750,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     const minimalMd = buildManagedAgentsMd(minimalCtx);
     assert.equal(isUnmodifiedManagedAgentsMd(minimalMd), true);
     assert.doesNotMatch(minimalMd, /服务拓扑与协作边界/);
-    assert.doesNotMatch(minimalMd, /关联 Melos 工单/);
+    assert.doesNotMatch(minimalMd, /关联外部工单/);
     assert.doesNotMatch(minimalMd, /只读契约参考仓/);
     assert.doesNotMatch(minimalMd, /\bundefined\b|\bnull\b/);
   });
@@ -913,9 +913,9 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
         title: "Partial W3",
         slug: "partial-w3",
         partialTolerance: true,
-        melosIssueId: "uuid-pt-1",
-        melosIssueIdentifier: "INS-910",
-        melosProjectAlias: "insurance-pt",
+        externalIssueId: "uuid-pt-1",
+        externalIssueIdentifier: "INS-910",
+        externalProjectAlias: "insurance-pt",
         releaseOrder: ["pt-write"],
         mapSnapshotId: "snap-pt-910",
         seedContext: { domain: "车险", projectResources: ["pt-write", "pt-ref-ok"] },
@@ -927,7 +927,7 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
             baseBranch: "main",
             branch: "feat/pt-910",
             role: "write",
-            serviceMeta: { serviceCode: "svc-pt-w", odinNs: "ins.pt.w", ownedResources: ["t_pt"] },
+            serviceMeta: { serviceCode: "svc-pt-w", serviceNamespace: "ins.pt.w", ownedResources: ["t_pt"] },
           },
           {
             projectId: "proj-r1",
@@ -955,9 +955,9 @@ describe("W3: 服务地图引导、分级角色挂载、拓扑 AGENTS.md 与向�
     const mirrorMeta = MultiRepoMetaSchema.parse(
       JSON.parse(await fs.readFile(path.join(created.meta.rootDir, MULTI_REPO_META_FILENAME), "utf8")),
     );
-    assert.equal(mirrorMeta.melosIssueId, "uuid-pt-1");
-    assert.equal(mirrorMeta.melosIssueIdentifier, "INS-910");
-    assert.equal(mirrorMeta.melosProjectAlias, "insurance-pt");
+    assert.equal(mirrorMeta.externalIssueId, "uuid-pt-1");
+    assert.equal(mirrorMeta.externalIssueIdentifier, "INS-910");
+    assert.equal(mirrorMeta.externalProjectAlias, "insurance-pt");
     assert.deepEqual(mirrorMeta.releaseOrder, ["pt-write"]);
     assert.equal(mirrorMeta.mapSnapshotId, "snap-pt-910");
     assert.equal(mirrorMeta.seedContext?.domain, "车险");

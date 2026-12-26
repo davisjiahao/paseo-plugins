@@ -15,6 +15,8 @@ import {
 import { z } from "zod";
 import {
   type AiWorkspaceSettings, // 改动原因：引入 AiWorkspaceSettings 类型；业务背景：MRA-001 T2 读取 readonlyMcpServers 白名单供 ai-planner 过滤外部 MCP；影响范围：server/agent-bridge.ts
+  type AssistantProjectEvent,
+  type AssistantProjectState,
   DEFAULT_MULTI_REPO_SETTINGS, // 改动原因：缺省配置回退值用于取 workspaceBaseDir；业务背景：T2/T3 调用 attachRepo/detachRepo 归属校验；影响范围：server/agent-bridge.ts
   isSafeBranchName, // 改动原因：校验自动生成特性分支名合法性；业务背景：CONTRACT-MRS001-T2 分支对齐与避冲突后缀；影响范围：server/agent-bridge.ts
   isSafePathSegment, // 改动原因：校验自动推导子仓别名路径安全；业务背景：CONTRACT-MRS001-T2 自动别名生成；影响范围：server/agent-bridge.ts
@@ -26,6 +28,7 @@ import {
   type PreDetachCheckOutput, // 改动原因：引入移除预检结构化详情类型透出至 T3 拒绝响应；业务背景：CONTRACT-MRS001-T3；影响范围：server/agent-bridge.ts
   ReleaseOrderSchema,
   type RepoBinding,
+  type RepoExecutorState,
   RepoRoleSchema,
   RepoServiceMetaSchema,
   resolveWorkspacePlanningPhase, // 迁移规划/Lead 交接会话指针时同步发射最新阶段事件
@@ -36,9 +39,24 @@ import {
   type AiSessionPlanningDeps,
   type AiSessionPlanningPaseoApi,
   type AiSessionPlanningRegistry,
+  archiveAgentWithConfirmation,
+  buildFlatAssistantRouteMetadata,
   defaultAiSessionPlanningRegistry,
+  deliverAndPersistAssistantEvent,
+  isLeadInitialSendUnknownError,
+  sendInitialWithQueueBehavior,
   submitPlanningProposal,
 } from "./ai-session-planning";
+import {
+  appendEventToOutbox,
+  computeDerivedProjectStage,
+  computeDevAuthorizationScopeDigest,
+  defaultAssistantEventHub,
+  evaluateAcceptanceReadiness,
+  isV2ManagedAssistantWorkspace,
+  resolveAssistantLedMode,
+  syncProjectStateWithRepos,
+} from "./assistant-events";
 import { isPathInside, mapWithConcurrency, runGit } from "./git-exec"; // 改动原因：复用 mapWithConcurrency（并发 <=4）与 runGit 探测默认分支/common-dir；业务背景：CONTRACT-MRS001-T1/T2；影响范围：server/agent-bridge.ts
 import { getRepoChanges, getWorkspaceSummary } from "./git-engine";
 import { MultiRepoIndex, defaultMultiRepoIndex } from "./multi-repo-index";
@@ -50,7 +68,9 @@ import {
   preDetachCheck, // 改动原因：T3 卸载被拒时返回结构化 PreDetachCheckOutput details；业务背景：CONTRACT-MRS001-T3；影响范围：server/agent-bridge.ts
   type ProvisionerPaseoApi,
   type ProvisionerProjectListEntry, // 改动原因：引入已注册项目清单项类型；业务背景：CONTRACT-MRS001-T1/T2；影响范围：server/agent-bridge.ts
+  readWorkspaceMultiRepoMeta,
 } from "./provisioner";
+import { hasVerifiableRepoStandards, loadRepoStandardsForMember } from "./repo-standards";
 import { sanitizeSecrets } from "./secret-sanitizer"; // 改动原因：引入统一脱敏器（CR-P1-07）；业务背景：对 MCP 只读探针错误原因脱敏避免头/环境变量凭据外泄；影响范围：server/agent-bridge.ts
 import { persistWorkspaceMetaWithRollback, withWorkspaceLock } from "./workspace-meta-persistence"; // 交接后继迁移 planningSession/devLeadSession 指针时复用工作区互斥锁与原子双写
 
@@ -81,11 +101,15 @@ function createSessionLinkMigrationState(): SessionLinkMigrationState {
   return { inFlight: new Map(), completed: new Set() };
 }
 
+/** 进程内 project_led 旧派工工具的按 (workspaceId, repoId) 单飞占位集合，防并发创建多名执行者（R04）。 */
+const inFlightProjectLedSpawns = new Set<string>();
+
 export interface AgentBridgeOptions { // 导出桥接可选项供服务端入口与测试注入
   notifications?: PluginNotifications; // 宿主通知发送接口（缺省时降级仅返回 notice）
   readLatestSettings?: () => Promise<MultiRepoSettings>; // 读取最新 Host 配置（缺省回退 DEFAULT_MULTI_REPO_SETTINGS）
   planningRegistry?: AiSessionPlanningRegistry; // MRA-002 会话规划内存注册表
   planningDeps?: AiSessionPlanningDeps; // MRA-002 会话规划可选测试 DI 依赖
+  projectsMemoryRootDir?: string; // 可选隔离测试覆盖项目记忆根目录
   /** @internal 仅限 createAgentOpenBeforeHandler 与 createMultiRepoTools 共享会话迁移幂等去重状态。 */
   migrationState?: SessionLinkMigrationState;
 } // 结束 AgentBridgeOptions 定义
@@ -248,10 +272,25 @@ async function migrateHandoffSessionLink(
       return;
     }
 
+    const nextProjectState =
+      target === "devLead" &&
+      nextDevLeadSession !== latestMeta.devLeadSession &&
+      latestMeta.projectState?.owner.mode === "project_led" &&
+      latestMeta.projectState.owner.ownerAgentId === fromAgentId
+        ? {
+            ...latestMeta.projectState,
+            owner: {
+              ...latestMeta.projectState.owner,
+              ownerAgentId: newAgentId,
+            },
+          }
+        : latestMeta.projectState;
+
     const nextMeta: MultiRepoMeta = {
       ...latestMeta,
       ...(nextPlanningSession ? { planningSession: nextPlanningSession } : {}),
       ...(nextDevLeadSession ? { devLeadSession: nextDevLeadSession } : {}),
+      ...(nextProjectState ? { projectState: nextProjectState } : {}),
     };
     await persistWorkspaceMetaWithRollback(handle, latestMeta, nextMeta, "migrateHandoffSessionLink");
     ctx.index.set(workspaceId, nextMeta);
@@ -313,14 +352,40 @@ function isCwdMatchingRepo(normCwd: string, normRepoPath: string): boolean {
 }
 
 /**
- * S8: 读取工作区 `metadata.multiRepo`（供 Tool 执行期使用）。
+ * S8/S6: 读取工作区 `metadata.multiRepo`（供 Tool 执行期使用；传 `fresh: true` 时强制优先经宿主 `handle.refresh()` 复读权威状态，防止索引滞后放过已吊销授权）。
  */
 async function readMultiRepoMetaForWorkspace(
   paseo: Pick<PaseoApi, "workspaces">,
   workspaceId: string | null,
   index: MultiRepoIndex = defaultMultiRepoIndex,
+  opts?: { readonly fresh?: boolean },
 ): Promise<MultiRepoMeta | null> {
   if (!workspaceId) return null;
+
+  if (opts?.fresh) {
+    const handle = paseo.workspaces.ref(workspaceId);
+    if (handle?.refresh) {
+      const refreshed = await handle.refresh().catch(() => null);
+      const refreshedRaw = refreshed?.metadata?.multiRepo;
+      if (refreshedRaw !== undefined) {
+        const parsed = MultiRepoMetaSchema.safeParse(refreshedRaw);
+        if (parsed.success) {
+          index.set(workspaceId, parsed.data);
+          return parsed.data;
+        }
+      }
+    }
+    const directRaw = handle?.metadata?.multiRepo;
+    if (directRaw !== undefined) {
+      const parsed = MultiRepoMetaSchema.safeParse(directRaw);
+      if (parsed.success) {
+        index.set(workspaceId, parsed.data);
+        return parsed.data;
+      }
+    }
+    return index.get(workspaceId) ?? null;
+  }
+
   const cached = index.get(workspaceId);
   if (cached) return cached;
 
@@ -418,6 +483,7 @@ function getStringField(obj: Readonly<Record<string, unknown>> | undefined, key:
 }
 
 interface RoleMarkers {
+  isReferenceReadonlyMarked: boolean;
   isWorkerMarked: boolean;
   hasNonLeadRoleMarker: boolean;
   // 改动原因：保留分源仓位标记字段；业务背景：供 resolveTargetRepoForWorker 按 CONTRACT-MSG001-06 与前端 CONTRACT-MSG001-01 完全同序选仓；影响范围：extractRoleMarkers 与 resolveTargetRepoForWorker
@@ -452,8 +518,14 @@ function extractRoleMarkers(request: PluginSessionOpenRequest): RoleMarkers {
     metaRepoAlias || labelRepoAlias || legacyLabelRepoAlias || metaRepoId || labelRepoId,
   );
 
-  // 改动原因：补强防提权判定，未显式声明 lead 但携带子仓提示即锁定为 service-worker；业务背景：防止 CLI/手工建会话漏传 role 在聚合根提权为 Lead；影响范围：agent.open.before 角色判定与工具边界
+  // 改动原因：补强防提权判定，未显式声明 lead 但携带子仓提示或 reference-readonly 标记即锁定为非 Lead；业务背景：防止 CLI/手工建会话或只读参考仓提权为 Lead；影响范围：agent.open.before 角色判定与工具边界
+  const isReferenceReadonlyMarked =
+    metaRole === "reference-readonly" ||
+    labelRole === "reference-readonly" ||
+    envRole === "reference-readonly" ||
+    request.metadata?.multiRepoReadonly === true;
   const isWorkerMarked =
+    isReferenceReadonlyMarked ||
     metaRole === "service-worker" ||
     labelRole === "service-worker" ||
     (!isExplicitLead && hasRepoHint);
@@ -469,6 +541,7 @@ function extractRoleMarkers(request: PluginSessionOpenRequest): RoleMarkers {
   const worktreePathHint = getStringField(request.metadata, "multiRepoWorktreePath");
 
   return {
+    isReferenceReadonlyMarked,
     isWorkerMarked,
     hasNonLeadRoleMarker,
     metaRepoAlias,
@@ -541,7 +614,28 @@ function buildLeadInstruction(meta: MultiRepoMeta): string {
   ].join("\n");
 }
 
+function buildReferenceReadonlyInstruction(meta: MultiRepoMeta, target: RepoBinding): string {
+  const memberStandards = meta.projectState?.members.find((m) => m.repoId === target.id)?.standards;
+  const standardsBlock = memberStandards
+    ? [
+        `受控逐仓规范索引（trustBoundary=${memberStandards.trustBoundary}, grantsPermissions=false，仅作规范数据不赋权；digest=${memberStandards.digest}）：`,
+        ...(memberStandards.entries.length > 0
+          ? memberStandards.entries.map((doc) => `- ${doc.relativePath} (sha256=${doc.sha256.slice(0, 12)})`)
+          : ["- （未发现仓内规范文件）"]),
+      ]
+    : [];
+
+  return [
+    `[Multi-Repo Reference Readonly: ${target.alias}] 当前子仓 "${target.alias}" 为只读参考仓（path=${target.worktreePath}, branch=${target.branch}）。`,
+    "严格只读约束：严禁修改、新建、删除任何目录或文件，严禁执行写入/提交/变分支命令，严禁二次派发子 Agent。",
+    ...standardsBlock,
+  ].join("\n");
+}
+
 function buildWorkerInstruction(meta: MultiRepoMeta, target: RepoBinding): string {
+  if (target.role === "reference") {
+    return buildReferenceReadonlyInstruction(meta, target);
+  }
   const siblings = meta.repos.filter((repo) => repo.id !== target.id);
   const siblingLines =
     siblings.length > 0
@@ -550,10 +644,24 @@ function buildWorkerInstruction(meta: MultiRepoMeta, target: RepoBinding): strin
         )
       : ["- （当前无其他兄弟仓库）"];
 
+  const memberStandards = meta.projectState?.members.find((m) => m.repoId === target.id)?.standards;
+  const standardsBlock = memberStandards
+    ? [
+        `受控逐仓规范索引（trustBoundary=${memberStandards.trustBoundary}, grantsPermissions=false，仅作规范数据不赋权；digest=${memberStandards.digest}）：`,
+        ...(memberStandards.entries.length > 0
+          ? memberStandards.entries.map((doc) => `- ${doc.relativePath} (sha256=${doc.sha256.slice(0, 12)})`)
+          : ["- （未发现仓内规范文件，请核对项目 README 与测试入口）"]),
+        ...(memberStandards.thresholdsSummary.length > 0
+          ? ["适用门槛摘要：", ...memberStandards.thresholdsSummary.slice(0, 8).map((t) => `- ${t}`)]
+          : []),
+      ]
+    : [];
+
   return [
     `[Multi-Repo Worker: ${target.alias}] 当前会话角色为多仓工作区子仓 "${target.alias}" 的 Service Worker。`,
     `允许写入范围严格限定在目标子仓绝对路径: ${target.worktreePath}（branch=${target.branch}, baseBranch=${target.baseBranch}；即使进程 cwd 位于聚合父目录，一切文件编辑与构建测试命令也必须显式定位到 ${target.worktreePath}）。`,
     `开发前必读规则：即使进程 cwd 位于聚合父目录，在分析或修改代码前也必须先检查并读取 \`${target.worktreePath}/AGENTS.md\`、\`${target.worktreePath}/CLAUDE.md\`（两者并存时全部读取）及待操作子目录的局部规则文件，全程严格遵循该仓规范，不得以父目录或其他兄弟仓规则替代。`, // 改动原因：方案 C 补强 Worker 目标子仓必读规则绝对路径提示；业务背景：聚合根 cwd 覆写场景下需显式指向目标子仓 AGENTS.md/CLAUDE.md 并严禁跨仓规则混用；影响范围：buildWorkerInstruction 纯同步输出
+    ...standardsBlock,
     "兄弟仓清单（兄弟仓仅作接口/契约只读参照，严禁修改其文件，严禁二次派发子 Agent）：",
     ...siblingLines,
   ].join("\n");
@@ -796,18 +904,91 @@ async function resolveDefaultAttachBranch( // 改动原因：为 T2 省略 branc
  */
 async function evaluatePositiveLeadAuthority( // 统一正向 Lead 归属判定（open hook 与 tool dispatch 共享唯一事实源）
   subject: { // 统一输入视图
-    readonly agentId?: string | null; // 可选调用方 Agent ID（用于识别已解锁的原规划会话及其 handoff 后继）
+    readonly agentId?: string | null; // 可选调用方 Agent ID（用于识别已解锁的原规划会话、唯一独立项目主控及其 handoff 后继）
+    readonly parentAgentId?: string | null; // 可选父 Agent ID（用于拒绝子 Agent 冒充唯一主控）
     readonly cwd?: string | null; // 调用方当前工作目录（必填正向归属依据）
     readonly metadata?: Readonly<Record<string, unknown>> | null; // 会话元数据
     readonly labels?: Readonly<Record<string, unknown>> | null; // 可选标签（open hook 提供；tool dispatch 仅作否定检查，绝不用于绕过 cwd）
     readonly env?: Readonly<Record<string, string>> | null; // 可选环境变量（open hook 提供）
   }, // 结束输入视图
   meta: MultiRepoMeta, // 当前工作区权威元数据
+  workspaceId?: string | null, // 可选工作区 ID（用于实时重算 project_led 授权范围摘要）
 ): Promise<{ readonly allowed: boolean; readonly reason?: string }> { // 返回是否允许作为 Lead 及拒绝原因
   const rawCwd = typeof subject.cwd === "string" ? subject.cwd.trim() : ""; // 读取并修剪工作目录
   if (!rawCwd) { // 缺少 cwd 归属上下文一律 fail-closed 拒绝
     return { allowed: false, reason: "[LEAD_ONLY_TOOL] 缺少当前会话工作目录归属上下文，拒绝执行服务拓扑操作。" }; // 拒绝缺上下文调用
   } // 结束空 cwd 检查
+
+  const ledMode = resolveAssistantLedMode(meta);
+  // V2：默认 assistant_led 模式下 Hermes 为唯一项目主控，严禁给研发工作区内任何会话授予第二 Lead 角色与工具
+  if (ledMode === "assistant_led") {
+    return {
+      allowed: false,
+      reason: "[ASSISTANT_LED_NO_SECOND_LEAD] 当前工作区由 Hermes 个人助理作为唯一项目主控，不向工作区内会话授予第二 Lead 权限。",
+    };
+  }
+
+  // S6：project_led 模式下严格要求已 ready + 仅允许已激活唯一独立项目主控（含非子 Agent 的 handoff 后继）且最新开发授权范围有效
+  if (ledMode === "project_led") {
+    if (resolveWorkspacePlanningPhase(meta) !== "ready") {
+      return {
+        allowed: false,
+        reason: "[DEV_AUTHORIZATION_REQUIRED] [PROJECT_LED_UNIQUE_LEAD_REQUIRED] project_led 模式工作区尚未就绪并完成开发授权，禁止普通会话获取主控权限。",
+      };
+    }
+    const uniqueLeadId =
+      meta.devLeadSession?.status === "active" && meta.devLeadSession.agentId?.trim()
+        ? meta.devLeadSession.agentId.trim()
+        : null;
+    const ownerAgentId = meta.projectState?.owner.ownerAgentId?.trim() || null;
+    const callerId = typeof subject.agentId === "string" && subject.agentId.trim() ? subject.agentId.trim() : null;
+    const fromAgentId = getStringField(subject.labels ?? undefined, HANDOFF_FROM_AGENT_LABEL);
+    const isSubagent = Boolean(
+      subject.parentAgentId || getStringField(subject.labels ?? undefined, "paseo.parent-agent-id"),
+    );
+
+    const effectiveWorkspaceId =
+      (typeof workspaceId === "string" && workspaceId.trim() ? workspaceId.trim() : null) ??
+      getStringField(subject.metadata ?? undefined, "multiRepoWorkspaceId");
+    const devAuth = meta.projectState?.owner.devAuthorization;
+    const currentScopeDigest = effectiveWorkspaceId
+      ? computeDevAuthorizationScopeDigest(effectiveWorkspaceId, meta)
+      : null;
+    const isAuthValid =
+      devAuth?.status === "authorized" &&
+      Boolean(devAuth.verifiedScopeDigest) &&
+      (currentScopeDigest === null || devAuth.verifiedScopeDigest === currentScopeDigest);
+
+    const matchesUniqueLead =
+      Boolean(uniqueLeadId) &&
+      Boolean(callerId) &&
+      !isSubagent &&
+      (callerId === uniqueLeadId || (Boolean(fromAgentId) && fromAgentId === uniqueLeadId)) &&
+      (!ownerAgentId ||
+        ownerAgentId === uniqueLeadId ||
+        callerId === ownerAgentId ||
+        (Boolean(fromAgentId) && fromAgentId === ownerAgentId));
+
+    if (!matchesUniqueLead) {
+      if (!isAuthValid && !uniqueLeadId) {
+        return {
+          allowed: false,
+          reason: "[DEV_AUTHORIZATION_REQUIRED] [PROJECT_LED_UNIQUE_LEAD_REQUIRED] project_led 模式尚未完成开发授权并启动唯一独立项目主控，禁止普通根会话冒充 Lead。",
+        };
+      }
+      return {
+        allowed: false,
+        reason: "[PROJECT_LED_UNIQUE_LEAD_REQUIRED] project_led 模式仅允许已激活的唯一独立项目主控执行此操作，禁止普通根会话冒充 Lead。",
+      };
+    }
+
+    if (!isAuthValid) {
+      return {
+        allowed: false,
+        reason: "[DEV_AUTHORIZATION_REQUIRED] 当前工作区开发授权已失效或仓库范围已变化，请先经个人助理重新完成开发授权后再执行派工或拓扑操作。",
+      };
+    }
+  }
 
   const isUnlockedSession = Boolean(
     subject.agentId && isUnlockedPlanningSessionAgent(subject.agentId, subject.labels ?? undefined, meta),
@@ -862,9 +1043,10 @@ async function evaluatePositiveLeadAuthority( // 统一正向 Lead 归属判定�
   return { allowed: true }; // 全部正向归属与角色检查通过
 } // 结束 evaluatePositiveLeadAuthority
 
-async function assertLeadCallerForLifecycleTool( // 改动原因：复用统一正向 Lead 归属判定，彻底收紧 dispatch 权限边界与 open hook 对齐（P1-03）；业务背景：DEC-MRS001-02 防提权双保险；影响范围：multi_repo_list_projects / attach_service / detach_service
+async function assertLeadCallerForLifecycleTool( // 改动原因：复用统一正向 Lead 归属判定，彻底收紧 dispatch 权限边界与 open hook 对齐（P1-03 / S6）；业务背景：DEC-MRS001-02 防提权双保险；影响范围：multi_repo_spawn_service_agent / open_terminal / list_projects / attach_service / detach_service
   agent: PluginHookAgent, // 调用方 Agent 元数据（正式契约含 cwd 与 metadata，不含保证存在的 labels）
   meta: MultiRepoMeta, // 当前工作区权威元数据
+  workspaceId?: string | null, // 工作区 ID（用于核验最新开发授权范围摘要）
 ): Promise<string | null> { // 允许调用返回 null，拒绝返回中文错误说明
   const maybeRuntimeLabels = // 仅检测运行时可能附带的 labels 中的否定标记，绝不依赖其放行
     "labels" in agent && (agent as { labels?: unknown }).labels && typeof (agent as { labels?: unknown }).labels === "object"
@@ -872,12 +1054,14 @@ async function assertLeadCallerForLifecycleTool( // 改动原因：复用统一�
       : undefined; // 无 labels 时为 undefined
   const decision = await evaluatePositiveLeadAuthority( // 复用与 agent.open.before 完全一致的正向 Lead 判定
     {
-      agentId: agent.id, // 识别已解锁的原规划会话及其 handoff 后继
+      agentId: agent.id, // 识别已解锁的原规划会话、唯一独立项目主控及其 handoff 后继
+      parentAgentId: agent.parentAgentId, // 拒绝子 Agent 冒充唯一主控
       cwd: agent.cwd, // 正向核验 cwd === meta.rootDir
       metadata: agent.metadata, // 核验正式契约 metadata
       labels: maybeRuntimeLabels, // 仅用于拒绝非 Lead/Worker 标签
     },
     meta,
+    workspaceId ?? agent.workspaceId,
   ); // 结束统一判定
   return decision.allowed ? null : (decision.reason ?? "[LEAD_ONLY_TOOL] 仅当前多仓聚合根 Lead 可执行此操作。"); // 透传明确中文拒绝说明
 } // 结束 assertLeadCallerForLifecycleTool
@@ -1102,7 +1286,7 @@ function createMultiRepoTools(
     }),
     async execute(input, { agent, paseo }: AgentToolContext) {
       const workspaceId = requireMultiRepoWorkspace(agent);
-      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index);
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index, { fresh: true });
       if (!meta) {
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` };
       }
@@ -1113,11 +1297,26 @@ function createMultiRepoTools(
           structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
         };
       }
+      const roleError = await assertLeadCallerForLifecycleTool(agent, meta, workspaceId);
+      if (roleError) {
+        return {
+          isError: true,
+          text: roleError,
+          structuredContent: { ok: false, code: extractErrorCode(roleError), message: roleError },
+        };
+      }
       const target = meta.repos.find((r) => r.alias === input.repoAlias);
       if (!target) {
         return {
           isError: true,
           text: `未找到别名为 "${input.repoAlias}" 的子仓库（可用别名：${meta.repos.map((r) => r.alias).join(", ")}）`,
+        };
+      }
+      if (target.role === "reference") {
+        return {
+          isError: true,
+          text: `[REFERENCE_REPO_READONLY] 子仓 "${target.alias}" 为只读参考仓，禁止创建可写 Service Worker。`,
+          structuredContent: { ok: false, code: "REFERENCE_REPO_READONLY", repoAlias: target.alias },
         };
       }
 
@@ -1133,51 +1332,465 @@ function createMultiRepoTools(
         ? input.title
         : `[${target.alias}] ${input.title}`;
 
-      // S1: 显式写入持久化 metadata 与 labels，防止 Paseo 0.18.1 覆写 cwd 回聚合父目录时发生 Worker 越权提权为 Lead
-      const createOptions = {
-        config: {
-          provider: providerRes.providerModel,
-          ...(input.modeId ? { modeId: input.modeId } : {}),
-          ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
-        },
-        cwd: target.worktreePath,
-        parent: agent.id,
-        workspaceId,
-        title: prefixedTitle,
-        prompt: input.prompt,
-        metadata: {
-          multiRepoRole: "service-worker",
-          multiRepoRepoId: target.id,
-          multiRepoRepoAlias: target.alias,
-          multiRepoWorktreePath: target.worktreePath,
-        },
-        labels: {
-          "paseo.multi-repo.role": "service-worker",
-          "paseo.multi-repo.repo-id": target.id,
-          "paseo.multi-repo.repo-alias": target.alias,
-        },
-      } as PaseoAgentCreateOptions & { workspaceId: string };
+      // 普通非助理多仓工作区保持原有旧链不变
+      if (!isV2ManagedAssistantWorkspace(meta)) {
+        // S1: 显式写入持久化 metadata 与 labels，防止 Paseo 0.18.1 覆写 cwd 回聚合父目录时发生 Worker 越权提权为 Lead
+        const createOptions = {
+          config: {
+            provider: providerRes.providerModel,
+            ...(input.modeId ? { modeId: input.modeId } : {}),
+            ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+          },
+          cwd: target.worktreePath,
+          parent: agent.id,
+          workspaceId,
+          title: prefixedTitle,
+          prompt: input.prompt,
+          metadata: {
+            multiRepoRole: "service-worker",
+            multiRepoRepoId: target.id,
+            multiRepoRepoAlias: target.alias,
+            multiRepoWorktreePath: target.worktreePath,
+          },
+          labels: {
+            "paseo.multi-repo.role": "service-worker",
+            "paseo.multi-repo.repo-id": target.id,
+            "paseo.multi-repo.repo-alias": target.alias,
+          },
+        } as PaseoAgentCreateOptions & { workspaceId: string };
 
-      const created = await paseo.agents.create(createOptions);
-      // S1: Paseo 0.18.1 绑定 workspaceId 创建 Agent 时可能将实际进程 cwd 覆写为聚合根目录，
-      // 返回值必须诚实反映宿主实际 cwd（回退 meta.rootDir），并单独透出目标子仓 targetWorktreePath。
-      const actualCwd =
-        typeof created.cwd === "string" && created.cwd.trim().length > 0
-          ? created.cwd
-          : meta.rootDir;
-      const result = {
-        agentId: created.id,
-        workspaceId,
-        repoId: target.id,
-        repoAlias: target.alias,
-        cwd: actualCwd,
-        targetWorktreePath: target.worktreePath,
-        title: prefixedTitle,
-      };
-      return {
-        text: `已在子仓 "${target.alias}" 创建 Service Worker (${created.id}): ${prefixedTitle}（目标子仓路径: ${target.worktreePath}，实际进程 cwd: ${actualCwd}）`,
-        structuredContent: result,
-      };
+        const created = await paseo.agents.create(createOptions);
+        // S1: Paseo 0.18.1 绑定 workspaceId 创建 Agent 时可能将实际进程 cwd 覆写为聚合根目录，
+        // 返回值必须诚实反映宿主实际 cwd（回退 meta.rootDir），并单独透出目标子仓 targetWorktreePath。
+        const actualCwd =
+          typeof created.cwd === "string" && created.cwd.trim().length > 0
+            ? created.cwd
+            : meta.rootDir;
+        const result = {
+          agentId: created.id,
+          workspaceId,
+          repoId: target.id,
+          repoAlias: target.alias,
+          cwd: actualCwd,
+          targetWorktreePath: target.worktreePath,
+          title: prefixedTitle,
+        };
+        return {
+          text: `已在子仓 "${target.alias}" 创建 Service Worker (${created.id}): ${prefixedTitle}（目标子仓路径: ${target.worktreePath}，实际进程 cwd: ${actualCwd}）`,
+          structuredContent: result,
+        };
+      }
+
+      // R04：助理受管 project_led 主控调用旧派工工具必须复用同等逐仓可核规范、授权范围核验、单飞互斥与唯一执行者落盘绑定
+      const typedPaseo = paseo as unknown as AiSessionPlanningPaseoApi;
+      const projectsMemoryRootDir = options.projectsMemoryRootDir ?? options.planningDeps?.projectsMemoryRootDir;
+      const spawnKey = `${workspaceId}\0${target.id}`;
+
+      const lock1 = await withWorkspaceLock(workspaceId, async () => {
+        const { meta: lockedMeta } = await readWorkspaceMultiRepoMeta(typedPaseo, workspaceId, { strictRefresh: true });
+        if (isPlanningReadonlyAgent(agent, lockedMeta)) {
+          return {
+            ok: false as const,
+            code: "PLANNING_READONLY_FORBIDDEN",
+            text: PLANNING_READONLY_FORBIDDEN_MSG,
+          };
+        }
+        const lockedRoleErr = await assertLeadCallerForLifecycleTool(agent, lockedMeta, workspaceId);
+        if (lockedRoleErr) {
+          return {
+            ok: false as const,
+            code: extractErrorCode(lockedRoleErr),
+            text: lockedRoleErr,
+          };
+        }
+        const lockedTarget = lockedMeta.repos.find((r) => r.alias === input.repoAlias);
+        if (!lockedTarget) {
+          return {
+            ok: false as const,
+            code: "REPO_NOT_IN_WORKSPACE",
+            text: `[REPO_NOT_IN_WORKSPACE] 子仓 "${input.repoAlias}" 不在已确认工作区成员中`,
+          };
+        }
+        if (lockedTarget.role === "reference") {
+          return {
+            ok: false as const,
+            code: "REFERENCE_REPO_READONLY",
+            text: `[REFERENCE_REPO_READONLY] 子仓 "${lockedTarget.alias}" 为只读参考仓，禁止创建可写 Service Worker。`,
+          };
+        }
+
+        const existingMember = lockedMeta.projectState?.members.find((m) => m.repoId === lockedTarget.id);
+        const loadedStandards = await loadRepoStandardsForMember(lockedTarget, {
+          previous: existingMember?.standards,
+          includeExcerpts: false,
+          projectsMemoryRootDir,
+        });
+        if (!hasVerifiableRepoStandards(loadedStandards.snapshot)) {
+          return {
+            ok: false as const,
+            code: "STANDARDS_UNVERIFIABLE",
+            text: `[STANDARDS_UNVERIFIABLE] 子仓 "${lockedTarget.alias}" 规范目录不可访问或缺少真实可核规范依据（status=${loadedStandards.snapshot.status}），禁止创建执行者`,
+          };
+        }
+
+        const lockedExisting = existingMember?.executor;
+        if (lockedExisting?.agentId && lockedExisting.status !== "stopped") {
+          return {
+            ok: false as const,
+            code: "EXECUTOR_ALREADY_BOUND",
+            text: `[EXECUTOR_ALREADY_BOUND] 子仓 "${lockedTarget.alias}" 已有活跃执行者 (${lockedExisting.agentId})，禁止重复创建`,
+          };
+        }
+        if (inFlightProjectLedSpawns.has(spawnKey)) {
+          return {
+            ok: false as const,
+            code: "EXECUTOR_ALREADY_BOUND",
+            text: `[EXECUTOR_ALREADY_BOUND] 子仓 "${lockedTarget.alias}" 已有在途执行者创建，禁止并发重复派工`,
+          };
+        }
+
+        inFlightProjectLedSpawns.add(spawnKey);
+        return {
+          ok: true as const,
+          preMeta: lockedMeta,
+          preScopeDigest: computeDevAuthorizationScopeDigest(workspaceId, lockedMeta),
+          target: lockedTarget,
+          loadedStandards,
+        };
+      });
+
+      if (!lock1.ok) {
+        return {
+          isError: true,
+          text: lock1.text,
+          structuredContent: { ok: false, code: lock1.code, repoAlias: input.repoAlias, message: lock1.text },
+        };
+      }
+
+      let newlySpawnedAgentId: string | null = null;
+      let bindingPersisted = false;
+      try {
+        const promptSha256 = crypto.createHash("sha256").update(input.prompt, "utf8").digest("hex");
+        const dispatchId = `lead_disp_${crypto
+          .createHash("sha256")
+          .update(`${workspaceId}:${lock1.target.id}:${lock1.preScopeDigest}:${lock1.loadedStandards.snapshot.digest}:${promptSha256}`)
+          .digest("hex")
+          .slice(0, 20)}`;
+
+        // R04：先创建空会话（不随 create 附带 prompt），待复核绑定与索引落盘后再发送首任务，杜绝首回合早于索引完成丢失结果
+        const createOptions = {
+          config: {
+            provider: providerRes.providerModel,
+            ...(input.modeId ? { modeId: input.modeId } : {}),
+            ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+          },
+          cwd: lock1.target.worktreePath,
+          parent: agent.id,
+          workspaceId,
+          title: prefixedTitle,
+          metadata: {
+            multiRepoRole: "service-worker",
+            multiRepoWorkspaceId: workspaceId,
+            multiRepoRepoId: lock1.target.id,
+            multiRepoRepoAlias: lock1.target.alias,
+            multiRepoWorktreePath: lock1.target.worktreePath,
+            multiRepoStandardsDigest: lock1.loadedStandards.snapshot.digest,
+            ...buildFlatAssistantRouteMetadata(lock1.preMeta),
+          },
+          labels: {
+            "paseo.multi-repo.role": "service-worker",
+            "paseo.multi-repo.workspace-id": workspaceId,
+            "paseo.multi-repo.repo-id": lock1.target.id,
+            "paseo.multi-repo.repo-alias": lock1.target.alias,
+          },
+        } as PaseoAgentCreateOptions & { workspaceId: string };
+
+        const created = await paseo.agents.create(createOptions);
+        newlySpawnedAgentId = created.id;
+
+        let boundExecutor!: RepoExecutorState;
+        await withWorkspaceLock(workspaceId, async () => {
+          const { handle, meta: lockedMeta } = await readWorkspaceMultiRepoMeta(typedPaseo, workspaceId, {
+            strictRefresh: true,
+          });
+          const lockedRoleErr = await assertLeadCallerForLifecycleTool(agent, lockedMeta, workspaceId);
+          if (lockedRoleErr) {
+            throw new Error(lockedRoleErr);
+          }
+          const currentScopeDigest = computeDevAuthorizationScopeDigest(workspaceId, lockedMeta);
+          if (currentScopeDigest !== lock1.preScopeDigest) {
+            throw new Error(
+              "[DEV_AUTHORIZATION_REQUIRED] 锁内复核发现仓库范围或开发授权已变更，已中止绑定并回收新建执行者",
+            );
+          }
+          if (!lockedMeta.repos.some((r) => r.id === lock1.target.id)) {
+            throw new Error(`[REPO_NOT_IN_WORKSPACE] 子仓 "${lock1.target.alias}" 在派工期间已被移除，已中止绑定`);
+          }
+          const lockedExisting = lockedMeta.projectState?.members.find((m) => m.repoId === lock1.target.id)?.executor;
+          if (lockedExisting?.agentId && lockedExisting.status !== "stopped" && lockedExisting.agentId !== created.id) {
+            throw new Error(
+              `[EXECUTOR_ALREADY_BOUND] 子仓 "${lock1.target.alias}" 已有活跃执行者 (${lockedExisting.agentId})，禁止覆盖`,
+            );
+          }
+
+          const nowIso = new Date().toISOString();
+          const synced = await syncProjectStateWithRepos(lockedMeta, {
+            workspaceId,
+            refreshStandards: false,
+            projectsMemoryRootDir,
+          });
+          if (!synced) {
+            throw new Error("[PROJECT_STATE_MISSING] 缺少项目状态，无法绑定执行者");
+          }
+
+          boundExecutor = {
+            agentId: created.id,
+            role: "service-worker",
+            status: "bound",
+            cwd: lock1.target.worktreePath,
+            boundAt: nowIso,
+            updatedAt: nowIso,
+            standardsDigest: lock1.loadedStandards.snapshot.digest,
+            standardsVerified: true,
+            taskDelivery: {
+              dispatchId,
+              status: "not_dispatched",
+              deliveryChannel: "agent_send",
+              clientMessageId: dispatchId,
+              promptSha256,
+            },
+          };
+
+          const nextMembers = synced.members.map((m) =>
+            m.repoId === lock1.target.id
+              ? {
+                  ...m,
+                  standards: lock1.loadedStandards.snapshot,
+                  executor: boundExecutor,
+                  updatedAt: nowIso,
+                }
+              : m,
+          );
+          const nextStateDraft: AssistantProjectState = {
+            ...synced,
+            members: nextMembers,
+            updatedAt: nowIso,
+          };
+          const nextState: AssistantProjectState = {
+            ...nextStateDraft,
+            stage: computeDerivedProjectStage(lockedMeta, nextStateDraft),
+          };
+          const nextMeta: MultiRepoMeta = { ...lockedMeta, projectState: nextState };
+          await persistWorkspaceMetaWithRollback(handle, lockedMeta, nextMeta, "agentBridge:spawnServiceAgent");
+          // 先完成持久化与索引发布，再释放工作区锁发送首任务，保证 agent.turn.after 立即可认领且不互等
+          index.set(workspaceId, nextMeta);
+        });
+        bindingPersisted = true;
+
+        // 绑定已落盘，后续发信异常不得回收已绑定会话
+        newlySpawnedAgentId = null;
+        let sendError: unknown;
+        let sendOk = false;
+        const agentHandle = paseo.agents?.ref?.(created.id);
+        if (typeof agentHandle?.send !== "function") {
+          sendError = new Error("[EXECUTOR_TASK_DELIVERY_FAILED] 宿主未暴露 agents.ref().send()，无法发送首任务");
+        } else {
+          try {
+            await sendInitialWithQueueBehavior((msg, opts) => agentHandle.send!(msg, opts), input.prompt, dispatchId);
+            sendOk = true;
+          } catch (err) {
+            sendError = err;
+          }
+        }
+
+        const deliveryStatus: "dispatched" | "delivery_unknown" | "failed" = sendOk
+          ? "dispatched"
+          : isLeadInitialSendUnknownError(sendError)
+            ? "delivery_unknown"
+            : "failed";
+        const sendErrText = sendError
+          ? sanitizeSecrets(sendError instanceof Error ? sendError.message : String(sendError)).slice(0, 400)
+          : undefined;
+
+        const TERMINAL_STATUSES = new Set<RepoExecutorState["status"]>(["failed", "completed", "stopped"]);
+        let eventToDeliver: AssistantProjectEvent | undefined;
+        const updatedMeta = await withWorkspaceLock(workspaceId, async () => {
+          const { handle, meta: lockedMeta } = await readWorkspaceMultiRepoMeta(typedPaseo, workspaceId, {
+            strictRefresh: true,
+          });
+          const nowIso = new Date().toISOString();
+          const currentMember = lockedMeta.projectState?.members.find((m) => m.repoId === lock1.target.id);
+          const currentExec = currentMember?.executor?.agentId === created.id ? currentMember.executor : boundExecutor;
+          const alreadyTerminal = TERMINAL_STATUSES.has(currentExec.status);
+          const nextStatus: RepoExecutorState["status"] = alreadyTerminal
+            ? currentExec.status
+            : sendOk
+              ? "running"
+              : deliveryStatus === "delivery_unknown"
+                ? "bound"
+                : "failed";
+
+          const nextTaskDelivery = {
+            dispatchId,
+            status: deliveryStatus,
+            deliveryChannel: "agent_send" as const,
+            clientMessageId: dispatchId,
+            promptSha256,
+            ...(sendOk ? { dispatchedAt: nowIso } : {}),
+            ...(sendErrText ? { error: sendErrText } : {}),
+          };
+          boundExecutor = {
+            ...currentExec,
+            status: nextStatus,
+            updatedAt: nowIso,
+            taskDelivery: nextTaskDelivery,
+          };
+
+          const synced = await syncProjectStateWithRepos(lockedMeta, {
+            workspaceId,
+            refreshStandards: false,
+            projectsMemoryRootDir,
+          });
+          if (!synced) {
+            throw new Error("[PROJECT_STATE_MISSING] 缺少项目状态，无法回写派单回执");
+          }
+          const nextMembers = synced.members.map((m) =>
+            m.repoId === lock1.target.id
+              ? {
+                  ...m,
+                  standards: lock1.loadedStandards.snapshot,
+                  executor: boundExecutor,
+                  updatedAt: nowIso,
+                }
+              : m,
+          );
+          let nextStateDraft: AssistantProjectState = {
+            ...synced,
+            members: nextMembers,
+            updatedAt: nowIso,
+          };
+          const currentScopeDigest = computeDevAuthorizationScopeDigest(workspaceId, lockedMeta);
+          if (
+            nextStateDraft.acceptanceStatus === "verified" &&
+            !evaluateAcceptanceReadiness(lockedMeta, nextStateDraft, currentScopeDigest).ok
+          ) {
+            nextStateDraft = { ...nextStateDraft, acceptanceStatus: "unverified" };
+          }
+          const nextState: AssistantProjectState = {
+            ...nextStateDraft,
+            stage: computeDerivedProjectStage(lockedMeta, nextStateDraft),
+          };
+          const withState: MultiRepoMeta = { ...lockedMeta, projectState: nextState };
+          let nextMeta: MultiRepoMeta = withState;
+          // 首回合若已由 agent.turn.after 写入终态事件，则不再追加滞后的 running 事件
+          if (!alreadyTerminal) {
+            const appended = appendEventToOutbox(
+              withState,
+              {
+                dedupKey: `executor_bound:${workspaceId}:${lock1.target.id}:${created.id}:${dispatchId}`,
+                kind: "executor_updated",
+                workspaceId,
+                summary: sendOk
+                  ? `项目主控已为子仓 ${lock1.target.alias} 绑定并派发任务至执行者 (${created.id})，规范摘要已核验`
+                  : `项目主控已绑定子仓 ${lock1.target.alias} 执行者 (${created.id})，首任务投递${deliveryStatus === "delivery_unknown" ? "状态未知待对账" : "失败"}：${sendErrText ?? "未知错误"}`,
+                requiresUserConfirmation: false,
+                devAuthorizationRequired: false,
+                payload: {
+                  repoAlias: lock1.target.alias,
+                  agentId: created.id,
+                  role: "service-worker",
+                  readonly: false,
+                  status: nextStatus,
+                  taskDispatched: sendOk,
+                  dispatchId,
+                  deliveryStatus,
+                  standardsDigest: lock1.loadedStandards.snapshot.digest,
+                  ...(sendErrText ? { errorMessage: sendErrText } : {}),
+                },
+              },
+              nowIso,
+            );
+            if (!appended.duplicate) eventToDeliver = appended.event;
+            nextMeta = { ...withState, assistantEvents: appended.outbox };
+          }
+          await persistWorkspaceMetaWithRollback(handle, lockedMeta, nextMeta, "agentBridge:spawnServiceAgentSend");
+          index.set(workspaceId, nextMeta);
+          return nextMeta;
+        });
+
+        if (eventToDeliver) {
+          await deliverAndPersistAssistantEvent(typedPaseo, workspaceId, updatedMeta, eventToDeliver, {
+            assistantEventHub: options.planningDeps?.assistantEventHub ?? defaultAssistantEventHub,
+            index,
+          }).catch(() => {});
+        }
+
+        const actualCwd =
+          typeof created.cwd === "string" && created.cwd.trim().length > 0
+            ? created.cwd
+            : lock1.preMeta.rootDir;
+        if (!sendOk) {
+          const code =
+            deliveryStatus === "delivery_unknown"
+              ? "EXECUTOR_TASK_DELIVERY_UNKNOWN"
+              : "EXECUTOR_TASK_DELIVERY_FAILED";
+          const msg = `[${code}] 执行者 (${created.id}) 已绑定，但首任务发送${deliveryStatus === "delivery_unknown" ? "回执未知（请先对账勿重建）" : "失败"}：${sendErrText ?? "未知错误"}`;
+          return {
+            isError: true,
+            text: msg,
+            structuredContent: {
+              ok: false,
+              code,
+              agentId: created.id,
+              workspaceId,
+              repoId: lock1.target.id,
+              repoAlias: lock1.target.alias,
+              cwd: actualCwd,
+              targetWorktreePath: lock1.target.worktreePath,
+              standardsDigest: lock1.loadedStandards.snapshot.digest,
+              boundExecutor,
+              message: msg,
+            },
+          };
+        }
+
+        const result = {
+          agentId: created.id,
+          workspaceId,
+          repoId: lock1.target.id,
+          repoAlias: lock1.target.alias,
+          cwd: actualCwd,
+          targetWorktreePath: lock1.target.worktreePath,
+          title: prefixedTitle,
+          standardsDigest: lock1.loadedStandards.snapshot.digest,
+          boundExecutor,
+        };
+        return {
+          text: `已在子仓 "${lock1.target.alias}" 创建并绑定 Service Worker (${created.id}): ${prefixedTitle}（目标子仓路径: ${lock1.target.worktreePath}，实际进程 cwd: ${actualCwd}）`,
+          structuredContent: result,
+        };
+      } catch (err) {
+        let msg = sanitizeSecrets(err instanceof Error ? err.message : String(err ?? "派发执行者失败"));
+        if (!bindingPersisted && newlySpawnedAgentId) {
+          const archiveRes = await archiveAgentWithConfirmation(paseo, newlySpawnedAgentId);
+          if (!archiveRes.confirmed) {
+            msg = `[EXECUTOR_CLEANUP_UNCONFIRMED] ${msg}；新建空会话 (${newlySpawnedAgentId}) 回收未确认（${archiveRes.error ?? "未知错误"}）`;
+          }
+        }
+        return {
+          isError: true,
+          text: msg,
+          structuredContent: {
+            ok: false,
+            code: extractErrorCode(msg),
+            repoAlias: lock1.target.alias,
+            ...(newlySpawnedAgentId ? { unconfirmedAgentId: newlySpawnedAgentId } : {}),
+            message: msg,
+          },
+        };
+      } finally {
+        inFlightProjectLedSpawns.delete(spawnKey);
+      }
     },
   });
 
@@ -1193,7 +1806,7 @@ function createMultiRepoTools(
     }),
     async execute(input, { agent, paseo }: AgentToolContext) {
       const workspaceId = requireMultiRepoWorkspace(agent);
-      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index);
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index, { fresh: true });
       if (!meta) {
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` };
       }
@@ -1204,11 +1817,32 @@ function createMultiRepoTools(
           structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
         };
       }
+      const roleError = await assertLeadCallerForLifecycleTool(agent, meta, workspaceId);
+      if (roleError) {
+        return {
+          isError: true,
+          text: roleError,
+          structuredContent: { ok: false, code: extractErrorCode(roleError), message: roleError },
+        };
+      }
       const target = meta.repos.find((r) => r.alias === input.repoAlias);
       if (!target) {
         return {
           isError: true,
           text: `未找到别名为 "${input.repoAlias}" 的子仓库（可用别名：${meta.repos.map((r) => r.alias).join(", ")}）`,
+        };
+      }
+      // R12：助理受管只读参考仓严格拒绝打开终端或执行终端命令（仅允许只读查询）
+      if (target.role === "reference" && isV2ManagedAssistantWorkspace(meta)) {
+        return {
+          isError: true,
+          text: `[REFERENCE_REPO_READONLY] 子仓 "${target.alias}" 为只读参考仓，禁止打开终端或执行终端命令（仅允许只读查询）。`,
+          structuredContent: {
+            ok: false,
+            code: "REFERENCE_REPO_READONLY",
+            repoAlias: target.alias,
+            readonly: true,
+          },
         };
       }
 
@@ -1241,12 +1875,12 @@ function createMultiRepoTools(
     }), // 结束入参定义
     async execute(rawInput, { agent, paseo }: AgentToolContext) { // 执行项目发现
       const workspaceId = requireMultiRepoWorkspace(agent); // 校验工作区绑定
-      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index); // 读取当前多仓元数据
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index, { fresh: true }); // 读取当前多仓权威元数据
       if (!meta) { // 非多仓工作区直接拒收
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
       } // 结束非多仓校验
       if (!isPlanningReadonlyAgent(agent, meta)) { // 允许 planning-readonly 会话调用只读项目发现工具
-        const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权直调
+        const roleError = await assertLeadCallerForLifecycleTool(agent, meta, workspaceId); // 兜底角色校验防 Worker 越权直调
         if (roleError) { // 非 Lead 直接拒绝
           return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
         } // 结束角色校验
@@ -1327,7 +1961,7 @@ function createMultiRepoTools(
       const input = parsedInput.data; // 取出规范化后的入参
 
       const workspaceId = requireMultiRepoWorkspace(agent); // 校验工作区绑定
-      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index); // 读取当前工作区权威元数据
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index, { fresh: true }); // 读取当前工作区权威元数据
       if (!meta) { // 非多仓工作区直接拒收
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
       } // 结束非多仓校验
@@ -1338,7 +1972,7 @@ function createMultiRepoTools(
           structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
         };
       }
-      const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权调用
+      const roleError = await assertLeadCallerForLifecycleTool(agent, meta, workspaceId); // 兜底角色校验防 Worker 越权调用
       if (roleError) { // 非 Lead 直接拒绝
         return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
       } // 结束角色校验
@@ -1450,7 +2084,7 @@ function createMultiRepoTools(
       const input = parsedInput.data; // 取出严格校验后的入参
 
       const workspaceId = requireMultiRepoWorkspace(agent); // 校验工作区绑定
-      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index); // 读取当前权威元数据
+      const meta = await readMultiRepoMetaForWorkspace(paseo, workspaceId, index, { fresh: true }); // 读取当前权威元数据
       if (!meta) { // 非多仓工作区直接拒收
         return { isError: true, text: `工作区 (${workspaceId}) 不是多仓工作区。` }; // 返回错误
       } // 结束非多仓校验
@@ -1461,7 +2095,7 @@ function createMultiRepoTools(
           structuredContent: { ok: false, code: "PLANNING_READONLY_FORBIDDEN", message: PLANNING_READONLY_FORBIDDEN_MSG },
         };
       }
-      const roleError = await assertLeadCallerForLifecycleTool(agent, meta); // 兜底角色校验防 Worker 越权直调
+      const roleError = await assertLeadCallerForLifecycleTool(agent, meta, workspaceId); // 兜底角色校验防 Worker 越权直调
       if (roleError) { // 非 Lead 直接拒绝
         return { isError: true, text: roleError, structuredContent: { ok: false, code: "LEAD_ONLY_TOOL", message: roleError } }; // 零副作用拒绝
       } // 结束角色校验
@@ -2162,8 +2796,8 @@ function buildUnlockedReadyInstruction(meta: MultiRepoMeta): string {
 
 function buildPlanningReadonlyInstruction(requireServiceMapSource = false): string {
   const sourceLine = requireServiceMapSource
-    ? "【硬性必查门禁已开启】必须先通过 `pcc` 调用服务地图/本体只读工具（`resolveWorkspaceBlueprint`，缺失时组合 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可只读查阅 `Cooper`）；禁止以 `planSource=\"local_index\"` 回退（服务端将 `[SERVICE_MAP_SOURCE_REQUIRED]` 拒收）。"
-    : "优先通过已挂载的服务地图/本体只读 MCP 工具（如 `pcc`：`resolveWorkspaceBlueprint`，缺失时组合调用 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可只读查阅 `Cooper`）分析影响面与写主权；若工具不可用或失败可回退本地仓库索引，但须申报 `planSource=\"local_index\"` 并必填 `fallbackReason`。";
+    ? "【硬性必查门禁已开启】必须先通过 `pcc` 调用服务地图/本体只读工具（`resolveWorkspaceBlueprint`，缺失时组合 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可按需只读查阅外部需求文档）；禁止以 `planSource=\"local_index\"` 回退（服务端将 `[SERVICE_MAP_SOURCE_REQUIRED]` 拒收）。"
+    : "优先通过已挂载的服务地图/本体只读 MCP 工具（如 `pcc`：`resolveWorkspaceBlueprint`，缺失时组合调用 `resolveOntologyEntity(includeBlastRadius=true)` + `getServiceCard` + `getBlastRadius` + `resolveSymbolOwner` + `listServiceAnomalies`；有 PRD 链接时可按需只读查阅外部需求文档）分析影响面与写主权；若工具不可用或失败可回退本地仓库索引，但须申报 `planSource=\"local_index\"` 并必填 `fallbackReason`。";
   const submitLine = requireServiceMapSource
     ? "完成规划后调用 `multi_repo_submit_plan` 提交结构化提案，必填 `planSource`（禁止 `local_index`）与 `queriedTools`（至少 1 个实际调用工具），为各仓标注 `role`（`write` / `reference` / `downstream-verify`）与 `serviceMeta`，并在顶层填写 `releaseOrder` 与 `mapSnapshotId`。"
     : "完成规划后调用 `multi_repo_submit_plan` 提交结构化提案，必填 `planSource`、命中地图/本体时必填 `queriedTools`、回退本地索引时必填 `fallbackReason`，为各仓标注 `role`（`write` / `reference` / `downstream-verify`）与 `serviceMeta`，并在顶层填写 `releaseOrder` 与 `mapSnapshotId`。";
@@ -2172,9 +2806,9 @@ function buildPlanningReadonlyInstruction(requireServiceMapSource = false): stri
     "前置需求拷问门禁（`grilling`）：完成只读影响面查证后，凡需求模糊或涉及跨仓协作、建表/DDL、新 MQ Topic/消费组、新状态机/定时对账任务、预估 `>=300` 行改动（即使已附完整 PRD），写设计契约或调 `multi_repo_submit_plan` 前须先走 `grilling` 只读拷问（每轮 1–2 题，锁定 `<=10` 行 `Decision Brief` 与 `Out of Scope / Non-Goals` 并获用户确认；用户明示跳过、小修或已锁 `Decision Brief` 除外），并在提案 `summary` 中保留已确认的 `Non-Goals`。";
   return [
     "[Multi-Repo Planning] 当前处于空多仓工作区需求规划与排查阶段（尚未挂载业务子仓）。",
-    "未确认建仓前请勿直接修改目标业务仓源码或创建/推送业务代码分支；查日志、跑排查命令、调用外部 MCP/浏览器、提报 RDS/运维工单或更新 Melos 等非修改业务源码的操作在用户授权下均可正常执行，无需先确认建仓或新开会话。",
+    "未确认建仓前请勿直接修改目标业务仓源码或创建/推送业务代码分支；查日志、跑排查命令、调用外部 MCP/浏览器、提报运维工单或更新外部项目管理工单等非修改业务源码的操作在用户授权下均可正常执行，无需先确认建仓或新开会话。",
     sourceLine,
-    "防踩坑：① 通过 `pcc` 调用 `mcp-osim` 实例的 `resolveWorkspaceBlueprint` / `getServiceCard` / `getBlastRadius` 等工具时，schema 默认 `env=\"prod\"` 会报 `INVALID_ARGUMENT: 当前实例仅支持查询 env=[osim]`，**必须显式传 `env: \"osim\"`**；② 服务编码（如 `svc:strategic-manhattan-oppenheimer-wechat_gateway`）与仓库目录名（`manhattan-oppenheimer-wechat-gateway`）可能不一致，首次未命中须改用 `gitRepo` 或响应中的 `suggestions` 二次检索，切勿单次未命中即判定不可用。",
+    "防踩坑：① 通过 `pcc` 调用环境隔离实例的 `resolveWorkspaceBlueprint` / `getServiceCard` / `getBlastRadius` 等工具时，若实例仅支持特定环境，请按工具提示显式传入对应 `env` 参数；② 服务编码（如 `svc:order-gateway_api`）与仓库目录名（`order-gateway-api`）可能不一致，首次未命中须改用 `gitRepo` 或响应中的 `suggestions` 二次检索，切勿单次未命中即判定不可用。",
     grillingLine,
     submitLine,
   ].join("\n");
@@ -2348,6 +2982,7 @@ export function createAgentOpenBeforeHandler(
             env: request.env,
           },
           meta,
+          request.workspaceId,
         );
         if (leadAuthority.allowed) {
           const preservedTools = request.tools.filter((tool) => !MULTI_REPO_TOOL_NAMES.has(tool.name));
@@ -2469,7 +3104,8 @@ export function createAgentOpenBeforeHandler(
           ],
           env: {
             ...stripTargetCwdEnv(request.env), // P1-3：剥离继承的 PASEO_MULTI_REPO_TARGET_CWD 且绝不写入 markers.worktreePathHint
-            PASEO_MULTI_REPO_ROLE: "service-worker",
+            PASEO_MULTI_REPO_ROLE: markers.isReferenceReadonlyMarked ? "reference-readonly" : "service-worker",
+            ...(markers.isReferenceReadonlyMarked ? { PASEO_MULTI_REPO_READONLY: "1" } : {}),
             ...(markers.repoAliasHint ? { PASEO_MULTI_REPO_ALIAS: markers.repoAliasHint } : {}),
             ...(markers.repoIdHint ? { PASEO_MULTI_REPO_REPO_ID: markers.repoIdHint } : {}),
           },
@@ -2499,11 +3135,32 @@ export function createAgentOpenBeforeHandler(
           ],
           env: {
             ...stripTargetCwdEnv(request.env), // P1-3：清除继承的 PASEO_MULTI_REPO_TARGET_CWD，绝不发布未核验路径
-            PASEO_MULTI_REPO_ROLE: "service-worker",
+            PASEO_MULTI_REPO_ROLE: markers.isReferenceReadonlyMarked ? "reference-readonly" : "service-worker",
+            ...(markers.isReferenceReadonlyMarked ? { PASEO_MULTI_REPO_READONLY: "1" } : {}),
             PASEO_MULTI_REPO_ROOT: meta.rootDir,
             PASEO_MULTI_REPO_MANIFEST: manifestPath,
             ...(markers.repoAliasHint ? { PASEO_MULTI_REPO_ALIAS: markers.repoAliasHint } : {}),
             ...(markers.repoIdHint ? { PASEO_MULTI_REPO_REPO_ID: markers.repoIdHint } : {}),
+          },
+          tools: [...preservedTools, ...workerTools],
+        };
+      }
+
+      if (targetRepo.role === "reference" || markers.isReferenceReadonlyMarked) {
+        return {
+          ...request,
+          appendSystemPrompt: [
+            ...(request.appendSystemPrompt ?? []),
+            buildReferenceReadonlyInstruction(meta, targetRepo),
+          ],
+          env: {
+            ...stripTargetCwdEnv(request.env),
+            PASEO_MULTI_REPO_ROLE: "reference-readonly",
+            PASEO_MULTI_REPO_READONLY: "1",
+            PASEO_MULTI_REPO_ALIAS: targetRepo.alias,
+            PASEO_MULTI_REPO_REPO_ID: targetRepo.id,
+            PASEO_MULTI_REPO_ROOT: meta.rootDir,
+            PASEO_MULTI_REPO_MANIFEST: manifestPath,
           },
           tools: [...preservedTools, ...workerTools],
         };
@@ -2527,6 +3184,25 @@ export function createAgentOpenBeforeHandler(
 
     const matchedRepo = await matchRepoByCwd(request.cwd, meta.repos);
     if (matchedRepo) {
+      if (matchedRepo.role === "reference") {
+        return {
+          ...request,
+          appendSystemPrompt: [
+            ...(request.appendSystemPrompt ?? []),
+            buildReferenceReadonlyInstruction(meta, matchedRepo),
+          ],
+          env: {
+            ...stripTargetCwdEnv(request.env),
+            PASEO_MULTI_REPO_ROLE: "reference-readonly",
+            PASEO_MULTI_REPO_READONLY: "1",
+            PASEO_MULTI_REPO_ALIAS: matchedRepo.alias,
+            PASEO_MULTI_REPO_REPO_ID: matchedRepo.id,
+            PASEO_MULTI_REPO_ROOT: meta.rootDir,
+            PASEO_MULTI_REPO_MANIFEST: manifestPath,
+          },
+          tools: [...preservedTools, ...workerTools],
+        };
+      }
       // 不变量 I4：命中子仓 -> Service Worker，仅暴露只读 multi_repo_list，严禁暴露 spawn 工具
       return {
         ...request,
@@ -2544,16 +3220,17 @@ export function createAgentOpenBeforeHandler(
       };
     }
 
-    // S1 + P1-03: 与 Tool dispatch 复用同一正向 Lead 归属判定，仅当 normCwd === normRootDir 且无非 Lead/Worker 标记时授予 Lead 工具
+    // S1 + P1-03 + S6: 与 Tool dispatch 复用同一正向 Lead 归属判定，仅当 normCwd === normRootDir 且满足模式/唯一主控/授权约束时授予 Lead 工具
     const leadAuthority = await evaluatePositiveLeadAuthority( // 调用统一正向 Lead 判定
       {
-        agentId: request.agentId, // 识别已解锁的原规划会话及其 handoff 后继
+        agentId: request.agentId, // 识别已解锁的原规划会话、唯一独立项目主控及其 handoff 后继
         cwd: request.cwd, // 会话启动目录
         metadata: request.metadata, // 会话元数据
         labels: request.labels, // 会话标签
         env: request.env, // 会话环境变量
       },
       meta,
+      request.workspaceId,
     ); // 结束统一正向判定
     if (leadAuthority.allowed) { // 仅正向判定通过才授予 Lead 工具与提示词并迁移 devLeadSession 指针
       scheduleSessionLinkMigration(paseo, meta, request, "devLead");

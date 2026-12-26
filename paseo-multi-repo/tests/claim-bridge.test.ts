@@ -11,6 +11,7 @@ import {
   startAiSessionPlanning,
 } from "../server/ai-session-planning";
 import {
+  CLAIM_BRIDGE_ALLOWED_CALLERS_ENV_VAR,
   CLAIM_BRIDGE_ENV_VAR,
   CLAIM_BRIDGE_MAX_REQUEST_BYTES,
   CLAIM_BRIDGE_PROTOCOL_VERSION,
@@ -44,9 +45,9 @@ function makeEnvelope(requestId: string, overrides: Record<string, unknown> = {}
     requestId,
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + 60_000).toISOString(),
-    callerPlugin: "melos-hub",
+    callerPlugin: "paseo-yuguang",
     input: {
-      requirementText: "新增跨仓理赔核损流程，涉及 claim-api 与 settlement-svc",
+      requirementText: "新增跨仓订单核销流程，涉及 order-api 与 settlement-svc",
     },
     ...overrides,
   };
@@ -217,7 +218,7 @@ afterEach(async () => {
 });
 
 describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
-  it("① 端到端请求→响应原子闭环并透传 W3 melosIssueId/seedContext 至 startAiSessionPlanning", async () => {
+  it("① 端到端请求→响应原子闭环并透传 W3 externalIssueId/seedContext 至 startAiSessionPlanning", async () => {
     const tmp = await mkTmpDir("claim-bridge-e2e-");
     const bridgeDir = path.join(tmp, "claim-bridge");
     const workspaceBaseDir = path.join(tmp, "multi-workspaces");
@@ -243,17 +244,17 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
       JSON.stringify(
         makeEnvelope(requestId, {
           input: {
-            requirementText: "新增保单折扣与核损校验，涉及 policy-svc 与 contract-idl",
-            slug: "ins-902-bridge",
-            melosIssueId: "issue-uuid-902",
-            melosIssueIdentifier: "INS-902",
-            melosProjectAlias: "insurance-core",
-            releaseOrder: ["contract-idl", "policy-svc"],
+            requirementText: "新增订单折扣与结算校验，涉及 order-svc 与 contract-idl",
+            slug: "proj-902-bridge",
+            externalIssueId: "issue-uuid-902",
+            externalIssueIdentifier: "PROJ-902",
+            externalProjectAlias: "acme-core",
+            releaseOrder: ["contract-idl", "order-svc"],
             mapSnapshotId: "snap-2026-12-21",
             seedContext: {
-              domain: "车险",
+              domain: "交易结算",
               prdSummary: "支持多仓联动折扣校验",
-              projectResources: ["policy-svc", "contract-idl"],
+              projectResources: ["order-svc", "contract-idl"],
             },
           },
         }),
@@ -285,9 +286,9 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     const res = await readResponse<{
       workspaceId: string;
       meta: {
-        melosIssueId?: string;
-        melosIssueIdentifier?: string;
-        melosProjectAlias?: string;
+        externalIssueId?: string;
+        externalIssueIdentifier?: string;
+        externalProjectAlias?: string;
         releaseOrder?: string[];
         mapSnapshotId?: string;
         seedContext?: { domain?: string; prdSummary?: string; projectResources?: string[] };
@@ -301,15 +302,15 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.result.workspaceId, "ws-bridge-1");
-      assert.equal(res.result.meta.melosIssueId, "issue-uuid-902");
-      assert.equal(res.result.meta.melosIssueIdentifier, "INS-902");
-      assert.equal(res.result.meta.melosProjectAlias, "insurance-core");
-      assert.deepEqual(res.result.meta.releaseOrder, ["contract-idl", "policy-svc"]);
+      assert.equal(res.result.meta.externalIssueId, "issue-uuid-902");
+      assert.equal(res.result.meta.externalIssueIdentifier, "PROJ-902");
+      assert.equal(res.result.meta.externalProjectAlias, "acme-core");
+      assert.deepEqual(res.result.meta.releaseOrder, ["contract-idl", "order-svc"]);
       assert.equal(res.result.meta.mapSnapshotId, "snap-2026-12-21");
       assert.deepEqual(res.result.meta.seedContext, {
-        domain: "车险",
+        domain: "交易结算",
         prdSummary: "支持多仓联动折扣校验",
-        projectResources: ["policy-svc", "contract-idl"],
+        projectResources: ["order-svc", "contract-idl"],
       });
       const diskMetaRaw = await fs.readFile(path.join(res.result.meta.rootDir, ".multi-repo.json"), "utf8");
       assert.match(diskMetaRaw, /issue-uuid-902/);
@@ -584,88 +585,95 @@ describe("paseo-multi-repo claim-bridge 原子文件信箱消费端", () => {
     assert.deepEqual(remainingReqEntries, ["evil.json", "req-short.json"]);
   });
 
-  it("④b 白名单允许 personal-assistants、paseo-bots 与 dchat-bridge 合法投递请求，仍拒绝未知调用方", async () => {
+  it("④b 默认白名单允许 personal-assistants、paseo-bots 与 paseo-yuguang，支持 PASEO_CLAIM_BRIDGE_ALLOWED_CALLERS 扩展并拒绝未知调用方", async () => {
     const tmp = await mkTmpDir("claim-bridge-bot-caller-");
     const bridgeDir = path.join(tmp, "claim-bridge");
     const seen: string[] = [];
+    const prevAllowed = process.env[CLAIM_BRIDGE_ALLOWED_CALLERS_ENV_VAR];
+    process.env[CLAIM_BRIDGE_ALLOWED_CALLERS_ENV_VAR] = "custom-tracker-plugin, ../evil";
 
-    const bridge = trackBridge(
-      startClaimBridge({
-        bridgeDir,
-        pollIntervalMs: 60_000,
-        cleanupIntervalMs: 60_000,
-        execute: async (input) => {
-          seen.push(input.requirementText);
-          return { workspaceId: "wks_bot_multi_01", meta: { slug: "bot-multi" }, planningSession: { agentId: "ag_plan_01" } };
-        },
-      }),
-    );
-    await bridge.scanOnce();
-
-    await writeRequestFile(
-      bridge.requestsDir,
-      "req-bot_allow_0001.json",
-      JSON.stringify(
-        makeEnvelope("bot_allow_0001", {
-          callerPlugin: "personal-assistants",
-          input: { requirementText: "跨 uranus 与 insurance-mcp-server 联调改造", title: "电销MCP联调" },
+    try {
+      const bridge = trackBridge(
+        startClaimBridge({
+          bridgeDir,
+          pollIntervalMs: 60_000,
+          cleanupIntervalMs: 60_000,
+          execute: async (input) => {
+            seen.push(input.requirementText);
+            return { workspaceId: "wks_bot_multi_01", meta: { slug: "bot-multi" }, planningSession: { agentId: "ag_plan_01" } };
+          },
         }),
-      ),
-    );
-    await writeRequestFile(
-      bridge.requestsDir,
-      "req-bot_allow_0002.json",
-      JSON.stringify(
-        makeEnvelope("bot_allow_0002", {
-          callerPlugin: "paseo-bots",
-          input: { requirementText: "跨 ins-matrix-public 与 uranus 电销后端改造", title: "电销后端多仓" },
-        }),
-      ),
-    );
-    await writeRequestFile(
-      bridge.requestsDir,
-      "req-dchat_allow_001.json",
-      JSON.stringify(
-        makeEnvelope("dchat_allow_001", {
-          callerPlugin: "dchat-bridge",
-          input: { requirementText: "D-Chat 群发起电销报价页 504 超时兜底规划", title: "报价页超时兜底" },
-        }),
-      ),
-    );
-    await writeRequestFile(
-      bridge.requestsDir,
-      "req-bot_deny_00001.json",
-      JSON.stringify(makeEnvelope("bot_deny_00001", { callerPlugin: "unknown-caller" })),
-    );
-    await bridge.scanOnce();
+      );
+      await bridge.scanOnce();
 
-    const okRes = await readResponse(bridge.responsesDir, "bot_allow_0001");
-    assert.equal(okRes.ok, true);
-    if (okRes.ok) {
-      assert.equal((okRes.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
-    }
-    const okRes2 = await readResponse(bridge.responsesDir, "bot_allow_0002");
-    assert.equal(okRes2.ok, true);
-    if (okRes2.ok) {
-      assert.equal((okRes2.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
-    }
-    const okRes3 = await readResponse(bridge.responsesDir, "dchat_allow_001");
-    assert.equal(okRes3.ok, true);
-    if (okRes3.ok) {
-      assert.equal((okRes3.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
-    }
-    assert.deepEqual(
-      [...seen].sort(),
-      [
-        "跨 uranus 与 insurance-mcp-server 联调改造",
-        "跨 ins-matrix-public 与 uranus 电销后端改造",
-        "D-Chat 群发起电销报价页 504 超时兜底规划",
-      ].sort(),
-    );
+      await writeRequestFile(
+        bridge.requestsDir,
+        "req-bot_allow_0001.json",
+        JSON.stringify(
+          makeEnvelope("bot_allow_0001", {
+            callerPlugin: "personal-assistants",
+            input: { requirementText: "跨 order-api 与 billing-sdk 联调改造", title: "跨仓联调" },
+          }),
+        ),
+      );
+      await writeRequestFile(
+        bridge.requestsDir,
+        "req-bot_allow_0002.json",
+        JSON.stringify(
+          makeEnvelope("bot_allow_0002", {
+            callerPlugin: "paseo-bots",
+            input: { requirementText: "跨 gateway-svc 与 order-api 后端改造", title: "后端多仓" },
+          }),
+        ),
+      );
+      await writeRequestFile(
+        bridge.requestsDir,
+        "req-custom_allow_01.json",
+        JSON.stringify(
+          makeEnvelope("custom_allow_01", {
+            callerPlugin: "custom-tracker-plugin",
+            input: { requirementText: "外部插件发起结算页 504 超时兜底规划", title: "结算页超时兜底" },
+          }),
+        ),
+      );
+      await writeRequestFile(
+        bridge.requestsDir,
+        "req-bot_deny_00001.json",
+        JSON.stringify(makeEnvelope("bot_deny_00001", { callerPlugin: "unknown-caller" })),
+      );
+      await bridge.scanOnce();
 
-    const denyRes = await readResponse(bridge.responsesDir, "bot_deny_00001");
-    assert.equal(denyRes.ok, false);
-    if (!denyRes.ok) assert.equal(denyRes.errorCode, "INVALID_CALLER");
+      const okRes = await readResponse(bridge.responsesDir, "bot_allow_0001");
+      assert.equal(okRes.ok, true);
+      if (okRes.ok) {
+        assert.equal((okRes.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
+      }
+      const okRes2 = await readResponse(bridge.responsesDir, "bot_allow_0002");
+      assert.equal(okRes2.ok, true);
+      if (okRes2.ok) {
+        assert.equal((okRes2.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
+      }
+      const okRes3 = await readResponse(bridge.responsesDir, "custom_allow_01");
+      assert.equal(okRes3.ok, true);
+      if (okRes3.ok) {
+        assert.equal((okRes3.result as { workspaceId?: string }).workspaceId, "wks_bot_multi_01");
+      }
+      assert.deepEqual([...seen].sort(), [
+        "跨 order-api 与 billing-sdk 联调改造",
+        "跨 gateway-svc 与 order-api 后端改造",
+        "外部插件发起结算页 504 超时兜底规划",
+      ].sort());
+
+      const denyRes = await readResponse(bridge.responsesDir, "bot_deny_00001");
+      assert.equal(denyRes.ok, false);
+      if (!denyRes.ok) assert.equal(denyRes.errorCode, "INVALID_CALLER");
+    } finally {
+      if (prevAllowed === undefined) {
+        delete process.env[CLAIM_BRIDGE_ALLOWED_CALLERS_ENV_VAR];
+      } else {
+        process.env[CLAIM_BRIDGE_ALLOWED_CALLERS_ENV_VAR] = prevAllowed;
+      }
+    }
   });
 
   it("⑤ 过期请求返回 REQUEST_EXPIRED，且 120s 陈旧响应与残留 .processing 自动清理", async () => {

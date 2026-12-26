@@ -63,7 +63,7 @@ test("Phase 3: pr-feedback 可插拔 Forge Adapter 与脱敏/降级契约", asyn
     assert.equal(isGitHubRemoteUrl("https://github.com/org/repo.git"), true);
     assert.equal(isGitHubRemoteUrl("git@github.com:org/repo.git"), true);
     assert.equal(isGitHubRemoteUrl("ssh://git@github.com/org/repo.git"), true);
-    assert.equal(isGitHubRemoteUrl("git@git.xiaojukeji.com:team/service.git"), false);
+    assert.equal(isGitHubRemoteUrl("git@git.internal.example:team/service.git"), false);
     assert.equal(isGitHubRemoteUrl("https://gitlab.example.com/team/service.git"), false);
     assert.equal(isGitHubRemoteUrl(null), false);
   });
@@ -278,12 +278,12 @@ test("Phase 3: pr-feedback 可插拔 Forge Adapter 与脱敏/降级契约", asyn
     assert.equal(missingRepo.status, "error");
   });
 
-  await t.test("4. InternalForgePlaceholderAdapter 对内网非 GitHub 仓库返回 unsupported_forge，且支持 registerPrFeedbackAdapter 扩展", async () => {
+  await t.test("4. InternalForgePlaceholderAdapter 对私有非 GitHub 仓库返回 unsupported_forge，且支持 registerPrFeedbackAdapter 扩展", async () => {
     const placeholder = new InternalForgePlaceholderAdapter();
-    assert.equal(placeholder.supports("git@git.xiaojukeji.com:ins/policy-core.git"), true);
+    assert.equal(placeholder.supports("git@git.internal.example:ins/policy-core.git"), true);
 
     const internalExec: PrFeedbackExecFileFn = async () => ({
-      stdout: "git@git.xiaojukeji.com:ins/policy-core.git\n",
+      stdout: "git@git.internal.example:ins/policy-core.git\n",
       stderr: "",
     });
     const unsupported = await getRepoPrFeedback(
@@ -295,19 +295,19 @@ test("Phase 3: pr-feedback 可插拔 Forge Adapter 与脱敏/降级契约", asyn
     assert.equal(unsupported.forgeId, "internal-forge");
     assert.ok(unsupported.message?.includes("GitLab"));
 
-    // 注册自定义内网 GitLab/OE MR 适配器后应优先命中
+    // 注册自定义私有 GitLab/Enterprise MR 适配器后应优先命中
     const customAdapter: PrFeedbackAdapter = {
-      id: "didi-oe-mr",
-      supports: (url) => Boolean(url && url.includes("git.xiaojukeji.com")),
+      id: "enterprise-mr",
+      supports: (url) => Boolean(url && url.includes("git.internal.example")),
       fetchFeedback: async (ctx) =>
         PrFeedbackResultSchema.parse({
           repoId: ctx.repo.id,
           alias: ctx.repo.alias,
-          forgeId: "didi-oe-mr",
+          forgeId: "enterprise-mr",
           status: "ok",
           prNumber: 108,
-          prTitle: "feat: 内网 MR 测试",
-          checks: [{ id: "oe-ci", name: "oe-pipeline", status: "COMPLETED", conclusion: "SUCCESS" }],
+          prTitle: "feat: 私有 MR 测试",
+          checks: [{ id: "ci-1", name: "enterprise-pipeline", status: "COMPLETED", conclusion: "SUCCESS" }],
           comments: [],
           fetchedAt: new Date().toISOString(),
         }),
@@ -320,7 +320,7 @@ test("Phase 3: pr-feedback 可插拔 Forge Adapter 与脱敏/降级契约", asyn
         { execFile: internalExec },
       );
       assert.equal(customRes.status, "ok");
-      assert.equal(customRes.forgeId, "didi-oe-mr");
+      assert.equal(customRes.forgeId, "enterprise-mr");
       assert.equal(customRes.prNumber, 108);
     } finally {
       unregister();

@@ -61,7 +61,7 @@ flowchart TD
 | `IMP-MRW001-06` | `paseo-multi-repo/client/wizard/AddProjectModal.tsx` & `BranchPicker.tsx`（新增） | 新增公共「现场添加 Project」与「可搜索分支选择器」组件 | `REQ-MRW001-03..06` | 所有 `<Icon />` 严格使用 PascalCase Lucide 名称 |
 | `IMP-MRW001-07` | `paseo-multi-repo/client/wizard/CreateWorkspaceScreen.tsx` | L37-1108（核心交互与提交流程重构） | `REQ-MRW001-01..04,06` | 4 个外部入口（`index.client.tsx`, `MultiRepoSidebar.tsx`, `MultiRepoChangesPanel.tsx`）调用签名零破坏；兼容 `params.setId` 与静默兼容 `params.mode` |
 | `IMP-MRW001-08` | `paseo-multi-repo/client/wizard/AttachRepoModal.tsx` & `client/settings/RepoSetsScreen.tsx` | `AttachRepoModal:114-265`, `RepoSetsScreen:119-636` | `REQ-MRW001-06` | 接入 `AddProjectModal`，注册成功后自动选中/幂等去重 |
-| `IMP-MRW001-09` | `paseo-multi-repo/tests/*.test.ts` & `tests/e2e/paseo-multi-repo.e2e.mjs` | 新增服务端/命名/store 单测，同步更新过时的 E2E 文案与新增 UX 用例 | `REQ-MRW001-07` | 严禁触碰同仓无关目录（`context-handoff/`、`dchat-bridge/`、`smartspace-sync/`、`.gitignore`） |
+| `IMP-MRW001-09` | `paseo-multi-repo/tests/*.test.ts` & `tests/e2e/paseo-multi-repo.e2e.mjs` | 新增服务端/命名/store 单测，同步更新过时的 E2E 文案与新增 UX 用例 | `REQ-MRW001-07` | 严禁触碰同仓无关目录（`context-handoff/`、消息桥接插件、协作同步插件、`.gitignore`） |
 
 ## 3. FMEA 风险分析与控制措施
 

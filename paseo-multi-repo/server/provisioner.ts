@@ -5,6 +5,16 @@ import path from "node:path";
 import type { PaseoWorkspaceAgentCreateOptions, PaseoWorkspaceArchiveResult, PaseoWorkspaceCreateOptions } from "@getpaseo/client"; // 改动原因：引入真实 PaseoWorkspaceAgentCreateOptions 对齐 SDK 0.18.1 建会话签名（P0-03）；业务背景：消除 handoff 与 provisioner 间手写任意 Record 漂移；影响范围：server/provisioner.ts
 import type { PluginHookWorkspace } from "@getpaseo/plugin/server";
 import {
+  type AssistantEventHub,
+  type AssistantHostApiLike,
+  appendEventToOutbox,
+  defaultAssistantEventHub,
+  deliverAssistantEventToOrigin,
+  isV2ManagedAssistantWorkspace,
+  syncProjectStateWithRepos,
+  updateEventInOutbox,
+} from "./assistant-events";
+import {
   type ActiveBlockingAgent, // 改动原因：引入 MRS-001 活跃阻断会话类型；业务背景：供 inspectActiveRepoResources 与 preDetachCheck 使用；影响范围：server/provisioner.ts
   type ActiveBlockingTerminal, // 改动原因：引入 MRS-001 活跃阻断终端类型；业务背景：供 inspectActiveRepoResources 与 preDetachCheck 使用；影响范围：server/provisioner.ts
   AttachRepoInputSchema,
@@ -156,9 +166,9 @@ const MANAGED_AGENTS_MD_VERSIONS = new Set<string>([
  * W3：可选拓扑增强上下文（供 `buildManagedAgentsMd` 在无 `requirementContext` 或补充拓扑信息时渲染）。
  */
 export interface ManagedAgentsTopologyContext {
-  readonly melosIssueId?: string;
-  readonly melosIssueIdentifier?: string;
-  readonly melosProjectAlias?: string;
+  readonly externalIssueId?: string;
+  readonly externalIssueIdentifier?: string;
+  readonly externalProjectAlias?: string;
   readonly mapSnapshotId?: string;
   readonly releaseOrder?: readonly string[];
   readonly planSource?: PlanSource;
@@ -186,8 +196,9 @@ function escapeMarkdownTableCell(raw: string): string {
 }
 
 function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): string[] {
-  const melosLabel = topology.melosIssueIdentifier?.trim() || topology.melosIssueId?.trim() || "";
-  const projectAlias = topology.melosProjectAlias?.trim() || "";
+  const externalIssueLabel =
+    topology.externalIssueIdentifier?.trim() || topology.externalIssueId?.trim() || "";
+  const projectAlias = topology.externalProjectAlias?.trim() || "";
   const mapSnapshotId = topology.mapSnapshotId?.trim() || "";
   const releaseOrder = (topology.releaseOrder ?? []).map((item) => item.trim()).filter(Boolean);
   const planSource = topology.planSource;
@@ -198,7 +209,7 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
   const referenceRepos = repos.filter((repo) => repo.role === "reference");
 
   if (
-    !melosLabel &&
+    !externalIssueLabel &&
     !projectAlias &&
     !mapSnapshotId &&
     releaseOrder.length === 0 &&
@@ -211,11 +222,11 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
   }
 
   const lines: string[] = ["", "## 服务拓扑与协作边界", ""];
-  if (melosLabel) {
+  if (externalIssueLabel) {
     const projectSuffix = projectAlias ? `（项目：${sanitizeSecrets(projectAlias)}）` : "";
-    lines.push(`- 关联 Melos 工单：\`${sanitizeSecrets(melosLabel)}\`${projectSuffix}`);
+    lines.push(`- 关联外部工单：\`${sanitizeSecrets(externalIssueLabel)}\`${projectSuffix}`);
   } else if (projectAlias) {
-    lines.push(`- 关联 Melos 项目：\`${sanitizeSecrets(projectAlias)}\``);
+    lines.push(`- 关联外部项目：\`${sanitizeSecrets(projectAlias)}\``);
   }
   if (planSource) {
     const toolsSuffix =
@@ -241,13 +252,13 @@ function renderTopologyOverviewSection(topology: ManagedAgentsTopologyContext): 
       "",
       "### 仓库角色与服务拓扑清单",
       "",
-      "| 仓库别名 | 角色 | 服务编码 / Odin NS | 写主权资源 | 上下游依赖 | 未解决异味数 |",
+      "| 仓库别名 | 角色 | 服务编码 / 命名空间 | 写主权资源 | 上下游依赖 | 未解决异味数 |",
       "| --- | --- | --- | --- | --- | --- |",
     );
     for (const repo of repos) {
       const roleText = repo.role ?? "write";
       const meta = repo.serviceMeta;
-      const serviceIdentity = [meta?.serviceCode, meta?.odinNs].filter(Boolean).join(" / ");
+      const serviceIdentity = [meta?.serviceCode, meta?.serviceNamespace].filter(Boolean).join(" / ");
       const ownedText = meta?.ownedResources && meta.ownedResources.length > 0 ? meta.ownedResources.join(", ") : "";
       const depParts: string[] = [];
       if (meta?.upstream && meta.upstream.length > 0) depParts.push(`上游: ${meta.upstream.join(", ")}`);
@@ -326,9 +337,10 @@ export function buildManagedAgentsMd(
   topology?: ManagedAgentsTopologyContext,
 ): string { // 导出受管 AGENTS.md 构造函数
   const mergedTopology: ManagedAgentsTopologyContext = {
-    melosIssueId: topology?.melosIssueId ?? requirementContext?.melosIssueId,
-    melosIssueIdentifier: topology?.melosIssueIdentifier ?? requirementContext?.melosIssueIdentifier,
-    melosProjectAlias: topology?.melosProjectAlias ?? requirementContext?.melosProjectAlias,
+    externalIssueId: topology?.externalIssueId ?? requirementContext?.externalIssueId,
+    externalIssueIdentifier:
+      topology?.externalIssueIdentifier ?? requirementContext?.externalIssueIdentifier,
+    externalProjectAlias: topology?.externalProjectAlias ?? requirementContext?.externalProjectAlias,
     mapSnapshotId: topology?.mapSnapshotId ?? requirementContext?.mapSnapshotId,
     releaseOrder: topology?.releaseOrder ?? requirementContext?.releaseOrder,
     planSource: topology?.planSource ?? requirementContext?.planSource,
@@ -709,6 +721,8 @@ export interface ProvisionerMutationOptions {
   createBranchOnly?: boolean; // 为 true 时严禁检出已有本地分支，冲突即原子返回 [BRANCH_ALREADY_EXISTS]
   /** 改动原因：透传发起卸载的调用方 Agent ID（DEC-MRS001-01）；业务背景：豁免未绑定目标子仓的聚合根 Lead 避免自锁；影响范围：preDetachCheck / detachRepo */
   callerAgentId?: string; // 可选调用方会话 ID
+  /** 可选助理事件中心：统一发布端与实时订阅端 Hub，缺省回退进程级 defaultAssistantEventHub（R06）。 */
+  assistantEventHub?: AssistantEventHub;
   /** 改动原因：提供可选测试接缝用于精准验证冻结提交序与三故障点回滚（TC-MRS001-24）；业务背景：零生产侵入、默认未配置；影响范围：detachRepo */
   hooks?: {
     beforeMirrorWrite?: () => void | Promise<void>; // 镜像写入前回调（仅单测账本与故障注入用）
@@ -2453,9 +2467,13 @@ export async function createMultiRepoWorkspace(
 
   try {
     const w3MetaFields = {
-      ...(input.melosIssueId ? { melosIssueId: sanitizeSecrets(input.melosIssueId) } : {}),
-      ...(input.melosIssueIdentifier ? { melosIssueIdentifier: sanitizeSecrets(input.melosIssueIdentifier) } : {}),
-      ...(input.melosProjectAlias ? { melosProjectAlias: sanitizeSecrets(input.melosProjectAlias) } : {}),
+      ...(input.externalIssueId ? { externalIssueId: sanitizeSecrets(input.externalIssueId) } : {}),
+      ...(input.externalIssueIdentifier
+        ? { externalIssueIdentifier: sanitizeSecrets(input.externalIssueIdentifier) }
+        : {}),
+      ...(input.externalProjectAlias
+        ? { externalProjectAlias: sanitizeSecrets(input.externalProjectAlias) }
+        : {}),
       ...(input.releaseOrder ? { releaseOrder: input.releaseOrder.map((s) => sanitizeSecrets(s)) } : {}),
       ...(input.mapSnapshotId ? { mapSnapshotId: sanitizeSecrets(input.mapSnapshotId) } : {}),
       ...(input.seedContext ? { seedContext: sanitizeSeedContext(input.seedContext) } : {}),
@@ -2507,9 +2525,9 @@ export async function createMultiRepoWorkspace(
       wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME));
 
       const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext, {
-        melosIssueId: meta.melosIssueId,
-        melosIssueIdentifier: meta.melosIssueIdentifier,
-        melosProjectAlias: meta.melosProjectAlias,
+        externalIssueId: meta.externalIssueId,
+        externalIssueIdentifier: meta.externalIssueIdentifier,
+        externalProjectAlias: meta.externalProjectAlias,
         mapSnapshotId: meta.mapSnapshotId,
         releaseOrder: meta.releaseOrder,
         repos: meta.repos,
@@ -2586,9 +2604,9 @@ export async function createMultiRepoWorkspace(
       wroteRootFiles.push(path.join(rootDir, MULTI_REPO_META_FILENAME));
 
       const agentsPath = await writeManagedAgentsFile(rootDir, sanitizedRequirementContext, {
-        melosIssueId: currentMeta.melosIssueId,
-        melosIssueIdentifier: currentMeta.melosIssueIdentifier,
-        melosProjectAlias: currentMeta.melosProjectAlias,
+        externalIssueId: currentMeta.externalIssueId,
+        externalIssueIdentifier: currentMeta.externalIssueIdentifier,
+        externalProjectAlias: currentMeta.externalProjectAlias,
         mapSnapshotId: currentMeta.mapSnapshotId,
         releaseOrder: currentMeta.releaseOrder,
         repos: input.repos.map((spec) => ({
@@ -3880,7 +3898,7 @@ export async function attachRepo(
     );
     const { detachedMembers: _prevDetached, ...metaWithoutDetached } = meta;
 
-    const nextMeta = MultiRepoMetaSchema.parse({ // 改动原因：以 MultiRepoMetaSchema 产出规范化新元数据含滚动 50 条审计及清理后的 detachedMembers；业务背景：保证 AttachRepoOutput 契约与磁盘镜像完全一致；影响范围：attachRepo
+    const draftNextMeta = MultiRepoMetaSchema.parse({ // 改动原因：以 MultiRepoMetaSchema 产出规范化新元数据含滚动 50 条审计及清理后的 detachedMembers；业务背景：保证 AttachRepoOutput 契约与磁盘镜像完全一致；影响范围：attachRepo
       ...metaWithoutDetached,
       ...(nextDetachedMembers && nextDetachedMembers.length > 0
         ? { detachedMembers: nextDetachedMembers }
@@ -3888,6 +3906,42 @@ export async function attachRepo(
       repos: [...meta.repos, added],
       serviceAuditLog: appendServiceAuditLog(meta.serviceAuditLog, auditEntry), // 滚动截断至 50 条
     }); // 结束 nextMeta 构造
+
+    let nextMeta = draftNextMeta;
+    let attachedEventToDeliver: ReturnType<typeof appendEventToOutbox>["event"] | undefined;
+    if (isV2ManagedAssistantWorkspace(draftNextMeta)) {
+      const nowIso = new Date().toISOString();
+      const syncedState = await syncProjectStateWithRepos(draftNextMeta, {
+        workspaceId: input.workspaceId,
+        refreshStandards: true,
+      });
+      const withState: MultiRepoMeta = {
+        ...draftNextMeta,
+        ...(syncedState ? { projectState: syncedState } : {}),
+      };
+      const devAuth = syncedState?.owner.devAuthorization;
+      const appended = appendEventToOutbox(
+        withState,
+        {
+          dedupKey: `member_attached:${input.workspaceId}:${added.id}`,
+          kind: "member_attached",
+          workspaceId: input.workspaceId,
+          summary: `新增成员仓库 ${added.alias}（branch=${added.branch}），已同步刷新项目上下文与逐仓规范${devAuth?.status === "pending" && devAuth.requiredDirective ? `；仓库范围已更新，如需开发请回复：${devAuth.requiredDirective}` : ""}`,
+          devAuthorizationRequired: devAuth?.status !== "authorized",
+          payload: {
+            repoId: added.id,
+            alias: added.alias,
+            worktreePath: added.worktreePath,
+            branch: added.branch,
+            ...(devAuth?.scopeDigest ? { scopeDigest: devAuth.scopeDigest } : {}),
+            ...(devAuth?.requiredDirective ? { requiredDirective: devAuth.requiredDirective } : {}),
+          },
+        },
+        nowIso,
+      );
+      if (!appended.duplicate) attachedEventToDeliver = appended.event;
+      nextMeta = { ...withState, assistantEvents: appended.outbox };
+    }
 
     let metadataCommitted = false;
     try {
@@ -3919,10 +3973,83 @@ export async function attachRepo(
     }); // 结束结构化拓扑事件发射
 
     return {
-      workspaceId: input.workspaceId,
-      added,
-      meta: nextMeta,
+      result: {
+        workspaceId: input.workspaceId,
+        added,
+        meta: nextMeta,
+      },
+      pendingDelivery:
+        attachedEventToDeliver && nextMeta.assistantOrigin
+          ? { origin: nextMeta.assistantOrigin, event: attachedEventToDeliver }
+          : null,
     };
+  }).then(({ result, pendingDelivery }) => {
+    if (pendingDelivery) {
+      scheduleLockedAssistantEventDelivery({
+        paseo,
+        workspaceId: input.workspaceId,
+        origin: pendingDelivery.origin,
+        event: pendingDelivery.event,
+        index,
+        assistantEventHub: opts.assistantEventHub,
+        operationName: "attachRepo:deliveryReceipt",
+      });
+    }
+    return result;
+  });
+}
+
+/**
+ * 在外层工作区锁释放后异步投递助理事件，并在释放单飞锁前重新获取工作区锁 + strictRefresh 单调合并回写宿主、磁盘镜像与内存索引（S3/R06/R07）。
+ * 严禁复用旧快照无锁覆盖，避免延迟回执回滚后续扩仓或授权。
+ */
+export function scheduleLockedAssistantEventDelivery(params: {
+  readonly paseo: ProvisionerPaseoApi;
+  readonly workspaceId: string;
+  readonly origin: NonNullable<MultiRepoMeta["assistantOrigin"]>;
+  readonly event: ReturnType<typeof appendEventToOutbox>["event"];
+  readonly index: MultiRepoIndex;
+  readonly assistantEventHub?: AssistantEventHub;
+  readonly operationName: string;
+}): void {
+  void deliverAssistantEventToOrigin(
+    params.paseo as unknown as AssistantHostApiLike,
+    params.origin,
+    params.event,
+    {
+      hub: params.assistantEventHub ?? defaultAssistantEventHub,
+      // 取得单飞投递权后核对最新 outbox，防止异步补投在 sync_events 完成后重复写入（R07）
+      loadLatestEvent: async () => {
+        const { meta: fresh } = await readWorkspaceMultiRepoMeta(params.paseo, params.workspaceId, {
+          strictRefresh: true,
+        });
+        if (!fresh.assistantEvents) return undefined;
+        return (
+          fresh.assistantEvents.events.find(
+            (e) => e.seq === params.event.seq && e.eventId === params.event.eventId,
+          ) ?? null
+        );
+      },
+      persistReceipt: async (delivered) => {
+        return await withWorkspaceLock(params.workspaceId, async () => {
+          const { handle, meta: fresh } = await readWorkspaceMultiRepoMeta(params.paseo, params.workspaceId, {
+            strictRefresh: true,
+          });
+          if (!fresh.assistantEvents) return false;
+          const patched = updateEventInOutbox(fresh.assistantEvents, delivered);
+          if (patched === fresh.assistantEvents) return true;
+          const updated: MultiRepoMeta = {
+            ...fresh,
+            assistantEvents: patched,
+          };
+          await persistWorkspaceMetaWithRollback(handle, fresh, updated, params.operationName);
+          params.index.set(params.workspaceId, updated);
+          return true;
+        });
+      },
+    },
+  ).catch(() => {
+    // fail-open：事件权威条目已随主变更原子落盘，回执异步回写异常不影响主结果
   });
 }
 
@@ -4037,13 +4164,47 @@ export async function detachRepo(
     };
     const nextDetachedMembers = await appendDetachedMemberRecord(meta.detachedMembers, detachedRecord);
 
-    const nextMeta = MultiRepoMetaSchema.parse({ // 产出规范化新元数据快照
+    const draftNextMeta = MultiRepoMetaSchema.parse({ // 产出规范化新元数据快照
       ...meta,
       repos: meta.repos.filter((item) => item.id !== input.repoId), // 移除目标子仓
       detachedMembers: nextDetachedMembers, // 追加去重且有界（最多 10 条）的已拆仓记录
       reviewedHashes: nextReviewedHashes, // 写入已清理残留前缀的已阅映射确保 metaFingerprint 无污染
       serviceAuditLog: appendServiceAuditLog(meta.serviceAuditLog, auditEntry), // 滚动保留最近 50 条审计
     }); // 结束 nextMeta 构造
+
+    let nextMeta = draftNextMeta;
+    let detachedEventToDeliver: ReturnType<typeof appendEventToOutbox>["event"] | undefined;
+    if (isV2ManagedAssistantWorkspace(draftNextMeta)) {
+      const nowIso = new Date().toISOString();
+      const syncedState = await syncProjectStateWithRepos(draftNextMeta, {
+        workspaceId: input.workspaceId,
+        refreshStandards: false,
+      });
+      const withState: MultiRepoMeta = {
+        ...draftNextMeta,
+        ...(syncedState ? { projectState: syncedState } : {}),
+      };
+      const devAuth = syncedState?.owner.devAuthorization;
+      const appended = appendEventToOutbox(
+        withState,
+        {
+          dedupKey: `member_detached:${input.workspaceId}:${target.id}:${auditEntry.id}`,
+          kind: "member_detached",
+          workspaceId: input.workspaceId,
+          summary: `已移除成员仓库 ${target.alias}，已同步刷新项目上下文${devAuth?.status === "pending" && devAuth.requiredDirective ? `；最新范围确认指令：${devAuth.requiredDirective}` : ""}`,
+          devAuthorizationRequired: devAuth?.status !== "authorized",
+          payload: {
+            repoId: target.id,
+            alias: target.alias,
+            ...(devAuth?.scopeDigest ? { scopeDigest: devAuth.scopeDigest } : {}),
+            ...(devAuth?.requiredDirective ? { requiredDirective: devAuth.requiredDirective } : {}),
+          },
+        },
+        nowIso,
+      );
+      if (!appended.duplicate) detachedEventToDeliver = appended.event;
+      nextMeta = { ...withState, assistantEvents: appended.outbox };
+    }
 
     // 6. 冻结提交序 ①：先原子双写远端 metadata 与磁盘镜像（直接复用 39f3610 persistWorkspaceMetaWithRollback，任一失败中止且 worktree 完好）
     await persistWorkspaceMetaWithRollback(handle, meta, nextMeta, "detachRepo", opts.hooks?.beforeMirrorWrite); // 先双写持久层再动磁盘工作树
@@ -4093,10 +4254,29 @@ export async function detachRepo(
     }); // 结束结构化拓扑事件发射
 
     return {
-      workspaceId: input.workspaceId,
-      removedRepoId: input.repoId,
-      meta: nextMeta,
+      result: {
+        workspaceId: input.workspaceId,
+        removedRepoId: input.repoId,
+        meta: nextMeta,
+      },
+      pendingDelivery:
+        detachedEventToDeliver && nextMeta.assistantOrigin
+          ? { origin: nextMeta.assistantOrigin, event: detachedEventToDeliver }
+          : null,
     };
+  }).then(({ result, pendingDelivery }) => {
+    if (pendingDelivery) {
+      scheduleLockedAssistantEventDelivery({
+        paseo,
+        workspaceId: input.workspaceId,
+        origin: pendingDelivery.origin,
+        event: pendingDelivery.event,
+        index,
+        assistantEventHub: opts.assistantEventHub,
+        operationName: "detachRepo:deliveryReceipt",
+      });
+    }
+    return result;
   });
 }
 

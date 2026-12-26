@@ -395,7 +395,7 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
       id: "ws-planning",
       hostId,
       name: "plan-ws",
-      title: "只读探索 Apollo 回滚能力",
+      title: "只读探索配置中心回滚能力",
       createdAt: "2026-12-22T09:00:00.000Z",
     },
     {
@@ -485,7 +485,7 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
       keyOf("ws-provisioning"),
       makeBaseMeta({
         planningPhase: "provisioning",
-        melosIssueIdentifier: "BAOX-1091",
+        externalIssueIdentifier: "PROJ-1091",
         batchProgress: {
           txnId: "txn-run",
           status: "running",
@@ -500,7 +500,7 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
       keyOf("ws-delivered"),
       makeBaseMeta({
         planningPhase: "ready",
-        melosIssueIdentifier: "BAOX-1084",
+        externalIssueIdentifier: "PROJ-1084",
         devLeadSession: { agentId: "ag-lead-done", status: "active" },
         repos: [
           {
@@ -555,7 +555,7 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
           status: "idle",
           requiresAttention: true,
           attentionReason: "permission",
-          metadata: { "melos.issueIdentifier": "BAOX-1098" },
+          metadata: { "external.issueIdentifier": "PROJ-1098" },
         },
       ],
     ],
@@ -597,7 +597,7 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
     ["ws-perm", "ws-failed", "ws-proposal"],
     "等我处理组应按紧急度排序：权限审批(10) > 建仓失败(25) > 提案待确认(30)",
   );
-  assert.equal(byGroup.get("needs_me")?.[0]?.rightTag, "BAOX-1098");
+  assert.equal(byGroup.get("needs_me")?.[0]?.rightTag, "PROJ-1098");
   assert.equal(byGroup.get("needs_me")?.[2]?.targetAction, "open_planning");
   assert.equal(byGroup.get("needs_me")?.[2]?.targetAgentId, "ag-plan-1");
 
@@ -612,7 +612,7 @@ test("1. sidebar-task-flow 4 态归类、组内紧急度排序与路径零泄漏
     byGroup.get("delivered")?.map((c) => c.workspaceId),
     ["ws-delivered"],
   );
-  assert.equal(byGroup.get("delivered")?.[0]?.rightTag, "BAOX-1084");
+  assert.equal(byGroup.get("delivered")?.[0]?.rightTag, "PROJ-1084");
 
   assert.deepEqual(
     byGroup.get("discussing")?.map((c) => c.workspaceId),
@@ -816,14 +816,18 @@ test("3. attention-client 原子写入、权限 0o700/0o600、symlink 拒写、�
       else process.env[ATTENTION_BRIDGE_ENV_VAR] = prevBridgeEnv;
     }
 
-    // 回归 2（QA-W2-01）：escalateAfterSeconds 保留合法非负有限浮点数 [0, 86_400]（不截断 0.15 为 0）
+    // 提醒 v1 要求整数秒，非法延迟交给接收端按默认值处理，不得截断成 0 立即升级。
     const fractionalRes = await emitAttentionEvent(
       {
         priority: "P1",
         kind: "planning_proposal_ready",
         title: "小数秒延迟测试",
-        summary: "保留 0.15 秒延迟",
+        summary: "非法延迟不影响提醒投递",
         escalateAfterSeconds: 0.15,
+        actions: [
+          { id: "a".repeat(49), label: "超限", actionType: "dismiss", payload: {} },
+          { id: "a".repeat(48), label: "关闭", actionType: "dismiss", payload: {} },
+        ],
         dedupKey: "fractional_delay:ws-1:v1",
       },
       { bridgeDir, logger: { warn() {} } },
@@ -832,7 +836,8 @@ test("3. attention-client 原子写入、权限 0o700/0o600、symlink 拒写、�
     const fractionalParsed = JSON.parse(
       await fs.readFile(fractionalRes.filePath!, "utf8"),
     ) as AttentionBridgeEvent;
-    assert.equal(fractionalParsed.escalateAfterSeconds, 0.15);
+    assert.equal(fractionalParsed.escalateAfterSeconds, undefined);
+    assert.deepEqual(fractionalParsed.actions?.map((button) => button.id), ["a".repeat(48)]);
 
     const outOfRangeRes = await emitAttentionEvent(
       {
@@ -906,7 +911,7 @@ test("4. ai-session-planning 提案 P1 / 开工取消 / 建仓成功 P2 / 失败
     const started = await startAiSessionPlanning(
       paseo,
       settings,
-      { requirementText: "给 repo-alpha 补齐通知桥接", melosIssueId: "iss-1", melosIssueIdentifier: "BAOX-2001" },
+      { requirementText: "给 repo-alpha 补齐通知桥接", externalIssueId: "iss-1", externalIssueIdentifier: "PROJ-2001" },
       { registry, index, notifications: mockNotifications, attentionBridgeDir: attentionDir },
     );
 
@@ -942,7 +947,7 @@ test("4. ai-session-planning 提案 P1 / 开工取消 / 建仓成功 P2 / 失败
     assert.equal(p1Proposal.escalateAfterSeconds, 180);
     assert.equal(p1Proposal.dedupKey, `proposal_ready:${started.workspaceId}:v1`);
     assert.equal(p1Proposal.desktopStatus, "suppressed");
-    assert.equal(p1Proposal.issueIdentifier, "BAOX-2001");
+    assert.equal(p1Proposal.issueIdentifier, "PROJ-2001");
     assert.ok(p1Proposal.actions?.some((a) => a.actionType === "open_paseo"));
     assert.ok(p1Proposal.actions?.some((a) => a.actionType === "dismiss"));
 
@@ -973,7 +978,7 @@ test("4. ai-session-planning 提案 P1 / 开工取消 / 建仓成功 P2 / 失败
     assert.ok(p2Done, "建仓成功后必须写入 P2 workspace_provision_done");
     assert.equal(p2Done.priority, "P2");
     assert.equal(p2Done.dedupKey, `provision_done:${started.workspaceId}:${approved.txnId}`);
-    assert.equal(p2Done.issueIdentifier, "BAOX-2001");
+    assert.equal(p2Done.issueIdentifier, "PROJ-2001");
     assert.equal(p2Done.desktopStatus, "suppressed");
 
     // 确认没有任何中间进度（P3）写入信箱
@@ -1186,7 +1191,7 @@ test("5. CR P1-2: Lead 启动失败（devLeadSession.status === failed）仅发�
     const started = await startAiSessionPlanning(
       paseo,
       settings,
-      { requirementText: "验证 Lead 启动失败通知分流", melosIssueId: "iss-lead-1", melosIssueIdentifier: "BAOX-3009" },
+      { requirementText: "验证 Lead 启动失败通知分流", externalIssueId: "iss-lead-1", externalIssueIdentifier: "PROJ-3009" },
       { registry, index, notifications: mockNotifications, attentionBridgeDir: attentionDir },
     );
 
@@ -1235,7 +1240,7 @@ test("5. CR P1-2: Lead 启动失败（devLeadSession.status === failed）仅发�
     assert.equal(leadFailedEvt.escalateAfterSeconds, 180);
     assert.equal(leadFailedEvt.dedupKey, `dev_lead_failed:${started.workspaceId}:${approved.txnId}`);
     assert.equal(leadFailedEvt.workspaceId, started.workspaceId);
-    assert.equal(leadFailedEvt.issueIdentifier, "BAOX-3009");
+    assert.equal(leadFailedEvt.issueIdentifier, "PROJ-3009");
     assert.equal(leadFailedEvt.desktopStatus, "sent");
     assert.equal(leadFailedEvt.summary.includes("createAgentInWorkspace boom"), true, "应命中 createAgentInWorkspace 抛错分支");
     assert.equal(leadFailedEvt.summary.includes("/Users/alice"), false, "失败摘要必须脱敏家目录");

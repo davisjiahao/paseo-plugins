@@ -6,11 +6,11 @@ import { useAgent, useRpc, useSubscription, useWorkspace } from "@getpaseo/plugi
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import {
   approveAndCommitPlanRpc, cancelBatchAttachRpc, getPlanningStateRpc, listMultiRepoWorkspacesRpc,
-  recommendMelosProjectRpc, retryPlanningSessionRpc, unlockPlanningSessionRpc, watchPlanningProgressSubscription,
+  recommendExternalProjectRpc, retryPlanningSessionRpc, unlockPlanningSessionRpc, watchPlanningProgressSubscription,
 } from "../../shared/rpc";
 import {
   resolveWorkspacePlanningPhase,
-  type MultiRepoMeta, type PlanningProgressEvent, type RecommendMelosProjectOutput, type WorkspacePlanRepo,
+  type MultiRepoMeta, type PlanningProgressEvent, type RecommendExternalProjectOutput, type WorkspacePlanRepo,
 } from "../../shared/schema";
 import { MULTI_REPO_WORKSPACES_QUERY_KEY } from "../changes/diff-model";
 import { AbandonEmptyWorkspaceModal } from "./AbandonEmptyWorkspaceModal";
@@ -72,7 +72,7 @@ function PlanningChatBarActive({
   const unlockPlanningSession = useRpc(unlockPlanningSessionRpc);
   const cancelBatchAttach = useRpc(cancelBatchAttachRpc);
   const retryPlanningSession = useRpc(retryPlanningSessionRpc);
-  const recommendMelosProject = useRpc(recommendMelosProjectRpc);
+  const recommendExternalProject = useRpc(recommendExternalProjectRpc);
 
   const [viewState, setViewState] = useState<WorkspacePlanningViewState>(() => ({
     workspaceId,
@@ -88,16 +88,16 @@ function PlanningChatBarActive({
   const [collapsedProposal, setCollapsedProposal] = useState(false);
   const [failedFallbackToProposal, setFailedFallbackToProposal] = useState(false);
   const [manualOverrideConfirmed, setManualOverrideConfirmed] = useState(Boolean(initialMeta.pendingPlan?.manualOverrideConfirmed));
-  const [createMelosIssue, setCreateMelosIssue] = useState(true);
-  const [melosProjectAlias, setMelosProjectAlias] = useState("");
-  const [melosRecommend, setMelosRecommend] = useState<RecommendMelosProjectOutput | null>(null);
+  const [createExternalIssue, setCreateExternalIssue] = useState(true);
+  const [externalProjectAlias, setExternalProjectAlias] = useState("");
+  const [externalRecommend, setExternalRecommend] = useState<RecommendExternalProjectOutput | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [abandonModalOpen, setAbandonModalOpen] = useState(false);
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
   const activeWorkspaceIdRef = useRef(workspaceId);
-  const melosSeqRef = useRef(0);
+  const externalSeqRef = useRef(0);
   const syncStateRef = useRef<PlanningPanelSyncState>({ ...createPlanningPanelSyncState(workspaceId), viewState, hasInitialized: true });
 
   useEffect(() => {
@@ -155,44 +155,44 @@ function PlanningChatBarActive({
   const activeDraftRepos = useMemo(() => draftPlan?.repos ?? viewState.meta.pendingPlan?.repos ?? [], [draftPlan, viewState.meta.pendingPlan?.repos]);
   const selectedRepos = useMemo(() => activeDraftRepos.filter((r) => r.selected), [activeDraftRepos]);
   const selectedAliasesKey = useMemo(() => selectedRepos.map((r) => r.alias).sort().join("|"), [selectedRepos]);
-  const hasBoundMelos = Boolean(viewState.meta.melosIssueIdentifier);
+  const hasBoundExternal = Boolean(viewState.meta.externalIssueIdentifier);
   const workspaceTitle = workspaceSnap?.title?.trim() || viewState.meta.slug || workspaceId;
 
   useEffect(() => {
-    if (effectivePhase !== "proposal_ready" || hasBoundMelos || selectedRepos.length === 0) return;
-    const seq = ++melosSeqRef.current;
+    if (effectivePhase !== "proposal_ready" || hasBoundExternal || selectedRepos.length === 0) return;
+    const seq = ++externalSeqRef.current;
     const reqWorkspaceId = workspaceId;
     const repoAliases = selectedRepos.map((r) => r.alias.trim()).filter(Boolean);
     const repoPaths = selectedRepos.map((r) => r.repoRoot?.trim() ?? "").filter(Boolean);
     const summaryHint = viewState.meta.pendingPlan?.summary?.trim();
 
-    void recommendMelosProject({
+    void recommendExternalProject({
       ...(repoAliases.length > 0 ? { repoAliases } : {}),
       ...(repoPaths.length > 0 ? { repoPaths } : {}),
       ...(workspaceTitle ? { title: workspaceTitle } : {}),
       ...(summaryHint ? { requirementSummary: summaryHint.slice(0, 2000) } : {}),
     })
       .then((res) => {
-        if (!mountedRef.current || activeWorkspaceIdRef.current !== reqWorkspaceId || melosSeqRef.current !== seq) return;
-        setMelosRecommend(res);
+        if (!mountedRef.current || activeWorkspaceIdRef.current !== reqWorkspaceId || externalSeqRef.current !== seq) return;
+        setExternalRecommend(res);
         if (res.available) {
-          setMelosProjectAlias((prev) =>
+          setExternalProjectAlias((prev) =>
             prev && res.availableProjects.some((p) => p.alias === prev)
               ? prev
               : (res.recommendedProjectAlias ?? res.availableProjects[0]?.alias ?? ""),
           );
         } else {
-          setCreateMelosIssue(false);
+          setCreateExternalIssue(false);
         }
       })
       .catch(() => {
-        if (!mountedRef.current || activeWorkspaceIdRef.current !== reqWorkspaceId || melosSeqRef.current !== seq) return;
-        setMelosRecommend({ available: false, recommendedProjectAlias: null, confidence: "none", matchedRepos: [], availableProjects: [] });
-        setCreateMelosIssue(false);
+        if (!mountedRef.current || activeWorkspaceIdRef.current !== reqWorkspaceId || externalSeqRef.current !== seq) return;
+        setExternalRecommend({ available: false, recommendedProjectAlias: null, confidence: "none", matchedRepos: [], availableProjects: [] });
+        setCreateExternalIssue(false);
       });
-  }, [effectivePhase, hasBoundMelos, recommendMelosProject, selectedAliasesKey, selectedRepos, viewState.meta.pendingPlan?.summary, workspaceId, workspaceTitle]);
+  }, [effectivePhase, hasBoundExternal, recommendExternalProject, selectedAliasesKey, selectedRepos, viewState.meta.pendingPlan?.summary, workspaceId, workspaceTitle]);
 
-  const effectiveCreateMelos = !hasBoundMelos && selectedRepos.length > 0 && Boolean(melosRecommend?.available) && createMelosIssue;
+  const effectiveCreateExternal = !hasBoundExternal && selectedRepos.length > 0 && Boolean(externalRecommend?.available) && createExternalIssue;
 
   const runGuardedAction = useCallback(async (actionName: string, fn: () => Promise<void>) => {
     if (inFlightRef.current) return;
@@ -209,7 +209,7 @@ function PlanningChatBarActive({
   const handleConfirmPlan = useCallback(() => {
     const decision = buildPlanningConfirmSubmitDecision({
       workspaceId, meta: viewState.meta, draftRepos: activeDraftRepos,
-      manualOverrideConfirmed, createMelosIssue: effectiveCreateMelos, melosProjectAlias, melosIssueTitle: workspaceTitle,
+      manualOverrideConfirmed, createExternalIssue: effectiveCreateExternal, externalProjectAlias, externalIssueTitle: workspaceTitle,
     });
     if (decision.mode === "blocked") { toast.error(decision.reason); return; }
     const reqWorkspaceId = workspaceId;
@@ -235,8 +235,8 @@ function PlanningChatBarActive({
         }
         void queryClient.invalidateQueries({ queryKey: MULTI_REPO_WORKSPACES_QUERY_KEY });
         toast.show(
-          res.meta.melosIssueIdentifier && decision.payload.createMelosIssue
-            ? `已创建 ${res.meta.melosIssueIdentifier}，正在后台准备仓库...`
+          res.meta.externalIssueIdentifier && decision.payload.createExternalIssue
+            ? `已创建 ${res.meta.externalIssueIdentifier}，正在后台准备仓库...`
             : "已确认方案，正在后台准备仓库...",
           { variant: "info" },
         );
@@ -244,7 +244,7 @@ function PlanningChatBarActive({
         if (mountedRef.current) toast.error(sanitizePlanningError(err, "提交方案失败，请稍后重试"));
       }
     });
-  }, [activeDraftRepos, approveAndCommitPlan, effectiveCreateMelos, manualOverrideConfirmed, melosProjectAlias, queryClient, runGuardedAction, toast, unlockPlanningSession, viewState.meta, workspaceId, workspaceTitle]);
+  }, [activeDraftRepos, approveAndCommitPlan, effectiveCreateExternal, externalProjectAlias, manualOverrideConfirmed, queryClient, runGuardedAction, toast, unlockPlanningSession, viewState.meta, workspaceId, workspaceTitle]);
 
   const handleCancelBatch = useCallback(() => {
     const reqWorkspaceId = workspaceId;
@@ -398,7 +398,7 @@ function PlanningChatBarActive({
   }
 
   const externalLinkBlocked = Boolean(viewState.meta.pendingPlan?.externalLinkBlocked);
-  const availableMelosProjects = melosRecommend?.availableProjects ?? [];
+  const availableExternalProjects = externalRecommend?.availableProjects ?? [];
   const primaryLabel = busyAction === "confirm" ? "处理中..." : selectedRepos.length === 0 ? "确认跳过拉仓并解锁" : "确认并准备仓库";
 
   return (
@@ -455,48 +455,48 @@ function PlanningChatBarActive({
           </Pressable>
         ) : null}
 
-        <View testID="planning-melos-row" style={[styles.melosRow, { borderColor: `${theme.colors.accent}44`, backgroundColor: `${theme.colors.accent}10` }]}>
-          {hasBoundMelos ? (
-            <Text numberOfLines={1} style={[styles.melosText, { color: theme.colors.accent }]}>已关联 Melos 父单：{viewState.meta.melosIssueIdentifier}</Text>
+        <View testID="planning-external-issue-row" style={[styles.externalRow, { borderColor: `${theme.colors.accent}44`, backgroundColor: `${theme.colors.accent}10` }]}>
+          {hasBoundExternal ? (
+            <Text numberOfLines={1} style={[styles.externalText, { color: theme.colors.accent }]}>已关联外部父单：{viewState.meta.externalIssueIdentifier}</Text>
           ) : selectedRepos.length === 0 ? (
-            <Text numberOfLines={1} style={[styles.melosText, { color: theme.colors.foregroundMuted }]}>0 仓跳过拉仓（不自动创建 Melos 父单）</Text>
-          ) : melosRecommend?.available ? (
+            <Text numberOfLines={1} style={[styles.externalText, { color: theme.colors.foregroundMuted }]}>0 仓跳过拉仓（不自动创建外部父单）</Text>
+          ) : externalRecommend?.available ? (
             <>
-              <View style={styles.melosLeft}>
-                <Text numberOfLines={1} style={[styles.melosText, { color: theme.colors.accent }]}>同步创建 Melos 父单</Text>
-                {availableMelosProjects.length > 1 ? (
+              <View style={styles.externalLeft}>
+                <Text numberOfLines={1} style={[styles.externalText, { color: theme.colors.accent }]}>同步创建外部父单</Text>
+                {availableExternalProjects.length > 1 ? (
                   <Pressable
-                    testID="planning-melos-project-cycle-btn"
+                    testID="planning-external-project-cycle-btn"
                     accessibilityRole="button"
-                    accessibilityLabel="切换 Melos 项目"
-                    disabled={busyAction !== null || !createMelosIssue}
+                    accessibilityLabel="切换外部项目"
+                    disabled={busyAction !== null || !createExternalIssue}
                     onPress={() => {
-                      const idx = availableMelosProjects.findIndex((p) => p.alias === melosProjectAlias);
-                      const next = availableMelosProjects[(idx + 1) % availableMelosProjects.length];
-                      if (next) setMelosProjectAlias(next.alias);
+                      const idx = availableExternalProjects.findIndex((p) => p.alias === externalProjectAlias);
+                      const next = availableExternalProjects[(idx + 1) % availableExternalProjects.length];
+                      if (next) setExternalProjectAlias(next.alias);
                     }}
                     style={[styles.projectChip, { borderColor: `${theme.colors.accent}55` }]}
                   >
-                    <Text numberOfLines={1} style={[styles.projectChipText, { color: theme.colors.accent }]}>{melosProjectAlias || "选项目"} ▾</Text>
+                    <Text numberOfLines={1} style={[styles.projectChipText, { color: theme.colors.accent }]}>{externalProjectAlias || "选项目"} ▾</Text>
                   </Pressable>
-                ) : melosProjectAlias ? (
-                  <Text numberOfLines={1} style={[styles.melosProjectHint, { color: theme.colors.accent }]}>（项目: {melosProjectAlias}）</Text>
+                ) : externalProjectAlias ? (
+                  <Text numberOfLines={1} style={[styles.externalProjectHint, { color: theme.colors.accent }]}>（项目: {externalProjectAlias}）</Text>
                 ) : null}
               </View>
               <Pressable
-                testID="planning-melos-toggle-btn"
+                testID="planning-external-issue-toggle-btn"
                 accessibilityRole="switch"
-                accessibilityLabel="同步创建 Melos 父单开关"
-                accessibilityState={{ checked: effectiveCreateMelos }}
+                accessibilityLabel="同步创建外部父单开关"
+                accessibilityState={{ checked: effectiveCreateExternal }}
                 disabled={busyAction !== null}
-                onPress={() => setCreateMelosIssue((v) => !v)}
-                style={[styles.switchTrack, { backgroundColor: effectiveCreateMelos ? theme.colors.statusSuccess : theme.colors.surface2, borderColor: effectiveCreateMelos ? theme.colors.statusSuccess : theme.colors.border }]}
+                onPress={() => setCreateExternalIssue((v) => !v)}
+                style={[styles.switchTrack, { backgroundColor: effectiveCreateExternal ? theme.colors.statusSuccess : theme.colors.surface2, borderColor: effectiveCreateExternal ? theme.colors.statusSuccess : theme.colors.border }]}
               >
-                <View style={[styles.switchThumb, { backgroundColor: theme.colors.surface0, alignSelf: effectiveCreateMelos ? "flex-end" : "flex-start" }]} />
+                <View style={[styles.switchThumb, { backgroundColor: theme.colors.surface0, alignSelf: effectiveCreateExternal ? "flex-end" : "flex-start" }]} />
               </Pressable>
             </>
           ) : (
-            <Text numberOfLines={1} style={[styles.melosText, { color: theme.colors.foregroundMuted }]}>Melos 联动未就绪（可直接确认准备仓库）</Text>
+            <Text numberOfLines={1} style={[styles.externalText, { color: theme.colors.foregroundMuted }]}>外部工单联动未就绪（可直接确认准备仓库）</Text>
           )}
         </View>
 
@@ -552,10 +552,10 @@ const styles = StyleSheet.create({
   branchText: { fontSize: 11, fontWeight: "500" },
   warnRow: { flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1, borderRadius: 7, paddingHorizontal: 9, paddingVertical: 6 },
   warnText: { flex: 1, fontSize: 11 },
-  melosRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, borderWidth: 1, borderRadius: 7, paddingHorizontal: 10, paddingVertical: 7 },
-  melosLeft: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 },
-  melosText: { fontSize: 12, fontWeight: "500" },
-  melosProjectHint: { fontSize: 11, fontWeight: "600", flexShrink: 1 },
+  externalRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, borderWidth: 1, borderRadius: 7, paddingHorizontal: 10, paddingVertical: 7 },
+  externalLeft: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 },
+  externalText: { fontSize: 12, fontWeight: "500" },
+  externalProjectHint: { fontSize: 11, fontWeight: "600", flexShrink: 1 },
   projectChip: { borderWidth: 1, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2, flexShrink: 1 },
   projectChipText: { fontSize: 11, fontWeight: "600" },
   switchTrack: { width: 34, height: 18, borderRadius: 999, borderWidth: 1, padding: 2, justifyContent: "center", flexShrink: 0 },

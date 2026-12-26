@@ -4,7 +4,15 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  AssistantGetRepoStandardsInputSchema,
+  AssistantManageProjectInputSchema,
+  AssistantPlanWorkspaceInputSchema,
+  AssistantQueryWorkspaceInputSchema,
   StartAiSessionPlanningInputSchema,
+  type AssistantGetRepoStandardsInput,
+  type AssistantManageProjectInput,
+  type AssistantPlanWorkspaceInput,
+  type AssistantQueryWorkspaceInput,
   type StartAiSessionPlanningInput,
 } from "../shared/schema";
 import { expandHomeDir } from "./git-exec";
@@ -13,23 +21,53 @@ import { sanitizeSecrets } from "./secret-sanitizer";
 
 /**
  * 跨插件免宿主升级原子文件信箱桥接（消费端）：
- * 监听 `melos-hub` 写入的 `requests/req-<requestId>.json`，执行 fail-closed 校验后
+ * 监听授权外部插件写入的 `requests/req-<requestId>.json`，执行 fail-closed 校验后
  * 复用 `startAiSessionPlanning` 同源执行函数，并将结果原子写入 `responses/res-<requestId>.json`。
  */
 export const CLAIM_BRIDGE_ENV_VAR = "PASEO_MULTI_REPO_CLAIM_BRIDGE_DIR";
+export const CLAIM_BRIDGE_ALLOWED_CALLERS_ENV_VAR = "PASEO_CLAIM_BRIDGE_ALLOWED_CALLERS";
 export const CLAIM_BRIDGE_PROTOCOL_VERSION = 1;
-export const CLAIM_BRIDGE_CALLER_PLUGIN = "melos-hub";
+export const CLAIM_BRIDGE_HERMES_ASSISTANT_CALLER = "hermes-assistant";
+export const CLAIM_BRIDGE_CALLER_PLUGIN_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
 /**
- * 改动原因：放行 personal-assistants（Paseo Bots）与 paseo-bots（@oliexe/paseo-bots）经原子文件信箱触发多仓 AI 规划；
- * 业务背景：总控调度 Bot 需要通过受控桥接脚本一键拉起多仓选仓规划，同时保持未知调用方 fail-closed 拒收；
- * 影响范围：server/claim-bridge.ts 与 tests/claim-bridge.test.ts。
+ * 默认允许通过原子文件信箱触发多仓 AI 规划的受管插件白名单；
+ * 包含 `personal-assistants`、`paseo-bots`、`paseo-yuguang` 与常驻个人助理独立真实来源 `hermes-assistant`，
+ * 可通过 `options.allowedCallerPlugins` 或环境变量 `PASEO_CLAIM_BRIDGE_ALLOWED_CALLERS`（逗号分隔）扩展，
+ * 严禁放行未授权或含路径穿越的调用方标识。
  */
-export const CLAIM_BRIDGE_ALLOWED_CALLER_PLUGINS = new Set<string>([
-  CLAIM_BRIDGE_CALLER_PLUGIN,
+export const CLAIM_BRIDGE_DEFAULT_ALLOWED_CALLER_PLUGINS = new Set<string>([
   "personal-assistants",
   "paseo-bots",
-  "dchat-bridge",
+  "paseo-yuguang",
+  CLAIM_BRIDGE_HERMES_ASSISTANT_CALLER,
 ]);
+
+export function resolveAllowedClaimCallerPlugins(
+  explicitAllowed?: Iterable<string>,
+  envValue: string | undefined = process.env[CLAIM_BRIDGE_ALLOWED_CALLERS_ENV_VAR],
+): ReadonlySet<string> {
+  if (explicitAllowed !== undefined) {
+    const allowed = new Set<string>();
+    for (const raw of explicitAllowed) {
+      const normalized = typeof raw === "string" ? raw.trim() : "";
+      if (normalized && CLAIM_BRIDGE_CALLER_PLUGIN_REGEX.test(normalized)) {
+        allowed.add(normalized);
+      }
+    }
+    return allowed;
+  }
+
+  const merged = new Set<string>(CLAIM_BRIDGE_DEFAULT_ALLOWED_CALLER_PLUGINS);
+  if (typeof envValue === "string" && envValue.trim().length > 0) {
+    for (const part of envValue.split(",")) {
+      const normalized = part.trim();
+      if (normalized && CLAIM_BRIDGE_CALLER_PLUGIN_REGEX.test(normalized)) {
+        merged.add(normalized);
+      }
+    }
+  }
+  return merged;
+}
 export const CLAIM_BRIDGE_MAX_REQUEST_BYTES = 65_536;
 export const CLAIM_BRIDGE_DEFAULT_POLL_INTERVAL_MS = 500;
 export const CLAIM_BRIDGE_DEFAULT_STALE_TTL_MS = 120_000;
@@ -82,7 +120,12 @@ export interface ClaimBridgeLogger {
 
 export interface ClaimBridgeOptions<TResult = unknown> {
   bridgeDir?: string;
+  allowedCallerPlugins?: Iterable<string>;
   execute: (input: StartAiSessionPlanningInput) => Promise<TResult>;
+  executeAssistantPlan?: (input: AssistantPlanWorkspaceInput) => Promise<unknown>;
+  executeAssistantQuery?: (input: AssistantQueryWorkspaceInput) => Promise<unknown>;
+  executeAssistantStandards?: (input: AssistantGetRepoStandardsInput) => Promise<unknown>;
+  executeAssistantManage?: (input: AssistantManageProjectInput) => Promise<unknown>;
   nowFn?: () => Date;
   pollIntervalMs?: number;
   staleTtlMs?: number;
@@ -242,6 +285,7 @@ export function startClaimBridge<TResult = unknown>(
   const cleanupIntervalMs = options.cleanupIntervalMs ?? CLAIM_BRIDGE_DEFAULT_CLEANUP_INTERVAL_MS;
   const debounceMs = options.debounceMs ?? CLAIM_BRIDGE_DEFAULT_DEBOUNCE_MS;
   const maxRequestBytes = options.maxRequestBytes ?? CLAIM_BRIDGE_MAX_REQUEST_BYTES;
+  const allowedCallerPlugins = resolveAllowedClaimCallerPlugins(options.allowedCallerPlugins);
   const logger: ClaimBridgeLogger = options.logger ?? {
     warn: (message, err) => {
       if (err !== undefined) {
@@ -499,7 +543,8 @@ export function startClaimBridge<TResult = unknown>(
 
         if (
           typeof envelope.callerPlugin !== "string" ||
-          !CLAIM_BRIDGE_ALLOWED_CALLER_PLUGINS.has(envelope.callerPlugin)
+          !CLAIM_BRIDGE_CALLER_PLUGIN_REGEX.test(envelope.callerPlugin) ||
+          !allowedCallerPlugins.has(envelope.callerPlugin)
         ) {
           await writeErrorResponse(requestId, "INVALID_CALLER", "不支持的调用方插件标识");
           return;
@@ -517,6 +562,154 @@ export function startClaimBridge<TResult = unknown>(
 
         if (Date.parse(envelope.expiresAt) <= nowFn().getTime()) {
           await writeErrorResponse(requestId, "REQUEST_EXPIRED", "请求已过期，拒绝执行");
+          return;
+        }
+
+        const actionRaw = envelope.action;
+        const action = actionRaw === undefined ? "plan" : actionRaw;
+        if (action !== "plan" && action !== "query" && action !== "standards" && action !== "manage") {
+          await writeErrorResponse(requestId, "INVALID_ACTION", "不支持的桥接动作类型");
+          return;
+        }
+
+        if (envelope.callerPlugin === CLAIM_BRIDGE_HERMES_ASSISTANT_CALLER) {
+          if (action === "standards") {
+            if (!options.executeAssistantStandards) {
+              await writeErrorResponse(requestId, "UNSUPPORTED_ACTION", "当前消费端未启用逐仓规范取回能力");
+              return;
+            }
+            const validated = AssistantGetRepoStandardsInputSchema.safeParse(envelope.input);
+            if (!validated.success) {
+              await writeErrorResponse(requestId, "INVALID_INPUT", `请求参数校验失败: ${formatZodIssues(validated.error.issues)}`);
+              return;
+            }
+            if (validated.data.sourceKind !== CLAIM_BRIDGE_HERMES_ASSISTANT_CALLER) {
+              await writeErrorResponse(requestId, "CALLER_ORIGIN_MISMATCH", "调用方标识与 sourceKind 不一致");
+              return;
+            }
+            try {
+              const result = await options.executeAssistantStandards(validated.data);
+              await writeResponseAtomic(requestId, {
+                version: CLAIM_BRIDGE_PROTOCOL_VERSION,
+                requestId,
+                completedAt: nowFn().toISOString(),
+                ok: true,
+                result: result as TResult,
+              });
+            } catch (err) {
+              const errorCode = err instanceof ClaimBridgeError ? err.code : "EXECUTION_FAILED";
+              await writeErrorResponse(requestId, errorCode, sanitizeBridgeErrorText(err));
+            }
+            return;
+          }
+
+          if (action === "manage") {
+            if (!options.executeAssistantManage) {
+              await writeErrorResponse(requestId, "UNSUPPORTED_ACTION", "当前消费端未启用受控项目管理能力");
+              return;
+            }
+            const validated = AssistantManageProjectInputSchema.safeParse(envelope.input);
+            if (!validated.success) {
+              await writeErrorResponse(requestId, "INVALID_INPUT", `请求参数校验失败: ${formatZodIssues(validated.error.issues)}`);
+              return;
+            }
+            if (validated.data.sourceKind !== CLAIM_BRIDGE_HERMES_ASSISTANT_CALLER) {
+              await writeErrorResponse(requestId, "CALLER_ORIGIN_MISMATCH", "调用方标识与 sourceKind 不一致");
+              return;
+            }
+            try {
+              const result = await options.executeAssistantManage(validated.data);
+              await writeResponseAtomic(requestId, {
+                version: CLAIM_BRIDGE_PROTOCOL_VERSION,
+                requestId,
+                completedAt: nowFn().toISOString(),
+                ok: true,
+                result: result as TResult,
+              });
+            } catch (err) {
+              const errorCode = err instanceof ClaimBridgeError ? err.code : "EXECUTION_FAILED";
+              await writeErrorResponse(requestId, errorCode, sanitizeBridgeErrorText(err));
+            }
+            return;
+          }
+
+          if (action === "query") {
+            if (!options.executeAssistantQuery) {
+              await writeErrorResponse(requestId, "UNSUPPORTED_ACTION", "当前消费端未启用助理工作区查询能力");
+              return;
+            }
+            const validatedQuery = AssistantQueryWorkspaceInputSchema.safeParse(envelope.input);
+            if (!validatedQuery.success) {
+              const detail = formatZodIssues(validatedQuery.error.issues);
+              await writeErrorResponse(requestId, "INVALID_INPUT", `请求参数校验失败: ${detail}`);
+              return;
+            }
+            if (validatedQuery.data.sourceKind !== CLAIM_BRIDGE_HERMES_ASSISTANT_CALLER) {
+              await writeErrorResponse(requestId, "CALLER_ORIGIN_MISMATCH", "调用方标识与查询 sourceKind 不一致");
+              return;
+            }
+            try {
+              const result = await options.executeAssistantQuery(validatedQuery.data);
+              await writeResponseAtomic(requestId, {
+                version: CLAIM_BRIDGE_PROTOCOL_VERSION,
+                requestId,
+                completedAt: nowFn().toISOString(),
+                ok: true,
+                result: result as TResult,
+              });
+            } catch (err) {
+              const errorCode = err instanceof ClaimBridgeError ? err.code : "EXECUTION_FAILED";
+              await writeErrorResponse(requestId, errorCode, sanitizeBridgeErrorText(err));
+            }
+            return;
+          }
+
+          if (!options.executeAssistantPlan) {
+            await writeErrorResponse(requestId, "UNSUPPORTED_ACTION", "当前消费端未启用助理受限规划能力");
+            return;
+          }
+          const validatedAssistantPlan = AssistantPlanWorkspaceInputSchema.safeParse(envelope.input);
+          if (!validatedAssistantPlan.success) {
+            const detail = formatZodIssues(validatedAssistantPlan.error.issues);
+            await writeErrorResponse(requestId, "INVALID_INPUT", `请求参数校验失败: ${detail}`);
+            return;
+          }
+          if (validatedAssistantPlan.data.origin.sourceKind !== CLAIM_BRIDGE_HERMES_ASSISTANT_CALLER) {
+            await writeErrorResponse(requestId, "CALLER_ORIGIN_MISMATCH", "调用方标识与 origin.sourceKind 不一致");
+            return;
+          }
+          try {
+            const result = await options.executeAssistantPlan(validatedAssistantPlan.data);
+            await writeResponseAtomic(requestId, {
+              version: CLAIM_BRIDGE_PROTOCOL_VERSION,
+              requestId,
+              completedAt: nowFn().toISOString(),
+              ok: true,
+              result: result as TResult,
+            });
+          } catch (err) {
+            const errorCode = err instanceof ClaimBridgeError ? err.code : "EXECUTION_FAILED";
+            await writeErrorResponse(requestId, errorCode, sanitizeBridgeErrorText(err));
+          }
+          return;
+        }
+
+        if (action !== "plan") {
+          await writeErrorResponse(requestId, "INVALID_ACTION", "该调用方仅允许发起规划动作");
+          return;
+        }
+
+        if (
+          envelope.input &&
+          typeof envelope.input === "object" &&
+          "assistantOrigin" in envelope.input &&
+          (envelope.input as Record<string, unknown>).assistantOrigin !== undefined
+        ) {
+          await writeErrorResponse(
+            requestId,
+            "ASSISTANT_ORIGIN_FORBIDDEN",
+            "旧非助理规划桥接入口禁止携带 assistantOrigin，请改用助理专用入口 assistant_plan",
+          );
           return;
         }
 

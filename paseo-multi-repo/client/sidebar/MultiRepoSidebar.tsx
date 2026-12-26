@@ -21,9 +21,9 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
-  getDchatTwinSidebarSummaryRpc,
+  getAssistantSummaryRpc,
   getExternalTaskFeedRpc,
-  getMelosWatchBindingsRpc,
+  getExternalWatchBindingsRpc,
   listMultiRepoWorkspacesRpc,
   requestExternalTaskOpenRpc,
   resolveGitProjectsRpc,
@@ -112,18 +112,14 @@ import { GlobalNavRail } from "./GlobalNavRail"; // V4：最左侧固定 40px �
 import {
   DAILY_CATEGORY_META_KEY,
   TASK_TRACK_META_KEY,
-  buildDchatTwinSurfaceUrl,
   buildTaskFlowModel,
-  clearPendingDchatTwinNav,
-  DCHAT_TWIN_PENDING_NAV_KEY,
-  dispatchDchatTwinNavEvent,
   isManagedBotPathHint,
   mergeTaskFlowWorkspaces,
-  writePendingDchatTwinNav,
   type DailyCategory,
   type TaskFlowCard,
   type TaskTrack,
 } from "../../shared/sidebar-task-flow";
+import type { OpenTarget } from "../../shared/source-adapter-v1";
 import { TaskFlowSidebar } from "./TaskFlowSidebar";
 import { buildWorkspaceCwdConflictMap, type CwdConflictInfo } from "./cwd-conflict";
 import { BotsUnifiedSection } from "./BotsAndTeamsSidebarSection"; // V4：统一工作台单列（Bots + 项目工作区）
@@ -236,7 +232,8 @@ import {
 } from "./sidebar-model";
 
 const EMPTY_HOSTS: readonly PluginHostSummary[] = [];
-const DCHAT_TWIN_SUMMARY_QUERY_KEY = ["multi-repo", "dchat-twin-summary"] as const;
+const ASSISTANT_SUMMARY_QUERY_KEY = ["multi-repo", "assistant-summary"] as const;
+const VENDOR_ISSUE_META_KEY_RE = /^[a-z][a-z0-9_-]{0,31}\.(?:issueId|issueIdentifier)$/i;
 const EMPTY_ACTIVE_SELECTION_EXPANSION: ActiveSelectionExpansionResult = { // 改动原因：定义冻结空选中穿透集合常量；业务背景：搜索态短路复用避免无关对象分配（TC-SSF001-08）；影响范围：MultiRepoSidebar.tsx
   projectGroupKeys: new Set<string>(), // 空单仓项目分组集合
   multiWorkspaceKeys: new Set<string>(), // 空多仓工作区集合
@@ -265,8 +262,11 @@ export interface MultiRepoSidebarProps extends PluginSidebarViewProps {
   ) => void;
   /** 需求 5：Bot 详情抽屉进入本插件内置完整配置页兜底入口。 */
   readonly onOpenBotConfigScreen?: (botId: string) => void;
-  /** 可选：打开 Work Hub DChat收件箱回调（缺省走 Web URL 参数路由或降级点击 Work Hub 导航项）。 */
-  readonly onOpenDchatTwin?: (dchatItemId?: string, summaryHostId?: string) => Promise<void> | void;
+  /** 可选：跨插件安全跳转回调（校验 `paseo://` / `https://` 后调用宿主 `openExternalUrl`）。 */
+  readonly onOpenAssistantTarget?: (
+    openTarget: OpenTarget,
+    summaryHostId?: string,
+  ) => Promise<void> | void;
 }
 
 const QUICK_CREATE_LOCK_MS = 3_000; // 改动原因：MOB001-T02 定义 #8 快捷创建后置跳转失败防重送锁时长（3000ms）；业务背景：创建落盘后 3 秒内同 key 重复点击不重发创建 RPC；影响范围：executeQuickCreateSessionFlow
@@ -292,21 +292,15 @@ export function navigateAndDismiss( // 导出供单测与 MultiRepoSidebar 共�
 } // 结束 navigateAndDismiss
 
 /**
- * 改动原因：CR P2-S2 普通点击侧栏外部入口前主动清理残留未送达的 D-Chat 直达意图，
- * 避免宿主按钮重渲染吞掉点击后 10s 内普通点击 Work Hub 误消费旧意图；直达分支显式传 preservePendingDchatNav=true 保留。
+ * 触发宿主左侧外部导航栏选中态切换与点击转发。
  */
 export function runExternalNavSelection(
   item: Pick<GlobalNavRailItem, "id" | "triggerClick">,
   options: {
-    readonly preservePendingDchatNav: boolean;
-    readonly hostGlobal: Record<string, unknown>;
     readonly onActivate: (itemId: string) => void;
     readonly onRescan?: () => void;
   },
 ): boolean {
-  if (!options.preservePendingDchatNav) {
-    clearPendingDchatTwinNav(options.hostGlobal);
-  }
   options.onActivate(item.id);
   const clickResult: unknown = item.triggerClick();
   options.onRescan?.();
@@ -476,7 +470,7 @@ interface SidebarWorkspaceItem extends WorkspaceLike {
   readonly ref: WorkspaceRef;
   readonly createdAt: string | null;
   readonly lastPromptAt: string | null; // 改动原因：投影 SDK 工作区最近提示时间供最近活跃排序复用；业务背景：侧栏可配置排序；影响范围：MultiRepoSidebar
-  readonly metadata?: Readonly<Record<string, unknown>>; // V2 双轨侧栏：仅投影 taskTrack/dailyCategory/melos/botId 等低频字段，避免 reviewedHashes 抖动
+  readonly metadata?: Readonly<Record<string, unknown>>; // V2 双轨侧栏：仅投影 taskTrack/dailyCategory/external/botId 等低频字段，避免 reviewedHashes 抖动
 }
 
 interface SidebarAgentItem extends AgentLike {
@@ -2159,7 +2153,7 @@ function NestedChildWorkspaceBranch({
                 </Text>
               </View>
             ) : null}
-            {isMulti && entry.meta?.melosIssueIdentifier ? (
+            {isMulti && entry.meta?.externalIssueIdentifier ? (
               <View
                 style={{
                   borderRadius: 4,
@@ -2171,7 +2165,7 @@ function NestedChildWorkspaceBranch({
                 }}
               >
                 <Text numberOfLines={1} style={{ fontSize: 10, color: palette.accent }}>
-                  {entry.meta.melosIssueIdentifier}
+                  {entry.meta.externalIssueIdentifier}
                 </Text>
               </View>
             ) : null}
@@ -2976,7 +2970,7 @@ export function MultiRepoWorkspaceSection({
             {meta.repos.length} repos
           </Text>
         </View>
-        {meta.melosIssueIdentifier ? (
+        {meta.externalIssueIdentifier ? (
           <View
             style={{
               borderRadius: 4,
@@ -2989,7 +2983,7 @@ export function MultiRepoWorkspaceSection({
             }}
           >
             <Text numberOfLines={1} style={{ fontSize: 10, color: palette.accent }}>
-              {meta.melosIssueIdentifier}
+              {meta.externalIssueIdentifier}
             </Text>
           </View>
         ) : null}
@@ -4990,7 +4984,7 @@ export function MultiRepoSidebar({
   onOpenChangesPanel,
   onOpenExternalPanel,
   onOpenBotConfigScreen,
-  onOpenDchatTwin,
+  onOpenAssistantTarget,
 }: MultiRepoSidebarProps) {
   const palette = useMemo(() => createAtriumPalette(theme.colors), [theme.colors]);
   const uiState = useUiStore();
@@ -5082,10 +5076,8 @@ export function MultiRepoSidebar({
   }, [hideHostNav, sidebarShellMode]);
 
   const selectExternalNavItem = useCallback(
-    (item: GlobalNavRailItem, preservePendingDchatNav: boolean): boolean =>
+    (item: GlobalNavRailItem): boolean =>
       runExternalNavSelection(item, {
-        preservePendingDchatNav: preservePendingDchatNav || !hasWebDomAccess,
-        hostGlobal: globalThis as Record<string, unknown>,
         onActivate: (itemId) => {
           setClickedExternalId(itemId);
           setExternalPluginActive(true);
@@ -5096,12 +5088,12 @@ export function MultiRepoSidebar({
           setTimeout(() => hostNavRailController.current?.rescan(), 120);
         },
       }),
-    [hasWebDomAccess],
+    [],
   );
 
   const handleSelectExternalNavItem = useCallback(
     (item: GlobalNavRailItem) => {
-      selectExternalNavItem(item, false);
+      selectExternalNavItem(item);
     },
     [selectExternalNavItem],
   );
@@ -5118,16 +5110,16 @@ export function MultiRepoSidebar({
   const retryPlanningSession = useRpc(retryPlanningSessionRpc);
   const startAiSessionPlanning = useRpc(startAiSessionPlanningRpc);
   const listBotsAndTeams = useRpc(listBotsAndTeamsRpc);
-  const getDchatTwinSidebarSummary = useRpc(getDchatTwinSidebarSummaryRpc);
+  const getAssistantSummary = useRpc(getAssistantSummaryRpc);
   const createBot = useRpc(createBotRpc);
   const createBotSession = useRpc(createBotSessionRpc);
   const updateBot = useRpc(updateBotRpc);
-  const getMelosWatchBindings = useRpc(getMelosWatchBindingsRpc);
+  const getExternalWatchBindings = useRpc(getExternalWatchBindingsRpc);
   const getExternalTaskFeed = useRpc(getExternalTaskFeedRpc);
   const requestExternalTaskOpen = useRpc(requestExternalTaskOpenRpc);
   const startingTaskFlowRef = useRef(false);
   const retryingPlanningKeysRef = useRef<Set<string>>(new Set());
-  const dchatTwinOpenSeqRef = useRef(0);
+  const assistantTargetOpenSeqRef = useRef(0);
   const queryClient = useQueryClient();
   const toast = useToast();
 
@@ -5178,16 +5170,20 @@ export function MultiRepoSidebar({
   );
   // 只使用当前侧栏已确认的 self，不允许在点击后另查主机并沿用旧空绑定。
   const assistantHostId = hostDirectoryQuery.data?.self?.serverId?.trim() || null;
-  // 两个视图共用本机只读摘要，切换视图不重建订阅。
-  const dchatTwinSummaryQuery = useQuery({
-    queryKey: [...DCHAT_TWIN_SUMMARY_QUERY_KEY, assistantHostId],
+  // 两个视图共用余光 v1.1 本机只读摘要，切换视图不重建订阅。
+  const assistantSummaryQuery = useQuery({
+    queryKey: [...ASSISTANT_SUMMARY_QUERY_KEY, assistantHostId],
     enabled: Boolean(assistantHostId),
     queryFn: async () => {
       try {
-        const res = await getDchatTwinSidebarSummary({});
-        return res && res.version === 1 && Array.isArray(res.urgentItems) ? res : null;
+        return await getAssistantSummary({ hostId: assistantHostId ?? undefined });
       } catch {
-        return null;
+        return {
+          installState: "unavailable" as const,
+          summary: null,
+          reason: "rpc_failed",
+          hostId: assistantHostId ?? undefined,
+        };
       }
     },
     staleTime: 30_000,
@@ -5432,10 +5428,10 @@ export function MultiRepoSidebar({
         for (const key of [
           "paseo.taskTrack",
           "paseo.dailyCategory",
-          "melos.issueId",
-          "melos.issueIdentifier",
-          "melosIssueId",
-          "melosIssueIdentifier",
+          "external.issueId",
+          "external.issueIdentifier",
+          "externalIssueId",
+          "externalIssueIdentifier",
           "botId",
           "paseo.botId",
           "paseoBotsId",
@@ -5443,6 +5439,15 @@ export function MultiRepoSidebar({
         ]) {
           const val = rawMeta[key];
           if (typeof val === "string" && val.trim().length > 0) {
+            taskFlowMeta[key] = val.trim();
+          }
+        }
+        for (const [key, val] of Object.entries(rawMeta)) {
+          if (
+            VENDOR_ISSUE_META_KEY_RE.test(key) &&
+            typeof val === "string" &&
+            val.trim().length > 0
+          ) {
             taskFlowMeta[key] = val.trim();
           }
         }
@@ -5510,10 +5515,10 @@ export function MultiRepoSidebar({
         for (const key of [
           "paseo.taskTrack",
           "paseo.dailyCategory",
-          "melos.issueId",
-          "melos.issueIdentifier",
-          "melosIssueId",
-          "melosIssueIdentifier",
+          "external.issueId",
+          "external.issueIdentifier",
+          "externalIssueId",
+          "externalIssueIdentifier",
           "botId",
           "paseo.botId",
           "paseoBotsId",
@@ -5521,6 +5526,15 @@ export function MultiRepoSidebar({
         ]) {
           const val = rawMeta[key];
           if (typeof val === "string" && val.trim().length > 0) {
+            taskFlowMeta[key] = val.trim();
+          }
+        }
+        for (const [key, val] of Object.entries(rawMeta)) {
+          if (
+            VENDOR_ISSUE_META_KEY_RE.test(key) &&
+            typeof val === "string" &&
+            val.trim().length > 0
+          ) {
             taskFlowMeta[key] = val.trim();
           }
         }
@@ -5701,15 +5715,15 @@ export function MultiRepoSidebar({
     staleTime: 60_000, // 已有顶层 watchTopologySubscription 实时失效缓存，延长 staleTime 减少焦点切换重复全量分页拉取
   });
 
-  // 兜底只读投影本机 smartspace-bridge/melos-watch-state.json（fail-open，仅返回安全单号映射）
-  const melosWatchBindingsQuery = useQuery({
-    queryKey: ["multiRepo", "melosWatchBindings", currentHostId ?? "unknown"],
-    queryFn: () => getMelosWatchBindings({}),
+  // 兜底只读投影本机 external-task-watch/*.json（fail-open，仅返回安全单号映射）
+  const externalWatchBindingsQuery = useQuery({
+    queryKey: ["multiRepo", "externalWatchBindings", currentHostId ?? "unknown"],
+    queryFn: () => getExternalWatchBindings({}),
     enabled: Boolean(currentHostId),
     staleTime: 30_000,
   });
 
-  // Phase B2：只读拉取并按 Host+代次隔离订阅外部任务源（如 Melos 全空间活跃单），fail-open 不影响既有任务流
+  // Phase B2：只读拉取并按 Host+代次隔离订阅多源外部只读活跃任务，fail-open 不影响既有任务流
   const externalTaskFeedQuery = useQuery({
     queryKey: ["multiRepo", "externalTaskFeed", currentHostId ?? "unknown"],
     queryFn: () => getExternalTaskFeed({}),
@@ -7169,10 +7183,10 @@ export function MultiRepoSidebar({
         ...(matchedBot.defaultTrack ? { botDefaultTrack: matchedBot.defaultTrack } : {}),
       };
     });
-    const melosWatchBindings = melosWatchBindingsQuery.data
+    const externalWatchBindings = externalWatchBindingsQuery.data
       ? {
-          byWorkspaceId: melosWatchBindingsQuery.data.byWorkspaceId,
-          byAgentId: melosWatchBindingsQuery.data.byAgentId,
+          byWorkspaceId: externalWatchBindingsQuery.data.byWorkspaceId,
+          byAgentId: externalWatchBindingsQuery.data.byAgentId,
           hostId: currentHostId,
         }
       : undefined;
@@ -7189,7 +7203,7 @@ export function MultiRepoSidebar({
       chatWorkspaceKeys,
       botsWorkspaceKeys,
       managedBotDirs,
-      melosWatchBindings,
+      externalWatchBindings,
       externalTasks,
       cwdConflictByWorkspaceKey,
     });
@@ -7201,9 +7215,9 @@ export function MultiRepoSidebar({
     currentHostId,
     effectiveBotsState.effectiveBots,
     externalTasks,
+    externalWatchBindingsQuery.data,
     localBotWorkspaceEntries,
     managedBotDirs,
-    melosWatchBindingsQuery.data,
     multiRepoMap,
     sidebarModel.botsEntries,
     sidebarModel.chatEntries,
@@ -7457,142 +7471,51 @@ export function MultiRepoSidebar({
     ],
   );
 
-  // 打开 Work Hub DChat轨道：原生直达仅在打开成功后收起抽屉一次，失败时绝不静默跳默认看板
-  const handleOpenDchatTwin = useCallback(
-    (dchatItemId?: string) => {
+  // 跨插件安全跳转：仅对余光 v1.1 合法 OpenTarget 执行受控跳转，成功后收起抽屉，失败不静默降级
+  const handleOpenAssistantTarget = useCallback(
+    (openTarget: OpenTarget, summaryHostId?: string) => {
       if (assistantHostId && currentHostIdRef.current !== assistantHostId) return;
-      const workHubNavItem = globalNavItems.find(
-        (item) =>
-          Boolean(item.testId?.toLowerCase().startsWith("plugin-sidebar-melos-hub-")) ||
-          /^work hub(?:\s|$)/i.test(item.label.trim()),
-      );
-      const runFallback = (afterOpenFailure: boolean) => {
-        if (hasWebDomAccess) {
-          const g = globalThis as {
-            readonly location?: { readonly pathname?: string };
-            readonly history?: {
-              readonly pushState?: (state: unknown, title: string, url: string) => void;
-            };
-            readonly dispatchEvent?: (event: unknown) => boolean;
-            readonly PopStateEvent?: new (type: string) => unknown;
-            readonly Event?: new (type: string) => unknown;
-            [key: string]: unknown;
-          };
-          // 写入短时效跨插件一次性意图（10s TTL，melos-board 挂载或收到事件后立即清除），
-          // 解决 Electron 桌面端非 /h/<hostId> pathname 及宿主侧栏按钮无 params 直落默认看板的问题
-          writePendingDchatTwinNav(g, dchatItemId);
-          // 前台工作台会同步取走意图。再次点宿主入口会新开默认看板，盖住已选中的详情。
-          dispatchDchatTwinNavEvent(g);
-          if (g[DCHAT_TWIN_PENDING_NAV_KEY] === undefined) {
-            navigateAndDismiss(() => {}, dismiss, layout);
-            return;
-          }
-          if (workHubNavItem) {
-            try {
-              navigateAndDismiss(
-                () => {
-                  if (!selectExternalNavItem(workHubNavItem, true)) {
-                    throw new Error("work hub nav click returned false");
-                  }
-                },
-                dismiss,
-                layout,
-              );
-              return;
-            } catch {
-              // 侧栏主入口点击异常或明确失败时继续降级至 URL 跳转
-            }
-          }
-          const targetUrl = buildDchatTwinSurfaceUrl(g.location?.pathname, dchatItemId);
-          if (workHubNavItem && targetUrl && typeof g.history?.pushState === "function" && typeof g.dispatchEvent === "function") {
-            try {
-              navigateAndDismiss(
-                () => {
-                  g.history!.pushState!(null, "", targetUrl);
-                  const event =
-                    typeof g.PopStateEvent === "function"
-                      ? new g.PopStateEvent("popstate")
-                      : typeof g.Event === "function"
-                        ? new g.Event("popstate")
-                        : null;
-                  if (event) {
-                    g.dispatchEvent!(event);
-                  }
-                  dispatchDchatTwinNavEvent(g);
-                },
-                dismiss,
-                layout,
-              );
-              setExternalPluginActive(true);
-              queueMicrotask(() => hostNavRailController.current?.rescan());
-              setTimeout(() => hostNavRailController.current?.rescan(), 120);
-              return;
-            } catch {
-              // URL 导航失败时继续降级至提示
-            }
-          }
-          // 未能触发任何导航路径时立即清理未送达意图，防止后续手动点击 Work Hub 误跳
-          clearPendingDchatTwinNav(g);
-        }
-        // 原生端无 Web DOM 无法通过 pending 意图或 URL 参数直达分身，禁止静默点击默认 Work Hub 看板或收起抽屉
-        if (afterOpenFailure) {
-          toast.show("未能打开待办，请前往 Work Hub → 任务流 → DChat 智能助理收件箱", {
-            variant: "error",
-          });
-          return;
-        }
-        toast.show(
-          hasWebDomAccess
-            ? "未找到待办入口，请确认 Work Hub 可用后进入任务流 → DChat 智能助理收件箱"
-            : "请在 Work Hub → 任务流 → DChat 智能助理收件箱查看待办",
-          { variant: hasWebDomAccess ? "info" : "error" },
-        );
-      };
-
-      if (onOpenDchatTwin) {
-        const seq = ++dchatTwinOpenSeqRef.current;
-        let openResult: Promise<void> | void;
-        try {
-          openResult = onOpenDchatTwin(dchatItemId, assistantHostId ?? undefined);
-        } catch {
-          // 同步异常：不收起抽屉，按目标降级或弹出明确错误指引
-          runFallback(true);
-          return;
-        }
-        if (
-          openResult &&
-          (typeof openResult === "object" || typeof openResult === "function") &&
-          typeof (openResult as PromiseLike<unknown>).then === "function"
-        ) {
-          // 异步打开在 settle 前严禁收起抽屉；以 seq 防止旧请求覆盖新点击结果
-          void Promise.resolve(openResult).then(
-            () => {
-              if (!isMountedRef.current || seq !== dchatTwinOpenSeqRef.current) return;
-              navigateAndDismiss(() => {}, dismiss, layout);
-            },
-            () => {
-              if (!isMountedRef.current || seq !== dchatTwinOpenSeqRef.current) return;
-              runFallback(true);
-            },
-          );
-          return;
-        }
-        navigateAndDismiss(() => {}, dismiss, layout);
+      if (!onOpenAssistantTarget) {
+        toast.show("当前宿主未提供跨插件跳转能力，请在来源工作台查看", {
+          variant: "info",
+        });
         return;
       }
-
-      runFallback(false);
+      const seq = ++assistantTargetOpenSeqRef.current;
+      let openResult: Promise<void> | void;
+      try {
+        openResult = onOpenAssistantTarget(
+          openTarget,
+          summaryHostId ?? assistantHostId ?? undefined,
+        );
+      } catch {
+        toast.show("无法打开目标事项，请检查来源工作台连接或目标链接", {
+          variant: "error",
+        });
+        return;
+      }
+      if (
+        openResult &&
+        (typeof openResult === "object" || typeof openResult === "function") &&
+        typeof (openResult as PromiseLike<unknown>).then === "function"
+      ) {
+        void Promise.resolve(openResult).then(
+          () => {
+            if (!isMountedRef.current || seq !== assistantTargetOpenSeqRef.current) return;
+            navigateAndDismiss(() => {}, dismiss, layout);
+          },
+          () => {
+            if (!isMountedRef.current || seq !== assistantTargetOpenSeqRef.current) return;
+            toast.show("无法打开目标事项，请检查来源工作台连接或目标链接", {
+              variant: "error",
+            });
+          },
+        );
+        return;
+      }
+      navigateAndDismiss(() => {}, dismiss, layout);
     },
-    [
-      dismiss,
-      globalNavItems,
-      hasWebDomAccess,
-      layout,
-      assistantHostId,
-      onOpenDchatTwin,
-      selectExternalNavItem,
-      toast,
-    ],
+    [assistantHostId, dismiss, layout, onOpenAssistantTarget, toast],
   );
 
   // V4 状态 A：点击最左侧顶部「工作台」图标 -> 立即清除外部激活态、重新展开第二列，若停留在外部插件页则同步切回工作台主视图
@@ -8005,8 +7928,8 @@ export function MultiRepoSidebar({
             state={personalAssistantState}
             viewMode={uiState.sidebarViewMode}
             sessions={assistantRows.sessions}
-            dchatTwinSummary={dchatTwinSummaryQuery.data ?? null}
-            onOpenDchatTwin={handleOpenDchatTwin}
+            assistantSummary={assistantSummaryQuery.data ?? null}
+            onOpenAssistantTarget={handleOpenAssistantTarget}
             activeAgentKey={activeAgentKey}
             openingAssistantSession={openingAssistantSession}
             canCreateAssistantSession={canCreateAssistantSession}
@@ -8090,8 +8013,8 @@ export function MultiRepoSidebar({
                 handleOpenTaskFlowAgent(session.hostId, session.agentId)
               }
               onSwitchToRepos={() => setSidebarViewMode("repos")}
-              dchatTwinSummary={dchatTwinSummaryQuery.data ?? null}
-              onOpenDchatTwin={handleOpenDchatTwin}
+              assistantSummary={assistantSummaryQuery.data ?? null}
+              onOpenAssistantTarget={handleOpenAssistantTarget}
             />
           </View>
           <View style={{flex:1,minHeight:0,display:uiState.sidebarViewMode==="repos"?"flex":"none"}}>

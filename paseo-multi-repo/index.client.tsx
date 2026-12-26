@@ -28,8 +28,9 @@ import {
   type PlanningChatFooterItemProps,
   type PlanningComposerPillItemProps,
 } from "./client/wizard/PlanningChatBar";
-import { hasWebDom, isMobileOrCompact } from "./shared/layout";
-import { buildDchatTwinExternalUrl } from "./shared/sidebar-task-flow";
+import { isMobileOrCompact } from "./shared/layout";
+import { resolveOpenTargetUrl } from "./shared/sidebar-task-flow";
+import type { OpenTarget } from "./shared/source-adapter-v1";
 
 export const CREATE_MULTI_REPO_SCREEN_ID = "create-multi-repo";
 export const MULTI_REPO_SETTINGS_SCREEN_ID = "multi-repo-settings";
@@ -39,7 +40,7 @@ export const BOT_CONFIG_SCREEN_ID = "bot-config";
 export const PLANNING_CHAT_FOOTER_ITEM_ID = "multi-repo-planning-bar";
 export const PLANNING_COMPOSER_PILL_ITEM_ID = "multi-repo-planning-status";
 
-export interface OpenDchatTwinScreenHost {
+export interface OpenAssistantTargetHost {
   readonly openExternalUrl?: unknown;
   readonly serverId?: unknown;
   readonly hostId?: unknown;
@@ -47,20 +48,19 @@ export interface OpenDchatTwinScreenHost {
   readonly openScreen?: unknown;
 }
 
-export interface OpenDchatTwinScreenOptions {
+export interface OpenAssistantTargetOptions {
   readonly hostId?: string | null;
   readonly navSeq?: number;
 }
 
 /**
- * 探测并调用宿主 `openExternalUrl` 打开 `paseo://h/<hostId>/plugin/melos-hub/surface/melos-board?param.*`。
- * 宿主 `client.openScreen` 硬绑定调用方插件（`paseo-multi-repo`）且忽略 `pluginId`，
- * 故缺 `hostId` 或缺 `openExternalUrl` 时直接抛出交由 `MultiRepoSidebar` 降级，不再盲调必错的跨插件 `openScreen`。
+ * 校验余光 v1.1 `OpenTarget` 并通过宿主 `openExternalUrl` 执行受控安全跳转：
+ * 仅放行结构校验通过的 `paseo://` 与 `https://`，严格拦截 `javascript:`/`file:`/`data:` 与路径穿越。
  */
-export function openDchatTwinScreen(
-  host: OpenDchatTwinScreenHost,
-  dchatItemId?: string,
-  options?: OpenDchatTwinScreenOptions,
+export function openAssistantTarget(
+  host: OpenAssistantTargetHost,
+  openTarget: OpenTarget | null | undefined,
+  options?: OpenAssistantTargetOptions,
 ): Promise<void> | void {
   const rawHostId =
     typeof options?.hostId === "string" && options.hostId.trim()
@@ -70,9 +70,9 @@ export function openDchatTwinScreen(
         : typeof host.hostId === "string" && host.hostId.trim()
           ? host.hostId.trim()
           : null;
-  const externalUrl = buildDchatTwinExternalUrl(rawHostId, dchatItemId, options?.navSeq);
-  if (!externalUrl) {
-    throw new Error("缺少有效 hostId，无法构造跨插件 DChat 智能助理收件箱直达链接");
+  const targetUrl = resolveOpenTargetUrl(openTarget, rawHostId, options?.navSeq);
+  if (!targetUrl) {
+    throw new Error("目标跳转链接无效或缺少有效 hostId，已阻断不安全跳转");
   }
   const hostOpenExternalUrl = host.openExternalUrl;
   const moduleOpenExternalUrl = (pluginClient as { readonly openExternalUrl?: unknown })
@@ -90,10 +90,9 @@ export function openDchatTwinScreen(
           }
         : null;
   if (!openExternal) {
-    throw new Error("宿主未提供 openExternalUrl 能力，交由侧栏降级导航");
+    throw new Error("宿主未提供 openExternalUrl 能力，无法执行跨插件安全跳转");
   }
-  // 保留方法调用时的原始 receiver（host 或 pluginClient），并原样透传同步抛错或异步 Promise 拒绝交由侧栏反馈
-  const pending = openExternal.fn.call(openExternal.receiver, externalUrl);
+  const pending = openExternal.fn.call(openExternal.receiver, targetUrl);
   if (
     pending &&
     (typeof pending === "object" || typeof pending === "function") &&
@@ -209,12 +208,10 @@ export default function contribute(client: PluginClientContext) {
           if (isMobileOrCompact(props.layout)) props.dismiss?.();
         }}
         onOpenChangesPanel={openChangesPanel}
-        // 非 Web/原生环境仅在探测到 openExternalUrl 时走 paseo://h/<hostId>/... 跨插件深链；
-        // Web 端保留跨插件 URL/pending-intent 分支，绝不盲调硬绑定本插件的 client.openScreen
-        onOpenDchatTwin={
-          !hasWebDom(props.layout) && hasOpenExternalUrl
-            ? (dchatItemId, summaryHostId) =>
-                openDchatTwinScreen(client, dchatItemId, {
+        onOpenAssistantTarget={
+          hasOpenExternalUrl
+            ? (openTarget, summaryHostId) =>
+                openAssistantTarget(client, openTarget, {
                   hostId:
                     summaryHostId ??
                     props.active?.workspace?.hostId ??

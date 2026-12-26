@@ -45,7 +45,7 @@ describe("Kimi Code 官方元数据只读补全（withKimiCodeMetadata）", () =
       "https://api.moonshot.ai/v1",
       "https://platform.kimi.com/v1",
       "https://platform.kimi.ai/v1",
-      "https://llm-proxy.intra.xiaojukeji.com/v1",
+      "https://llm-proxy.example.com/v1",
       "https://relay.example.com/coding/v1",
     ];
     for (const url of denied) {

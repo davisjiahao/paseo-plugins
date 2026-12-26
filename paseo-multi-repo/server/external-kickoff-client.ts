@@ -6,27 +6,26 @@ import path from "node:path";
 import {
   CreateParentForKickoffInputSchema,
   CreateParentForKickoffResultSchema,
-  RecommendMelosProjectInputSchema,
-  RecommendMelosProjectResultSchema,
+  RecommendExternalProjectInputSchema,
+  RecommendExternalProjectResultSchema,
   type CreateParentForKickoffInput,
   type CreateParentForKickoffResult,
-  type RecommendMelosProjectInput,
-  type RecommendMelosProjectOutput,
+  type RecommendExternalProjectInput,
+  type RecommendExternalProjectOutput,
 } from "../shared/schema";
 import { expandHomeDir } from "./git-exec";
 import { redactSecrets } from "./handoff-bridge";
 import { sanitizeRecord, sanitizeSecrets } from "./secret-sanitizer";
 
 /**
- * Contract-2：`melos-kickoff-bridge` 原子文件信箱调用端。
- * 复用与 `claim-bridge.ts` 同等安全护栏：
- * - 环境变量 `MELOS_HUB_KICKOFF_BRIDGE_DIR` 覆盖，默认 `~/.paseo/plugin-data/melos-hub/kickoff-bridge/{requests,responses}`
+ * 通用外部开工桥接原子文件信箱调用端（`external-kickoff-bridge`）：
+ * - 环境变量 `PASEO_EXTERNAL_KICKOFF_BRIDGE_DIR` 覆盖，默认 `${PASEO_HOME:-~/.paseo}/plugin-data/external-kickoff-bridge/{requests,responses}`
  * - 目录安全 `lstat` 拒 symlink + `0o700`
  * - 请求文件 `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` `0o600` tmp -> `rename`
  * - 响应文件 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 限长读取（<= 262_144 字节）
  * - 读后删除 `res-*`、超时删除 `req-*`、统一脱敏错误文本
  */
-export const MELOS_KICKOFF_BRIDGE_ENV_VAR = "MELOS_HUB_KICKOFF_BRIDGE_DIR" as const;
+export const EXTERNAL_KICKOFF_BRIDGE_ENV_VAR = "PASEO_EXTERNAL_KICKOFF_BRIDGE_DIR" as const;
 export const KICKOFF_BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const KICKOFF_BRIDGE_CALLER_PLUGIN = "paseo-multi-repo" as const;
 export const KICKOFF_REQUEST_ID_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
@@ -52,7 +51,7 @@ export interface KickoffBridgeRequestEnvelope<TInput = unknown> {
   input: TInput;
 }
 
-export interface MelosKickoffClientOptions {
+export interface ExternalKickoffClientOptions {
   bridgeDir?: string;
   timeoutMs?: number;
   pollIntervalMs?: number;
@@ -60,21 +59,21 @@ export interface MelosKickoffClientOptions {
   nowMs?: () => number;
 }
 
-export interface MelosKickoffClient {
-  recommendMelosProject(
-    input: RecommendMelosProjectInput,
-    options?: MelosKickoffClientOptions,
-  ): Promise<RecommendMelosProjectOutput>;
+export interface ExternalKickoffClient {
+  recommendExternalProject(
+    input: RecommendExternalProjectInput,
+    options?: ExternalKickoffClientOptions,
+  ): Promise<RecommendExternalProjectOutput>;
   createParentForKickoff(
     input: CreateParentForKickoffInput,
-    options?: MelosKickoffClientOptions,
+    options?: ExternalKickoffClientOptions,
   ): Promise<CreateParentForKickoffResult>;
 }
 
 /**
- * 结构化 Melos 开工建单桥接错误，保留可机读错误码与可用性标记。
+ * 结构化外部开工建单桥接错误，保留可机读错误码与可用性标记。
  */
-export class MelosKickoffError extends Error {
+export class ExternalKickoffError extends Error {
   readonly code: string;
   readonly unavailable: boolean;
   readonly upstreamCode?: string;
@@ -83,7 +82,7 @@ export class MelosKickoffError extends Error {
     const cleanMsg = sanitizeKickoffErrorText(message);
     const prefixed = cleanMsg.startsWith(`[${code}]`) ? cleanMsg : `[${code}] ${cleanMsg}`;
     super(prefixed);
-    this.name = "MelosKickoffError";
+    this.name = "ExternalKickoffError";
     this.code = code;
     this.unavailable = options?.unavailable === true;
     this.upstreamCode = options?.upstreamCode;
@@ -91,10 +90,10 @@ export class MelosKickoffError extends Error {
 }
 
 /**
- * 解析 `melos-kickoff-bridge` 信箱根目录：优先取显式参数或环境变量 `MELOS_HUB_KICKOFF_BRIDGE_DIR`，缺省落到 plugin-data 目录。
+ * 解析 `external-kickoff-bridge` 信箱根目录：优先取显式参数或环境变量 `PASEO_EXTERNAL_KICKOFF_BRIDGE_DIR`，缺省落到 `${PASEO_HOME:-~/.paseo}/plugin-data/external-kickoff-bridge`。
  */
-export function resolveMelosKickoffBridgeDir(explicitDir?: string): string {
-  const raw = explicitDir ?? process.env[MELOS_KICKOFF_BRIDGE_ENV_VAR];
+export function resolveExternalKickoffBridgeDir(explicitDir?: string): string {
+  const raw = explicitDir ?? process.env[EXTERNAL_KICKOFF_BRIDGE_ENV_VAR];
   const trimmed = raw?.trim();
   if (trimmed) {
     const resolved = path.resolve(expandHomeDir(trimmed));
@@ -103,7 +102,10 @@ export function resolveMelosKickoffBridgeDir(explicitDir?: string): string {
     }
     return resolved;
   }
-  return path.join(os.homedir(), ".paseo", "plugin-data", "melos-hub", "kickoff-bridge");
+  const paseoHome = process.env.PASEO_HOME?.trim()
+    ? path.resolve(expandHomeDir(process.env.PASEO_HOME.trim()))
+    : path.join(os.homedir(), ".paseo");
+  return path.join(paseoHome, "plugin-data", "external-kickoff-bridge");
 }
 
 /**
@@ -113,7 +115,6 @@ export function sanitizeKickoffErrorText(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "未知错误");
   return (
     redactSecrets(sanitizeSecrets(raw))
-      // 跳过已脱敏占位符 [REDACTED]，避免双端或二次脱敏产出 /Users/[REDACTED]]]
       .replace(
         /(^|[^A-Za-z0-9_])(\/(?:Users|home)\/)(?!\[REDACTED\](?:[/\\:\s"'`,;)\]]|$))(?:\[REDACTED\][^/\\:\s"'`,;)\]]+|[^/\\:\s"'`,;)\]]+)/g,
         "$1$2[REDACTED]",
@@ -145,9 +146,6 @@ function generateRequestId(): string {
   return crypto.randomBytes(12).toString("hex");
 }
 
-/**
- * 确保目录存在、非符号链接且权限收口为 `0o700`。
- */
 async function ensureSafeMailboxDir(dirPath: string): Promise<void> {
   let st: Stats | null = null;
   try {
@@ -160,16 +158,16 @@ async function ensureSafeMailboxDir(dirPath: string): Promise<void> {
 
   if (st) {
     if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw Object.assign(new Error("Melos 信箱目录不安全（检测到符号链接或非目录）"), {
-        code: "MELOS_KICKOFF_UNSAFE_PATH",
+      throw Object.assign(new Error("外部开工信箱目录不安全（检测到符号链接或非目录）"), {
+        code: "EXTERNAL_KICKOFF_UNSAFE_PATH",
       });
     }
   } else {
     await fs.mkdir(dirPath, { recursive: true, mode: MAILBOX_DIR_MODE });
     const created = await fs.lstat(dirPath);
     if (created.isSymbolicLink() || !created.isDirectory()) {
-      throw Object.assign(new Error("新建 Melos 信箱目录不安全（检测到符号链接或非目录）"), {
-        code: "MELOS_KICKOFF_UNSAFE_PATH",
+      throw Object.assign(new Error("新建外部开工信箱目录不安全（检测到符号链接或非目录）"), {
+        code: "EXTERNAL_KICKOFF_UNSAFE_PATH",
       });
     }
   }
@@ -195,11 +193,11 @@ async function writeRequestAtomically(params: {
   const { requestsDir, requestId, serialized } = params;
   const reqPath = path.resolve(requestsDir, `req-${requestId}.json`);
   if (path.dirname(reqPath) !== requestsDir) {
-    throw Object.assign(new Error("请求文件路径越界"), { code: "MELOS_KICKOFF_UNSAFE_PATH" });
+    throw Object.assign(new Error("请求文件路径越界"), { code: "EXTERNAL_KICKOFF_UNSAFE_PATH" });
   }
   const tmpPath = path.resolve(requestsDir, `.tmp-${requestId}-${crypto.randomBytes(6).toString("hex")}`);
   if (path.dirname(tmpPath) !== requestsDir) {
-    throw Object.assign(new Error("临时请求文件路径越界"), { code: "MELOS_KICKOFF_UNSAFE_PATH" });
+    throw Object.assign(new Error("临时请求文件路径越界"), { code: "EXTERNAL_KICKOFF_UNSAFE_PATH" });
   }
 
   let handle: fs.FileHandle | null = null;
@@ -215,11 +213,10 @@ async function writeRequestAtomically(params: {
     await handle.close();
     handle = null;
 
-    // rename 前复核请求目录未被替换为 symlink
     const dirStat = await fs.lstat(requestsDir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      throw Object.assign(new Error("Melos 信箱请求目录不安全"), {
-        code: "MELOS_KICKOFF_UNSAFE_PATH",
+      throw Object.assign(new Error("外部开工信箱请求目录不安全"), {
+        code: "EXTERNAL_KICKOFF_UNSAFE_PATH",
       });
     }
     await fs.rename(tmpPath, reqPath);
@@ -249,24 +246,23 @@ async function readResponseSafely(
     }
     return {
       status: "error",
-      errorCode: "MELOS_KICKOFF_IO_ERROR",
+      errorCode: "EXTERNAL_KICKOFF_IO_ERROR",
       errorMessage: sanitizeKickoffErrorText(err),
     };
   }
 
-  // 严格拒绝符号链接与非普通文件（防止 symlink 跟踪或 FIFO 阻塞）
   if (st.isSymbolicLink() || !st.isFile()) {
     return {
       status: "error",
-      errorCode: "MELOS_KICKOFF_UNSAFE_RESPONSE",
-      errorMessage: "Melos 桥接响应文件不安全（检测到符号链接或非普通文件），已拒绝读取",
+      errorCode: "EXTERNAL_KICKOFF_UNSAFE_RESPONSE",
+      errorMessage: "外部开工桥接响应文件不安全（检测到符号链接或非普通文件），已拒绝读取",
     };
   }
   if (st.size > KICKOFF_MAX_RESPONSE_BYTES) {
     return {
       status: "error",
-      errorCode: "MELOS_KICKOFF_RESPONSE_TOO_LARGE",
-      errorMessage: `Melos 桥接响应超过 ${KICKOFF_MAX_RESPONSE_BYTES} 字节上限，已拒绝读取`,
+      errorCode: "EXTERNAL_KICKOFF_RESPONSE_TOO_LARGE",
+      errorMessage: `外部开工桥接响应超过 ${KICKOFF_MAX_RESPONSE_BYTES} 字节上限，已拒绝读取`,
     };
   }
 
@@ -278,15 +274,15 @@ async function readResponseSafely(
     if (!fdStat.isFile()) {
       return {
         status: "error",
-        errorCode: "MELOS_KICKOFF_UNSAFE_RESPONSE",
-        errorMessage: "Melos 桥接响应句柄不是普通文件，已拒绝读取",
+        errorCode: "EXTERNAL_KICKOFF_UNSAFE_RESPONSE",
+        errorMessage: "外部开工桥接响应句柄不是普通文件，已拒绝读取",
       };
     }
     if (fdStat.size > KICKOFF_MAX_RESPONSE_BYTES) {
       return {
         status: "error",
-        errorCode: "MELOS_KICKOFF_RESPONSE_TOO_LARGE",
-        errorMessage: `Melos 桥接响应超过 ${KICKOFF_MAX_RESPONSE_BYTES} 字节上限，已拒绝读取`,
+        errorCode: "EXTERNAL_KICKOFF_RESPONSE_TOO_LARGE",
+        errorMessage: `外部开工桥接响应超过 ${KICKOFF_MAX_RESPONSE_BYTES} 字节上限，已拒绝读取`,
       };
     }
 
@@ -304,8 +300,8 @@ async function readResponseSafely(
     if (totalBytes > KICKOFF_MAX_RESPONSE_BYTES) {
       return {
         status: "error",
-        errorCode: "MELOS_KICKOFF_RESPONSE_TOO_LARGE",
-        errorMessage: `Melos 桥接响应超过 ${KICKOFF_MAX_RESPONSE_BYTES} 字节上限，已拒绝读取`,
+        errorCode: "EXTERNAL_KICKOFF_RESPONSE_TOO_LARGE",
+        errorMessage: `外部开工桥接响应超过 ${KICKOFF_MAX_RESPONSE_BYTES} 字节上限，已拒绝读取`,
       };
     }
     return {
@@ -319,13 +315,13 @@ async function readResponseSafely(
     if (isErrnoCode(err, "ELOOP")) {
       return {
         status: "error",
-        errorCode: "MELOS_KICKOFF_UNSAFE_RESPONSE",
-        errorMessage: "Melos 桥接响应文件为符号链接，已拒绝读取",
+        errorCode: "EXTERNAL_KICKOFF_UNSAFE_RESPONSE",
+        errorMessage: "外部开工桥接响应文件为符号链接，已拒绝读取",
       };
     }
     return {
       status: "error",
-      errorCode: "MELOS_KICKOFF_IO_ERROR",
+      errorCode: "EXTERNAL_KICKOFF_IO_ERROR",
       errorMessage: sanitizeKickoffErrorText(err),
     };
   } finally {
@@ -347,16 +343,16 @@ function parseRawEnvelope(rawText: string, expectedRequestId: string): RawBridge
     return {
       ok: false,
       unavailable: false,
-      errorCode: "MELOS_KICKOFF_INVALID_RESPONSE",
-      errorMessage: "Melos 桥接响应不是合法 JSON",
+      errorCode: "EXTERNAL_KICKOFF_INVALID_RESPONSE",
+      errorMessage: "外部开工桥接响应不是合法 JSON",
     };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {
       ok: false,
       unavailable: false,
-      errorCode: "MELOS_KICKOFF_INVALID_RESPONSE",
-      errorMessage: "Melos 桥接响应必须为 JSON 对象",
+      errorCode: "EXTERNAL_KICKOFF_INVALID_RESPONSE",
+      errorMessage: "外部开工桥接响应必须为 JSON 对象",
     };
   }
 
@@ -365,8 +361,8 @@ function parseRawEnvelope(rawText: string, expectedRequestId: string): RawBridge
     return {
       ok: false,
       unavailable: false,
-      errorCode: "MELOS_KICKOFF_INVALID_RESPONSE",
-      errorMessage: "Melos 桥接响应协议版本或 requestId 不匹配",
+      errorCode: "EXTERNAL_KICKOFF_INVALID_RESPONSE",
+      errorMessage: "外部开工桥接响应协议版本或 requestId 不匹配",
     };
   }
 
@@ -374,39 +370,38 @@ function parseRawEnvelope(rawText: string, expectedRequestId: string): RawBridge
     return { ok: true, result: env.result };
   }
   if (env.ok === false) {
-    const upstreamCode = sanitizeErrorCode(env.errorCode, "MELOS_KICKOFF_CREATE_FAILED");
+    const upstreamCode = sanitizeErrorCode(env.errorCode, "EXTERNAL_KICKOFF_CREATE_FAILED");
     return {
       ok: false,
-      unavailable: upstreamCode === "MELOS_KICKOFF_UNAVAILABLE" || upstreamCode === "PASEO_NOT_READY",
+      unavailable:
+        upstreamCode === "EXTERNAL_KICKOFF_UNAVAILABLE" ||
+        upstreamCode === "PASEO_NOT_READY",
       errorCode: upstreamCode,
       upstreamCode,
-      errorMessage: sanitizeKickoffErrorText(env.errorMessage ?? "Melos 桥接执行失败"),
+      errorMessage: sanitizeKickoffErrorText(env.errorMessage ?? "外部开工桥接执行失败"),
     };
   }
 
   return {
     ok: false,
     unavailable: false,
-    errorCode: "MELOS_KICKOFF_INVALID_RESPONSE",
-    errorMessage: "Melos 桥接响应缺少布尔字段 ok",
+    errorCode: "EXTERNAL_KICKOFF_INVALID_RESPONSE",
+    errorMessage: "外部开工桥接响应缺少布尔字段 ok",
   };
 }
 
-/**
- * 底层原子信箱往返：发 `req-<id>.json` 并等待 `res-<id>.json`，读后删 `res-*`，超时删 `req-*`。
- */
 async function sendKickoffBridgeRequest<TInput>(
   action: KickoffBridgeAction,
   sanitizedInput: TInput,
-  options: MelosKickoffClientOptions = {},
+  options: ExternalKickoffClientOptions = {},
 ): Promise<RawBridgeOutcome> {
   const requestId = options.requestId ?? generateRequestId();
   if (!KICKOFF_REQUEST_ID_REGEX.test(requestId)) {
     return {
       ok: false,
       unavailable: false,
-      errorCode: "MELOS_KICKOFF_INVALID_INPUT",
-      errorMessage: "Melos 桥接 requestId 格式非法",
+      errorCode: "EXTERNAL_KICKOFF_INVALID_INPUT",
+      errorMessage: "外部开工桥接 requestId 格式非法",
     };
   }
 
@@ -438,19 +433,19 @@ async function sendKickoffBridgeRequest<TInput>(
     return {
       ok: false,
       unavailable: false,
-      errorCode: "MELOS_KICKOFF_REQUEST_TOO_LARGE",
-      errorMessage: `Melos 桥接请求体超过 ${KICKOFF_MAX_REQUEST_BYTES} 字节上限`,
+      errorCode: "EXTERNAL_KICKOFF_REQUEST_TOO_LARGE",
+      errorMessage: `外部开工桥接请求体超过 ${KICKOFF_MAX_REQUEST_BYTES} 字节上限`,
     };
   }
 
   let bridgeDir: string;
   try {
-    bridgeDir = resolveMelosKickoffBridgeDir(options.bridgeDir);
+    bridgeDir = resolveExternalKickoffBridgeDir(options.bridgeDir);
   } catch (err) {
     return {
       ok: false,
       unavailable: true,
-      errorCode: "MELOS_KICKOFF_UNSAFE_PATH",
+      errorCode: "EXTERNAL_KICKOFF_UNSAFE_PATH",
       errorMessage: sanitizeKickoffErrorText(err),
     };
   }
@@ -462,8 +457,8 @@ async function sendKickoffBridgeRequest<TInput>(
     return {
       ok: false,
       unavailable: false,
-      errorCode: "MELOS_KICKOFF_UNSAFE_PATH",
-      errorMessage: "Melos 桥接响应路径越界",
+      errorCode: "EXTERNAL_KICKOFF_UNSAFE_PATH",
+      errorMessage: "外部开工桥接响应路径越界",
     };
   }
 
@@ -474,10 +469,10 @@ async function sendKickoffBridgeRequest<TInput>(
   } catch (err) {
     return {
       ok: false,
-      unavailable: !isErrnoCode(err, "MELOS_KICKOFF_UNSAFE_PATH"),
-      errorCode: isErrnoCode(err, "MELOS_KICKOFF_UNSAFE_PATH")
-        ? "MELOS_KICKOFF_UNSAFE_PATH"
-        : "MELOS_KICKOFF_IO_ERROR",
+      unavailable: !isErrnoCode(err, "EXTERNAL_KICKOFF_UNSAFE_PATH"),
+      errorCode: isErrnoCode(err, "EXTERNAL_KICKOFF_UNSAFE_PATH")
+        ? "EXTERNAL_KICKOFF_UNSAFE_PATH"
+        : "EXTERNAL_KICKOFF_IO_ERROR",
       errorMessage: sanitizeKickoffErrorText(err),
     };
   }
@@ -489,9 +484,9 @@ async function sendKickoffBridgeRequest<TInput>(
     return {
       ok: false,
       unavailable: false,
-      errorCode: isErrnoCode(err, "MELOS_KICKOFF_UNSAFE_PATH")
-        ? "MELOS_KICKOFF_UNSAFE_PATH"
-        : "MELOS_KICKOFF_IO_ERROR",
+      errorCode: isErrnoCode(err, "EXTERNAL_KICKOFF_UNSAFE_PATH")
+        ? "EXTERNAL_KICKOFF_UNSAFE_PATH"
+        : "EXTERNAL_KICKOFF_IO_ERROR",
       errorMessage: sanitizeKickoffErrorText(err),
     };
   }
@@ -538,8 +533,8 @@ async function sendKickoffBridgeRequest<TInput>(
           finish({
             ok: false,
             unavailable: false,
-            errorCode: "MELOS_KICKOFF_UNSAFE_PATH",
-            errorMessage: "Melos 桥接响应目录不安全（检测到符号链接或非目录），已拒绝读取",
+            errorCode: "EXTERNAL_KICKOFF_UNSAFE_PATH",
+            errorMessage: "外部开工桥接响应目录不安全（检测到符号链接或非目录），已拒绝读取",
           });
           return;
         }
@@ -561,7 +556,6 @@ async function sendKickoffBridgeRequest<TInput>(
         settled = true;
         cleanup();
         try {
-          // 读后清理合法/普通响应文件（symlink 与超限文件已在上方拦截，绝不触碰目标）
           await safeUnlinkRegularFile(resPath);
         } finally {
           resolve(parsed);
@@ -571,7 +565,7 @@ async function sendKickoffBridgeRequest<TInput>(
           finish({
             ok: false,
             unavailable: false,
-            errorCode: "MELOS_KICKOFF_IO_ERROR",
+            errorCode: "EXTERNAL_KICKOFF_IO_ERROR",
             errorMessage: sanitizeKickoffErrorText(err),
           });
         }
@@ -587,9 +581,7 @@ async function sendKickoffBridgeRequest<TInput>(
           void checkOnce();
         }
       });
-      watcher.on("error", () => {
-        // watcher 异常时回退定时轮询
-      });
+      watcher.on("error", () => {});
     } catch {
       // 文件系统不支持 watch 时回退定时轮询
     }
@@ -606,8 +598,8 @@ async function sendKickoffBridgeRequest<TInput>(
         resolve({
           ok: false,
           unavailable: true,
-          errorCode: "MELOS_KICKOFF_UNAVAILABLE",
-          errorMessage: "未检测到运行中的 melos-hub 服务或请求超时，可稍后重试或关闭建单开关继续开工",
+          errorCode: "EXTERNAL_KICKOFF_UNAVAILABLE",
+          errorMessage: "未检测到运行中的外部项目管理桥接服务或请求超时，可稍后重试或关闭建单开关继续开工",
         });
       });
     }, timeoutMs);
@@ -617,14 +609,14 @@ async function sendKickoffBridgeRequest<TInput>(
 }
 
 /**
- * 推荐匹配当前代码仓的 Melos 项目（fail-open 友好：melos-hub 离线/超时/异常时返回 `available: false` 而不阻断开工）。
+ * 推荐匹配当前代码仓的外部项目（fail-open 友好：外部提供方离线/超时/异常时返回 `available: false` 而不阻断开工）。
  */
-export async function recommendMelosProject(
-  rawInput: RecommendMelosProjectInput,
-  options: MelosKickoffClientOptions = {},
-): Promise<RecommendMelosProjectOutput> {
+export async function recommendExternalProject(
+  rawInput: RecommendExternalProjectInput,
+  options: ExternalKickoffClientOptions = {},
+): Promise<RecommendExternalProjectOutput> {
   const sanitizedInput = sanitizeRecord(rawInput ?? {});
-  const parsedInput = RecommendMelosProjectInputSchema.safeParse(sanitizedInput);
+  const parsedInput = RecommendExternalProjectInputSchema.safeParse(sanitizedInput);
   if (!parsedInput.success) {
     return {
       available: false,
@@ -648,7 +640,7 @@ export async function recommendMelosProject(
     };
   }
 
-  const parsedResult = RecommendMelosProjectResultSchema.safeParse(outcome.result);
+  const parsedResult = RecommendExternalProjectResultSchema.safeParse(outcome.result);
   if (!parsedResult.success) {
     return {
       available: false,
@@ -656,7 +648,7 @@ export async function recommendMelosProject(
       confidence: "none",
       matchedRepos: [],
       availableProjects: [],
-      reason: "Melos 项目推荐响应格式不符合契约",
+      reason: "外部项目推荐响应格式不符合契约",
     };
   }
 
@@ -668,38 +660,38 @@ export async function recommendMelosProject(
 }
 
 /**
- * 原子开工创建单个 Melos 父单（严格校验返回字段，失败抛出带结构化错误码的 `MelosKickoffError`）。
+ * 原子开工创建单个外部父单（严格校验返回字段，失败抛出带结构化错误码的 `ExternalKickoffError`）。
  */
 export async function createParentForKickoff(
   rawInput: CreateParentForKickoffInput,
-  options: MelosKickoffClientOptions = {},
+  options: ExternalKickoffClientOptions = {},
 ): Promise<CreateParentForKickoffResult> {
   const sanitizedInput = sanitizeRecord(rawInput);
   const parsedInput = CreateParentForKickoffInputSchema.safeParse(sanitizedInput);
   if (!parsedInput.success) {
-    throw new MelosKickoffError(
-      "MELOS_KICKOFF_INVALID_INPUT",
-      parsedInput.error.issues[0]?.message ?? "创建 Melos 父单参数校验失败",
+    throw new ExternalKickoffError(
+      "EXTERNAL_KICKOFF_INVALID_INPUT",
+      parsedInput.error.issues[0]?.message ?? "创建外部父单参数校验失败",
     );
   }
 
   const outcome = await sendKickoffBridgeRequest("create_parent_for_kickoff", parsedInput.data, options);
   if (!outcome.ok) {
-    if (outcome.unavailable || outcome.errorCode === "MELOS_KICKOFF_UNAVAILABLE") {
-      throw new MelosKickoffError("MELOS_KICKOFF_UNAVAILABLE", outcome.errorMessage, {
+    if (outcome.unavailable || outcome.errorCode === "EXTERNAL_KICKOFF_UNAVAILABLE") {
+      throw new ExternalKickoffError("EXTERNAL_KICKOFF_UNAVAILABLE", outcome.errorMessage, {
         unavailable: true,
         upstreamCode: outcome.upstreamCode,
       });
     }
     const mappedCode =
-      outcome.errorCode.startsWith("MELOS_KICKOFF_")
+      outcome.errorCode.startsWith("EXTERNAL_KICKOFF_")
         ? outcome.errorCode
-        : "MELOS_KICKOFF_CREATE_FAILED";
+        : "EXTERNAL_KICKOFF_CREATE_FAILED";
     const detail =
-      outcome.upstreamCode && mappedCode === "MELOS_KICKOFF_CREATE_FAILED"
+      outcome.upstreamCode && mappedCode === "EXTERNAL_KICKOFF_CREATE_FAILED"
         ? `${outcome.upstreamCode}: ${outcome.errorMessage}`
         : outcome.errorMessage;
-    throw new MelosKickoffError(mappedCode, detail, {
+    throw new ExternalKickoffError(mappedCode, detail, {
       unavailable: false,
       upstreamCode: outcome.upstreamCode,
     });
@@ -707,15 +699,15 @@ export async function createParentForKickoff(
 
   const parsedResult = CreateParentForKickoffResultSchema.safeParse(outcome.result);
   if (!parsedResult.success) {
-    throw new MelosKickoffError(
-      "MELOS_KICKOFF_CREATE_FAILED",
-      "Melos 创建父单响应缺少必要字段或格式非法",
+    throw new ExternalKickoffError(
+      "EXTERNAL_KICKOFF_CREATE_FAILED",
+      "外部创建父单响应缺少必要字段或格式非法",
     );
   }
   if (parsedResult.data.workspaceId !== parsedInput.data.workspaceId) {
-    throw new MelosKickoffError(
-      "MELOS_KICKOFF_CREATE_FAILED",
-      "Melos 创建父单响应 workspaceId 与请求不一致，已拒绝绑定",
+    throw new ExternalKickoffError(
+      "EXTERNAL_KICKOFF_CREATE_FAILED",
+      "外部创建父单响应 workspaceId 与请求不一致，已拒绝绑定",
     );
   }
 
@@ -727,7 +719,7 @@ export async function createParentForKickoff(
   };
 }
 
-export const defaultMelosKickoffClient: MelosKickoffClient = {
-  recommendMelosProject,
+export const defaultExternalKickoffClient: ExternalKickoffClient = {
+  recommendExternalProject,
   createParentForKickoff,
 };

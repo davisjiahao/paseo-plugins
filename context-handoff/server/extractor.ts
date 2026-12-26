@@ -1602,7 +1602,7 @@ export function buildHandoffPrompt(
   const planningReadonlySection = options?.planningReadonly
     ? [
         `## AI 建区规划会话边界`,
-        `当前会话为 AI 建区需求规划会话（\`planning-readonly\`）：**未确认建仓前请勿直接修改目标业务仓源码、创建或切换业务代码 git 分支或推送代码变更**；查日志、执行诊断命令、调用外部 MCP/浏览器、提报或跟进 RDS/运维/Melos 工单等非修改业务源码的操作在用户授权下均可正常执行，需要挂载仓库改码时通过调用 \`multi_repo_submit_plan\` 工具提交或更新规划提案。`,
+        `当前会话为 AI 建区需求规划会话（\`planning-readonly\`）：**未确认建仓前请勿直接修改目标业务仓源码、创建或切换业务代码 git 分支或推送代码变更**；查日志、执行诊断命令、调用外部 MCP/浏览器、提报或跟进 RDS/运维/外部工单等非修改业务源码的操作在用户授权下均可正常执行，需要挂载仓库改码时通过调用 \`multi_repo_submit_plan\` 工具提交或更新规划提案。`,
       ].join("\n")
     : null;
 

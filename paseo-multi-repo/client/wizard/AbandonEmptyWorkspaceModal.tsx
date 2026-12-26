@@ -238,7 +238,7 @@ export function AbandonEmptyWorkspaceModal({
           >
             <Icon name="AlertTriangle" size={15} color={theme.colors.statusDanger} />
             <Text style={[styles.bannerText, { color: theme.colors.statusDanger }]}>
-              高危操作提示：确认后将归档该工作区、永久清理空多仓目录，并同时归档当前活跃的规划对话（关联 D-Chat / Melos 会话将退出）。
+              高危操作提示：确认后将归档该工作区、永久清理空多仓目录，并同时归档当前活跃的规划对话（关联外部工单与消息会话将退出）。
             </Text>
           </View>
 
@@ -278,11 +278,11 @@ export function AbandonEmptyWorkspaceModal({
                 </Text>
               </View>
             ) : null}
-            {meta?.melosIssueIdentifier ? (
+            {meta?.externalIssueIdentifier ? (
               <View style={styles.kvRow}>
                 <Text style={[styles.kvKey, { color: theme.colors.foregroundMuted }]}>关联单号</Text>
                 <Text style={[styles.kvVal, { color: theme.colors.accent }]}>
-                  {meta.melosIssueIdentifier}
+                  {meta.externalIssueIdentifier}
                 </Text>
               </View>
             ) : null}

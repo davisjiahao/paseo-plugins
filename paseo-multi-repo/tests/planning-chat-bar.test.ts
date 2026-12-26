@@ -474,7 +474,7 @@ function setTestState(meta: MultiRepoMeta | null, rpcs: TestState["rpcs"] = {}):
         planningPhase: meta?.planningPhase ?? "ready",
         meta,
       }),
-      "multi_repo.recommend_melos_project": async () => ({
+      "multi_repo.recommend_external_project": async () => ({
         available: true,
         recommendedProjectAlias: "mcp-rd",
         confidence: "high",
@@ -526,7 +526,7 @@ test("PlanningChatBar: ready 态与 completed 全量拉仓态均返回 null 零�
   }
 });
 
-test("PlanningChatBar: proposal_ready 勾选仓库/切换 Melos 项目与开关、多仓防连点调 approveAndCommitPlanRpc 与脱敏报错", async () => {
+test("PlanningChatBar: proposal_ready 勾选仓库/切换外部项目与开关、多仓防连点调 approveAndCommitPlanRpc 与脱敏报错", async () => {
   const approveCalls: unknown[] = [];
   const unlockCalls: unknown[] = [];
   let releaseApprove!: () => void;
@@ -551,7 +551,7 @@ test("PlanningChatBar: proposal_ready 勾选仓库/切换 Melos 项目与开关�
         planningPhase: "provisioning",
         meta: makeMeta({
           planningPhase: "provisioning",
-          melosIssueIdentifier: "INS-42",
+          externalIssueIdentifier: "INS-42",
           batchProgress: {
             txnId: "txn-2",
             status: "running",
@@ -581,12 +581,12 @@ test("PlanningChatBar: proposal_ready 勾选仓库/切换 Melos 项目与开关�
     assert.equal(mcpRowAfter.props["aria-checked"], false);
     (mcpRowAfter.props.onPress as () => void)();
 
-    // 切换 Melos 项目并测试开关关闭 -> 再开启
-    (mounted.findByTestId("planning-melos-project-cycle-btn")!.props.onPress as () => void)();
-    (mounted.findByTestId("planning-melos-toggle-btn")!.props.onPress as () => void)();
-    assert.equal((mounted.findByTestId("planning-melos-toggle-btn")!.props.accessibilityState as { checked: boolean }).checked, false);
-    (mounted.findByTestId("planning-melos-toggle-btn")!.props.onPress as () => void)();
-    assert.equal((mounted.findByTestId("planning-melos-toggle-btn")!.props.accessibilityState as { checked: boolean }).checked, true);
+    // 切换外部项目并测试开关关闭 -> 再开启
+    (mounted.findByTestId("planning-external-project-cycle-btn")!.props.onPress as () => void)();
+    (mounted.findByTestId("planning-external-issue-toggle-btn")!.props.onPress as () => void)();
+    assert.equal((mounted.findByTestId("planning-external-issue-toggle-btn")!.props.accessibilityState as { checked: boolean }).checked, false);
+    (mounted.findByTestId("planning-external-issue-toggle-btn")!.props.onPress as () => void)();
+    assert.equal((mounted.findByTestId("planning-external-issue-toggle-btn")!.props.accessibilityState as { checked: boolean }).checked, true);
 
     // 错误负例：报错脱敏提示且按钮恢复可点
     (mounted.findByTestId("planning-approve-commit-btn")!.props.onPress as () => void)();
@@ -610,12 +610,12 @@ test("PlanningChatBar: proposal_ready 勾选仓库/切换 Melos 项目与开关�
 
     assert.equal(unlockCalls.length, 0);
     const payload = approveCalls[0] as {
-      createMelosIssue: boolean;
-      melosProjectAlias: string;
+      createExternalIssue: boolean;
+      externalProjectAlias: string;
       repos: Array<{ key: string; role?: string; baseBranch?: string; branchMode?: string }>;
     };
-    assert.equal(payload.createMelosIssue, true);
-    assert.equal(payload.melosProjectAlias, "crm-rd");
+    assert.equal(payload.createExternalIssue, true);
+    assert.equal(payload.externalProjectAlias, "crm-rd");
     assert.equal(payload.repos.length, 2);
     assert.equal(payload.repos[1]?.role, "downstream-verify");
     assert.equal(payload.repos[1]?.baseBranch, "release/1.0");
@@ -812,15 +812,15 @@ test("PlanningChatBar: failed 条支持重试与回退（拉仓失败回确认�
   }
 });
 
-test("CR P1-1 & QA P1-1: PlanningComposerStatusPill 必传可执行 onPress 且点击零报错，Melos 开关含 accessibilityLabel", async () => {
-  // QA P1-1: 验证 planning-melos-toggle-btn 含清晰 accessibilityLabel
+test("CR P1-1 & QA P1-1: PlanningComposerStatusPill 必传可执行 onPress 且点击零报错，外部父单开关含 accessibilityLabel", async () => {
+  // QA P1-1: 验证 planning-external-issue-toggle-btn 含清晰 accessibilityLabel
   setTestState(makeMeta());
   const barMounted = mountBar({ agentId: "ag-1", theme: TEST_THEME } as PlanningChatFooterItemProps);
   try {
     await flushMicrotasks();
-    const toggleBtn = barMounted.findByTestId("planning-melos-toggle-btn");
+    const toggleBtn = barMounted.findByTestId("planning-external-issue-toggle-btn");
     assert.ok(toggleBtn);
-    assert.equal(toggleBtn.props.accessibilityLabel, "同步创建 Melos 父单开关");
+    assert.equal(toggleBtn.props.accessibilityLabel, "同步创建外部父单开关");
   } finally {
     barMounted.unmount();
   }

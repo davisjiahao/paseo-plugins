@@ -3,9 +3,12 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DaemonRpcError } from "paseo-rpc-client";
-import { createHostClient } from "paseo-rpc-client/node";
 import { z } from "zod";
+import {
+  createLocalDaemonRpcClient,
+  isStructuredDaemonRpcError,
+  type DaemonRpcClientLike,
+} from "./local-daemon-transport";
 import type {
   BotSessionFallbackReason,
   CreateBotSessionInput,
@@ -83,13 +86,7 @@ const PaseoBotsCreateChatOutputSchema = z.discriminatedUnion("ok", [
   }),
 ]);
 
-export interface DaemonRpcClientLike {
-  connect(): Promise<void>;
-  invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
-  close(): Promise<void>;
-  readonly isConnected?: boolean;
-  subscribeConnectionStatus?(listener: (status: { status: string }) => void): () => void;
-}
+export type { DaemonRpcClientLike };
 
 export interface BotsRpcClientOptions {
   readonly paseoHome?: string;
@@ -151,29 +148,6 @@ export function classifyHostFallbackReason(rawMessage: string): BotSessionFallba
     }
   }
   return null;
-}
-
-function isStructuredDaemonRpcError(
-  err: unknown,
-): err is {
-  readonly requestType?: unknown;
-  readonly code?: unknown;
-  readonly userMessage?: unknown;
-} {
-  if (err instanceof DaemonRpcError) {
-    return true;
-  }
-  if (!err || typeof err !== "object") {
-    return false;
-  }
-  const record = err as Record<string, unknown>;
-  return (
-    record.name === "DaemonRpcError" &&
-    typeof record.requestId === "string" &&
-    typeof record.requestType === "string" &&
-    typeof record.code === "string" &&
-    typeof record.userMessage === "string"
-  );
 }
 
 /**
@@ -493,14 +467,10 @@ export async function resolveLocalDaemonTarget(
 
 function defaultCreateClient(target: string, env: NodeJS.ProcessEnv): DaemonRpcClientLike {
   const password = env.PASEO_PASSWORD;
-  return createHostClient(target, {
+  return createLocalDaemonRpcClient(target, {
     clientId: `paseo-multi-repo-bots-${randomUUID().slice(0, 8)}`,
-    clientType: "cli",
     ...(password?.trim() ? { password } : {}),
-    capabilities: { projectless_workspaces: true },
     connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
-    // Daemon 重启后旧端点已失效，禁用 SDK 自动重连，交由 ensureClient() 按需重新解析最新端点并建连。
-    reconnect: { enabled: false },
   });
 }
 
