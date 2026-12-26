@@ -419,6 +419,10 @@ function createRichMockHost(options: {
             data: Record<string, unknown>;
           }) => {
             timelineAppendCalls += 1;
+            // 宿主在落盘前校验时间线类型，旧下划线拼写只允许回读。
+            if (!/^[a-z][a-z0-9-]*$/.test(item.kind)) {
+              throw new Error(`Invalid plugin timeline item kind: ${item.kind}`);
+            }
             const rec = agents.get(id);
             const nextSeq = (rec ? rec.timeline.length : timelineAppendCalls) + 1;
             const sdkEntry = makeSdkTimelineEntry(nextSeq, new Date().toISOString(), {
@@ -622,6 +626,7 @@ describe("ASSISTANT-LED-V2：默认 Hermes 唯一主控、真实用户开发授�
       return inner?.type === "plugin" && inner?.pluginId === "paseo-multi-repo" && data?.kind === "workspace_ready";
     });
     assert.ok(readyTimelineItem, "workspace_ready 必须以真实 SDK envelope 落入来源助理时间线");
+    assert.equal((readyTimelineItem.item as Record<string, unknown>).kind, "assistant-project-event");
     assert.equal(queried.workspace!.eventSummary!.timelineVisibleCount >= 2, true, "proposal_ready + workspace_ready 均应经 refetch 证实可见");
     assert.equal(queried.workspace!.eventSummary!.assistantConsumedCount, 0, "仅 timeline.append 不得冒充助理已消费");
     assert.equal(queried.workspace!.eventSummary!.unackedCount >= 2, true);
@@ -1405,7 +1410,7 @@ describe("ASSISTANT-LED-V2：默认 Hermes 唯一主控、真实用户开发授�
         type: "plugin",
         id: spoofedEvt.eventId,
         pluginId: "other-untrusted-plugin",
-        kind: "assistant_project_event",
+        kind: "assistant-project-event",
         version: 1,
         data: { eventId: spoofedEvt.eventId, workspaceId: spoofedEvt.workspaceId, seq: spoofedEvt.seq, kind: spoofedEvt.kind },
       }),

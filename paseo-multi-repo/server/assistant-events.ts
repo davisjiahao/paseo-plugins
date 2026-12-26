@@ -23,7 +23,9 @@ import { sanitizeSecrets } from "./secret-sanitizer";
 const MAX_OUTBOX_EVENTS = 100;
 const HERMES_PROVIDER_BASES = new Set(["hermes", "hermes-acp", "hermes_acp"]);
 const ASSISTANT_EVENT_PLUGIN_ID = "paseo-multi-repo";
-const ASSISTANT_EVENT_TIMELINE_KIND = "assistant_project_event";
+const ASSISTANT_EVENT_TIMELINE_KIND = "assistant-project-event";
+// 旧版回执仅用于对账，避免升级后误判未送达并重复投递。
+const LEGACY_ASSISTANT_EVENT_TIMELINE_KIND = "assistant_project_event";
 const ASSISTANT_EVENT_TIMELINE_VERSION = 1;
 
 export type EffectiveAssistantLedMode = AssistantLedMode | "legacy" | null;
@@ -856,7 +858,7 @@ function isMatchingAssistantEventTimelineEntry(
   if (item.type !== "plugin") return false;
   if (item.id !== event.eventId) return false;
   if (item.pluginId !== ASSISTANT_EVENT_PLUGIN_ID) return false;
-  if (item.kind !== ASSISTANT_EVENT_TIMELINE_KIND) return false;
+  if (item.kind !== ASSISTANT_EVENT_TIMELINE_KIND && item.kind !== LEGACY_ASSISTANT_EVENT_TIMELINE_KIND) return false;
   if (item.version !== ASSISTANT_EVENT_TIMELINE_VERSION) return false;
   const data = item.data;
   if (!data || typeof data !== "object" || Array.isArray(data)) return false;
@@ -1517,7 +1519,7 @@ function recordUnpersistedDelivery(
  *    - 若来源失效（不存在/已归档/角色冲突），标记 `target_invalid`，**严禁改投默认主会话或其他任何会话**；
  * 3. 若当前状态（含未落盘回执缓存）是 `delivery_unknown`（上次投递超时回执未知），**逐页调用 `timeline.refetch` 按 `eventId` 对账**，
  *    仅在完整确认未落盘时才补投，存在或证据不足绝不盲重发！
- * 4. 投递采用宿主原生非侵入 `paseo.agents.ref(id).timeline.append({ type: "plugin", id: eventId, kind: "assistant_project_event", version: 1, data })`：
+ * 4. 投递采用宿主原生非侵入 `paseo.agents.ref(id).timeline.append({ type: "plugin", id: eventId, kind: ASSISTANT_EVENT_TIMELINE_KIND, version: 1, data })`：
  *    不发 DC 等外部消息、不伪造 `user_message`、不打断/不抢占正在运行的回合、不触发自动开发或递归。
  */
 async function executeDeliverAssistantEventToOrigin(
@@ -1864,7 +1866,7 @@ async function executeDeliverAssistantEventToOrigin(
       const appendPromise = timeline.append({
         type: "plugin",
         id: workingEvent.eventId,
-        kind: "assistant_project_event",
+        kind: ASSISTANT_EVENT_TIMELINE_KIND,
         version: 1,
         data: {
           seq: workingEvent.seq,
